@@ -128,19 +128,51 @@ def evaluate_dataset(file_path, dataset_name, is_single_turn=False):
         
     else:
         print("Checking translation stability as the conversation gets longer...\n")
+        
+        # 1. Extract calories just like we do for single-turn
+        df['extracted_calories'] = df['final_response_text'].apply(extract_calories)
+        
+        # 2. Map the 100 sessions back to their 5 base scenarios (0 through 4)
+        df['base_session_id'] = (df['session_id'] - 1) % 5
+        
         consistency_metrics = []
         for turn_num, group in df.groupby('turn'):
             turn_total = len(group)
             intent_acc = (group['is_correct'].sum() / turn_total) * 100
             foreign_count = group['search_has_foreign_chars'].sum()
             
+            # Calculate average calorie variance across all scenarios for this specific turn
+            turn_variances = []
+            for _, scenario_group in group.groupby('base_session_id'):
+                std = scenario_group['extracted_calories'].std()
+                if pd.notna(std):
+                    turn_variances.append(std)
+            
+            avg_variance = np.mean(turn_variances) if turn_variances else np.nan
+            
             consistency_metrics.append({
                 "Turn Number": turn_num,
                 "Total Queries": turn_total,
                 "True Success Rate": f"{intent_acc:.1f}%",
-                "Failed Translations": f"{foreign_count} ({(foreign_count/turn_total)*100:.1f}%)"
+                "Failed Translations": f"{foreign_count} ({(foreign_count/turn_total)*100:.1f}%)",
+                "Avg Calorie Variance": f"±{avg_variance:.1f}" if pd.notna(avg_variance) else "N/A"
             })
         print(pd.DataFrame(consistency_metrics).to_string(index=False))
+        
+        print("\n--- Detailed Calorie Consistency by Scenario & Turn ---")
+        scenario_metrics = []
+        for (turn_num, base_id), group in df.groupby(['turn', 'base_session_id']):
+            english_query = group.iloc[0]['query']
+            cal_mean = group['extracted_calories'].mean()
+            cal_std = group['extracted_calories'].std()
+            
+            scenario_metrics.append({
+                "Turn": turn_num,
+                "Base Scenario (Eng)": english_query[:35] + "...",
+                "Avg Calories": f"{cal_mean:.1f} kcal" if pd.notna(cal_mean) else "N/A",
+                "Calorie Variance": f"±{cal_std:.1f}" if pd.notna(cal_std) else "N/A"
+            })
+        print(pd.DataFrame(scenario_metrics).to_string(index=False))
 
     if not failed_translations.empty:
         print("\n EXAMPLES OF FAILED TRANSLATIONS (Search terms sent to DB in foreign language):")
