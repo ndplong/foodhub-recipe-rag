@@ -18,7 +18,7 @@ def parse_quantity(quantity_str: str) -> float:
     
 @tool
 def suggest_recipe(
-    query: str,
+    search_query: str,
     beverage: Optional[Literal["Beverage"]] = None,  
     diet: Optional[STRICT_DIETS] = None,
     k: int = 10
@@ -29,7 +29,6 @@ def suggest_recipe(
     """
     must_conditions = []
     not_condition = []
-    search_query = query if query else "Delicious recipe"
 
     # --- 1. ADD FILTERS ---
     if beverage:

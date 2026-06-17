@@ -1,28 +1,88 @@
-from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage
+from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
 from .models import *
 from .state import SystemState, RecipeModifications, IngredientSelection
 from .tools import *
 from .prompts import *
 
+FASTTEXT_LANG_MAP = {
+    "zh": "Chinese",
+    "en": "English",
+    "fr": "French",
+    "pt": "Portuguese",
+    "es": "Spanish",
+    "ja": "Japanese",
+    "tr": "Turkish",
+    "ru": "Russian",
+    "ar": "Arabic",
+    "ko": "Korean",
+    "th": "Thai",
+    "it": "Italian",
+    "de": "German",
+    "vi": "Vietnamese",
+    "ms": "Malay",
+    "id": "Indonesian",
+    "tl": "Filipino",
+    "hi": "Hindi",
+    "pl": "Polish",
+    "cs": "Czech",
+    "nl": "Dutch",
+    "km": "Khmer",
+    "my": "Burmese",
+    "fa": "Persian",
+    "gu": "Gujarati",
+    "ur": "Urdu",
+    "te": "Telugu",
+    "mr": "Marathi",
+    "he": "Hebrew",
+    "bn": "Bengali",
+    "ta": "Tamil",
+    "uk": "Ukranian",
+    "bo": "Tibetan",
+    "kk": "Kazakh",
+    "mn": "Mongolian",
+    "ug": "Uyghur",
+    "yue": "Cantonese"
+}
+
 def extract_intent_node(state: SystemState):
     print("--- NODE: EXTRACTING INTENT ---")
+    has_recipe = bool(state.get("current_recipe") or state.get("current_recipe_ingredients"))
 
-    chain = intent_prompt | intent_llm
+    clarifying_question = "I'd love to help! To get us started, are we looking for something to eat, something to drink, or planning for a get-together?"
+
+    # modify_rule_block = """
+    #         * 'modify': The user is asking to change, substitute, add, or remove an ingredient in an existing recipe.
+    # """ if has_recipe else ""
+    
+    if has_recipe:
+        print("--- USING ACTIVE RECIPE SCHEMA ---")
+        chain = intent_prompt | active_intent_llm
+    else:
+        print("--- USING START SCHEMA ---")
+        chain = intent_prompt | start_intent_llm
+    
+    # intent_result = chain.invoke({"chat_history": state["messages"], "modify_rule_block": modify_rule_block})
     intent_result = chain.invoke({"chat_history": state["messages"]})
+                                 
+    search_query = intent_result.search_query
+    
+    if intent_result.mode == "suggest" and not search_query.strip():
+        search_query = state["messages"][-1].content
 
     print(f"--- EXTRACTED MODE: {intent_result.mode} ---")
     print(f"--- SEARCH QUERY: {intent_result.search_query} ---")
+    print(f"--- Final SEARCH QUERY: {search_query} ---")
     print(f"--- BEVERAGE: {intent_result.beverage} ---")
     print(f"--- DIET: {intent_result.diet} ---")
-    
+        
     return {
         "mode": intent_result.mode,
-        "search_query": intent_result.search_query,
+        "search_query": search_query,
         "beverage": intent_result.beverage,
         "diet": intent_result.diet,
-        "clarifying_question": intent_result.clarifying_question
+        "clarifying_question": intent_result.clarifying_question or clarifying_question
     }
-
+    
 def retrieve_recipes_node(state: dict):
     """Executes a semantic search in Qdrant applying the extracted filters with cross-encoder reranking."""
     
@@ -33,13 +93,13 @@ def retrieve_recipes_node(state: dict):
     diet = state.get('diet', None)
     
     results = suggest_recipe.invoke({
-        "query": query, 
+        "search_query": query, 
         "beverage": beverage,
         "diet": diet,
         "k": 5,
     })
     
-    print(f"Search result: \n" + "\n".join([r.get("content", "") for r in results]))
+    # print(f"Search result: \n" + "\n".join([r.get("content", "") for r in results]))
 
     return {
         "retrieved_recipes": results
@@ -90,13 +150,14 @@ def calculate_nutrition_node(state: SystemState):
 
         if ing_id in db_ingredients:
             payload = db_ingredients[ing_id]
-            
+            # print(f"\n--- PAYLOAD FOR {payload.get('Name')} ---")
+            # print(payload.keys())
             # Call your existing tool
             calc_nutri = calculate_ingredient_nutrition.invoke({
                 "base_metadata": payload,
                 "weight_in_grams": float(grams)
             })
-
+            # print(f"--- TOOL RETURNED: {calc_nutri} ---")
             full_breakdown.append({
                 "name": payload.get("Name"),
                 "weight_grams": grams,
@@ -111,6 +172,8 @@ def calculate_nutrition_node(state: SystemState):
         "total": {k: round(v, 2) for k, v in grand_totals.items()},
         "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
     }
+
+    # print("final totals: ", final_totals)
 
     return {
         "current_recipe": recipe,
@@ -128,7 +191,7 @@ def modify_recipe_node(state: SystemState):
     ingredient_list_str = "\n".join([f"- {ing['name']} ({ing['weight_grams']}g)" for ing in current_ingredients])
     
     # 1. Ask LLM for the list of modifications
-    chain = modification_prompt | small_llm.with_structured_output(RecipeModifications)
+    chain = modification_prompt | small_llm.with_structured_output(RecipeModifications, method="json_schema", strict=True)
     mod_result = chain.invoke({
         "ingredient_list_str": ingredient_list_str,
         "chat_history": state["messages"]
@@ -165,9 +228,10 @@ def modify_recipe_node(state: SystemState):
             if search_results:
                 options_str = "\n".join([f"[{idx}] {res['name']}" for idx, res in enumerate(search_results)])
                 
-                selector_chain = ingredient_selection_prompt | small_llm.with_structured_output(IngredientSelection)
+                selector_chain = ingredient_selection_prompt | small_llm.with_structured_output(IngredientSelection, method="json_schema", strict=True)
                 selection = selector_chain.invoke({
                     "new_ingredient_query": mod.new_ingredient_query,
+                    "recipe_name": state.get("current_recipe", {}).get("Recipe Name", ""),
                     "options_str": options_str
                 })
                 
@@ -192,7 +256,13 @@ def modify_recipe_node(state: SystemState):
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
                 
-    final_totals = {k: round(v, 2) for k, v in grand_totals.items()}
+    recipe = state.get("current_recipe", {})
+    servings = recipe.get("estimated_servings", 1)
+
+    final_totals = {
+        "total": {k: round(v, 2) for k, v in grand_totals.items()},
+        "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
+    }
 
     return {
         "current_recipe_ingredients": updated_ingredients,
@@ -219,7 +289,16 @@ def generate_response_node(state: SystemState):
     instruction_str = "\n".join([f"{i+1}. {step}" for i, step in enumerate(raw_directions)])
 
     nutri = state.get("total_nutrition", {})
-    full_nutrition_context = "\n".join([f"- {k}: {v}" for k, v in nutri.items()])
+    formatted_nutri_lines = []
+    if "per_serving" in nutri:
+        for k, v in nutri["per_serving"].items():
+            formatted_nutri_lines.append(f"- {k}: {v}")
+    else:
+        # Fallback if it's flat
+        for k, v in nutri.items():
+            formatted_nutri_lines.append(f"- {k}: {v}")
+            
+    full_nutrition_context = "\n".join(formatted_nutri_lines)
 
     # 1. Grab the original strings (for the measurements)
     raw_ingredients = recipe.get("ingredients", [])
@@ -251,7 +330,7 @@ def generate_response_node(state: SystemState):
             "instruction_str": instruction_str,
             "chat_history": state["messages"][-5:] 
         })
-
+    # print(f"👨‍🍳 CHEF AI SAYS:\n{response.content}")
     return {"messages": [response]}
 
 def summarize_memory_node(state: SystemState):
@@ -285,3 +364,71 @@ def summarize_memory_node(state: SystemState):
     print(f"-------------------------")
 
     return {"messages": delete_commands + [summary_message]}
+
+def translate_to_english_node(state: SystemState):
+    print("--- NODE: PRE-TRANSLATION (USER TO ENGLISH) ---")
+    
+    last_user_message = state["messages"][-1]
+    clean_text = last_user_message.content.replace("\n", " ")
+    
+    try:
+        predictions = lang_model.predict(clean_text)
+        detected_lang_code = predictions[0][0].replace("__label__", "")
+        
+        # MAP THE CODE TO THE FULL NAME
+        full_lang_name = FASTTEXT_LANG_MAP.get(detected_lang_code, detected_lang_code)
+        
+        print(f"--- DETECTED LANGUAGE: {full_lang_name} ({detected_lang_code}) ---")
+        
+        if detected_lang_code == 'en':
+            return {"user_language": "English"}
+            
+        # 1. Translate to English using Tencent/Qwen
+        prompt = f"Translate the following segment into English, without additional explanation.\n\n{last_user_message.content}"
+        english_translation = translation_llm.invoke(prompt).content.strip()
+        
+        # 2. Create a brand new HumanMessage pretending the user spoke English
+        new_english_msg = HumanMessage(content=english_translation)
+        
+        # 3. Queue the original foreign message for deletion!
+        delete_foreign_msg = RemoveMessage(id=last_user_message.id)
+        
+        # 4. Return BOTH the delete command and the new message (Saving the FULL string)
+        return {
+            "user_language": full_lang_name, 
+            "messages": [delete_foreign_msg, new_english_msg]
+        }
+
+    except Exception as e:
+        print(f"❌ ERROR IN PRE-TRANSLATION: {e}")
+        return {"user_language": "English"}
+
+
+def translate_to_user_lang_node(state: SystemState):
+    print("--- NODE: POST-TRANSLATION (ENGLISH TO USER) ---")
+    
+    user_language = state.get("user_language", "English")
+    
+    # If the user spoke English, we skip this step!
+    if user_language.lower() == "english":
+        print("--- NO TRANSLATION NEEDED ---")
+        return {"messages": []}
+        
+    # Grab the English recipe response that your generate_response_node just created
+    english_response = state["messages"][-1]
+    
+    prompt = f"Translate the following segment into {user_language}, without additional explanation.\n\n{english_response.content}"
+    
+    try:
+        translated_result = translation_llm.invoke(prompt)
+        
+        # We need to DELETE the English message from the state and REPLACE it with the translated one!
+        delete_english_msg = RemoveMessage(id=english_response.id)
+        final_translated_msg = AIMessage(content=translated_result.content)
+        
+        print(f"--- TRANSLATED RESPONSE TO {user_language.upper()} SUCCESSFULLY ---")
+        return {"messages": [delete_english_msg, final_translated_msg]}
+        
+    except Exception as e:
+        print(f"❌ ERROR IN POST-TRANSLATION: {e}")
+        return {"messages": []} # Failsafe: just show them the English version if it crashes

@@ -14,6 +14,7 @@ STRICT_DIETS = Literal[
 ]
 
 class SystemState(MessagesState):
+    user_language: Optional[str]
     mode: str
     search_query: str
     beverage: Optional[str]
@@ -24,7 +25,7 @@ class SystemState(MessagesState):
     current_recipe_ingredients: dict
     total_nutrition: dict
 
-class UserIntent(BaseModel):
+class BaseIntent(BaseModel):
     # reasoning: str = Field(
     #     description="Explain the step-by-step thought process behind the provided values."
     # )
@@ -35,16 +36,26 @@ class UserIntent(BaseModel):
         description="A highly descriptive search query. Include ALL constraints (e.g., 'Vegan Mexican dish under 30 minutes')."
     )
     beverage: Optional[Literal["Beverage"]] = Field(
-        description="ONLY use 'Beverage' if the user EXPLICITLY asks for a drink (e.g., juice, smoothie, coffee, tea). Otherwise return null."
+        description="If the user asks for a drink, return EXACTLY the string 'Beverage'. Otherwise, you MUST return null."
     )
 
     diet: Optional[STRICT_DIETS] = Field(
-        description="ONLY include a diet if it is EXPLICITLY stated (e.g., 'Vegan', 'Dairy Free', 'Lactose Free'). Do NOT infer from words like 'healthy' or 'light'. Otherwise return null."
+        description="Must be EXACTLY one of: 'Vegan', 'Vegetarian', 'Pescetarian', 'Gluten Free', 'Dairy Free', 'Nut Free', 'Alcoholic', 'Non-Alcoholic'. If not explicitly mentioned, you MUST return null."
     )
     clarifying_question: Optional[str] = Field(
-        description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, return null."
+        description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, you MUST return null."
     )
-
+    # is_complete: Literal[True] = Field(
+    #     description="You must always set this to true. It must be the final key in your JSON response."
+    # )
+class StartIntent(BaseIntent):
+    mode: Literal["suggest", "modify", "clarify"] = Field(
+        description="Return 'suggest' for recipe queries or 'clarify' if the request is vague."
+    )
+class ActiveRecipeIntent(BaseIntent):
+    mode: Literal["suggest", "modify", "clarify"] = Field(
+        description="Return 'suggest' for recipe queries, 'modify' to change ingredients,  or 'clarify' if the request is vague."
+    )
 class SingleModification(BaseModel):
     action: Literal["add", "remove", "substitute"] = Field(
         description="Is the user adding, removing, or swapping an ingredient?"
@@ -56,8 +67,7 @@ class SingleModification(BaseModel):
         description="A search query for the new ingredient to pull from the database. Null if just removing."
     )
     estimated_grams: int = Field(
-        description="The estimated weight in grams for the new ingredient. Default to 100 if unsure.",
-        default=100
+        description="The estimated weight in grams for the new ingredient. Default to 100 if unsure."
     )
 
 class RecipeModifications(BaseModel):
