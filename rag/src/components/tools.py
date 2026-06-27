@@ -19,6 +19,7 @@ def parse_quantity(quantity_str: str) -> float:
 @tool
 def suggest_recipe(
     search_query: str,
+    search_type: Literal["title", "ingredients"] = "title",
     beverage: Optional[Literal["Beverage"]] = None,  
     diet: Optional[STRICT_DIETS] = None,
     k: int = 10
@@ -61,13 +62,20 @@ def suggest_recipe(
     )
     
     search_params = qdrant_models.SearchParams(
-        hnsw_ef=128,
+        hnsw_ef=256,
         exact=False
     )
 
+    if search_type == "ingredients":
+        dense_search_query = f"Recipe containing the following ingredients: {search_query}"
+        prefetch_limit = max(k * 4, 20)
+    else:
+        dense_search_query = f"Recipe for {search_query}"
+        prefetch_limit = k
+
     # --- 2. EMBED THE QUERY INTO HYBRID VECTORS ---
     encoded_query = embedding_model.encode(
-        [search_query],
+        [dense_search_query],
         return_dense=True,
         return_sparse=True,
         return_colbert_vecs=False
@@ -88,14 +96,14 @@ def suggest_recipe(
             qdrant_models.Prefetch(
                 query=dense_query,
                 using="dense",
-                limit=k,
+                limit=prefetch_limit,
                 filter=qdrant_filter,
                 params=search_params
             ),
             qdrant_models.Prefetch(
                 query=sparse_query,
                 using="sparse",
-                limit=k,
+                limit=prefetch_limit,
                 filter=qdrant_filter,
             )
         ],
@@ -129,38 +137,6 @@ def suggest_recipe(
     
     print("\n".join([str(res["Recipe Name"]) for res in formatted_results if "Recipe Name" in res]))
 
-    return formatted_results
-
-@tool
-def modify_recipe(query: str, k: int = 20):
-    """
-    Extract the specific name of the ingredient the user wants to ADD or SUBSTITUTE. 
-    This tool retrieves technical ingredient records for nutritional mapping. 
-    Do not include the ingredient being replaced in the query string.
-    """
-    print(f"--- TOOL CALLED: modify_recipe | Query: {query} ---")
-    
-    # 1. Encode the query into a dense vector
-    encoded_query = embedding_model.encode([query], return_dense=True)
-    dense_vector = encoded_query['dense_vecs'][0].tolist()
-    
-    # 2. Search Qdrant directly using the named vector "dense"
-    search_results = qdrant_client.search(
-        collection_name=INGREDIENT_COLLECTION_NAME,
-        query_vector=("dense", dense_vector),
-        limit=k
-    )
-    
-    # 3. Format the results cleanly for the LLM
-    formatted_results = []
-    for point in search_results:
-        payload = point.payload if point.payload else {}
-        formatted_results.append({
-            "name": payload.get("Name", "Unknown Ingredient"),
-            "metadata": payload,
-            "relevance_score": point.score
-        })
-        
     return formatted_results
 
 @tool
@@ -201,64 +177,70 @@ def fetch_ingredient_by_id(id: int) -> Dict[str, Any]:
     }
 
 @tool
-def search_ingredients(queries: List[str], diet: Optional[STRICT_DIETS] = None, k: int = 5):
+def search_ingredient_keyword(keyword: str, k: int = 5):
     """
-    Search the ingredients database for MULTIPLE ingredients in a single network call,
-    optionally filtering by dietary restrictions.
+    Use this tool when you need a SPECIFIC ingredient by name (e.g., 'Chicken Breast', 'Garlic Powder').
+    It uses exact keyword matching to find the precise item in the database.
     """
-    print(f"--- TOOL CALLED: search_ingredients | Queries: {queries} | Diet: {diet} ---")
+    print(f"--- TOOL CALLED: search_ingredient_keyword | Query: {keyword} ---")
     
-    if not queries:
-        return []
-
-    # 1. Build the Qdrant Filter if a diet is specified
-    qdrant_filter = None
-    if diet:
-        qdrant_filter = qdrant_models.Filter(
-            must=[
-                qdrant_models.FieldCondition(
-                    key="dietary_tags", # <--- Matches the metadata key you added in map.py
-                    match=qdrant_models.MatchValue(value=diet)
-                )
-            ]
-        )
-
-    # 2. Embed ALL queries at the exact same time
-    encoded_queries = embedding_model.encode(queries, return_dense=True)
-    dense_vectors = encoded_queries['dense_vecs']
+    # Encode using BGEM3's lexical/sparse weights
+    encoded = embedding_model.encode([keyword], return_dense=False, return_sparse=True)
+    sparse_weights = encoded['lexical_weights'][0]
     
-    # 3. Build the batch request payload using QueryRequest, injecting the filter
-    query_requests = []
-    for vec in dense_vectors:
-        query_requests.append(
-            qdrant_models.QueryRequest(
-                query=vec.tolist(),
-                using="dense",
-                limit=k,
-                filter=qdrant_filter, # <--- Apply the filter here!
-                with_payload=True
-            )
-        )
-        
-    batch_results = qdrant_client.query_batch_points(
-        collection_name=INGREDIENT_COLLECTION_NAME,
-        requests=query_requests
+    sparse_query = qdrant_models.SparseVector(
+        indices=[int(idx) for idx in sparse_weights.keys()],
+        values=[float(val) for val in sparse_weights.values()]
     )
     
-    # 4. Format the nested results
-    formatted_batch = []
-    for response in batch_results:
-        formatted_single = []
-        for point in response.points:
-            payload = point.payload if point.payload else {}
-            formatted_single.append({
-                "name": payload.get("Name", "Unknown Ingredient"),
-                "metadata": payload,
-                "relevance_score": point.score
-            })
-        formatted_batch.append(formatted_single)
+    search_results = qdrant_client.search(
+        collection_name=INGREDIENT_COLLECTION_NAME,
+        query_vector=qdrant_models.NamedSparseVector(
+            name="sparse", 
+            vector=sparse_query
+        ),
+        limit=k
+    )
+    
+    formatted_results = []
+    for point in search_results:
+        payload = point.payload if point.payload else {}
+        formatted_results.append({
+            "name": payload.get("Name", "Unknown Ingredient"),
+            "metadata": payload,
+            "relevance_score": point.score
+        })
         
-    return formatted_batch
+    return formatted_results
+
+@tool
+def search_ingredient_substitute(query: str, k: int = 5):
+    """
+    Use this tool when you need a CONCEPTUAL SUBSTITUTE to fix a recipe's macros or match a diet 
+    (e.g., 'vegan alternative to butter', 'low carb thickener', 'high protein meat').
+    It uses semantic search to find ingredients that serve similar culinary purposes.
+    """
+    print(f"--- TOOL CALLED: search_ingredient_substitute | Query: {query} ---")
+    
+    encoded_query = embedding_model.encode([query], return_dense=True)
+    dense_vector = encoded_query['dense_vecs'][0].tolist()
+    
+    search_results = qdrant_client.search(
+        collection_name=INGREDIENT_COLLECTION_NAME,
+        query_vector=("dense", dense_vector),
+        limit=k
+    )
+    
+    formatted_results = []
+    for point in search_results:
+        payload = point.payload if point.payload else {}
+        formatted_results.append({
+            "name": payload.get("Name", "Unknown Ingredient"),
+            "metadata": payload,
+            "relevance_score": point.score
+        })
+        
+    return formatted_results
 
 @tool
 def calculate_ingredient_nutrition(base_metadata: Dict[str, Any], weight_in_grams: float) -> Dict[str, float]:

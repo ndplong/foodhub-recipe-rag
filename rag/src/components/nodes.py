@@ -1,8 +1,32 @@
 from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
-from .models import *
-from .state import SystemState, RecipeModifications, IngredientSelection
-from .tools import *
-from .prompts import *
+from .models import small_llm, qdrant_client, lang_model, translation_llm
+from .state import (
+    SystemState, 
+    StartIntent,
+    ActiveRecipeIntent,
+    RecipeConstraints, 
+    RecipeSelection, 
+    RecipeModifications, 
+    IngredientSelection
+)
+from .tools import (
+    search_ingredient_keyword, 
+    search_ingredient_substitute, 
+    calculate_ingredient_nutrition,
+    suggest_recipe
+)
+from .prompts import (
+    routing_prompt, 
+    extraction_prompt, 
+    recipe_selection_prompt, 
+    generation_prompt_title,
+    generation_prompt_ingredients, 
+    modification_prompt, 
+    modification_response_prompt, 
+    summarization_prompt, 
+    ingredient_selection_prompt
+)
+from config import INGREDIENT_COLLECTION_NAME
 
 FASTTEXT_LANG_MAP = {
     "zh": "Chinese",
@@ -44,43 +68,65 @@ FASTTEXT_LANG_MAP = {
     "yue": "Cantonese"
 }
 
-def extract_intent_node(state: SystemState):
-    print("--- NODE: EXTRACTING INTENT ---")
-    has_recipe = bool(state.get("current_recipe") or state.get("current_recipe_ingredients"))
-
-    clarifying_question = "I'd love to help! To get us started, are we looking for something to eat, something to drink, or planning for a get-together?"
-
-    # modify_rule_block = """
-    #         * 'modify': The user is asking to change, substitute, add, or remove an ingredient in an existing recipe.
-    # """ if has_recipe else ""
+def classify_intent_node(state: SystemState):
+    print("--- NODE: CLASSIFYING INTENT ---")
+    
+    has_recipe = bool(state.get("current_recipe")) or bool(state.get("current_recipe_ingredients"))
     
     if has_recipe:
-        print("--- USING ACTIVE RECIPE SCHEMA ---")
-        chain = intent_prompt | active_intent_llm
+        schema = ActiveRecipeIntent
+        instructions = """
+        CRITICAL RULES (Active Recipe Loaded):
+        1. 'suggest': User names a food, dish, or asks for a NEW recipe.
+        2. 'modify': User wants to change an ingredient or alter the macros of the CURRENT active recipe.
+        3. 'discuss': User is asking general nutrition/food questions.
+        4. 'clarify': Request is entirely vague (e.g., "I'm hungry").
+        """
     else:
-        print("--- USING START SCHEMA ---")
-        chain = intent_prompt | start_intent_llm
-    
-    # intent_result = chain.invoke({"chat_history": state["messages"], "modify_rule_block": modify_rule_block})
-    intent_result = chain.invoke({"chat_history": state["messages"]})
-                                 
-    search_query = intent_result.search_query
-    
-    if intent_result.mode == "suggest" and not search_query.strip():
-        search_query = state["messages"][-1].content
-
-    print(f"--- EXTRACTED MODE: {intent_result.mode} ---")
-    print(f"--- SEARCH QUERY: {intent_result.search_query} ---")
-    print(f"--- Final SEARCH QUERY: {search_query} ---")
-    print(f"--- BEVERAGE: {intent_result.beverage} ---")
-    print(f"--- DIET: {intent_result.diet} ---")
+        schema = StartIntent
+        instructions = """
+        CRITICAL RULES (No Recipe Loaded):
+        1. 'suggest': User names a food, dish, or explicitly asks for a recipe.
+        2. 'discuss': User is asking general nutrition/food questions.
+        3. 'clarify': Request is entirely vague (e.g., "I'm hungry").
+        """
         
+    chain = routing_prompt | small_llm.with_structured_output(schema, strict=True)
+    
+    result = chain.invoke({
+        "chat_history": state["messages"],
+        "mode_instructions": instructions.strip()
+    })
+    
+    print(f"--- ROUTED MODE: {result.mode} ---")
     return {
-        "mode": intent_result.mode,
-        "search_query": search_query,
-        "beverage": intent_result.beverage,
-        "diet": intent_result.diet,
-        "clarifying_question": intent_result.clarifying_question or clarifying_question
+        "mode": result.mode,
+        "clarifying_question": getattr(result, "clarifying_question", None)
+    }
+
+def extract_constraints_node(state: SystemState):
+    print("--- NODE: EXTRACTING CONSTRAINTS ---")
+    
+    user_profile_str = str(state.get("user_profile", {}))
+    
+    chain = extraction_prompt | small_llm.with_structured_output(RecipeConstraints, strict=True)
+    result = chain.invoke({
+        "chat_history": state["messages"],
+        "user_profile_str": user_profile_str
+    })
+    
+    print(f"--- SEARCH QUERY: {result.search_query} ---")
+    print(f"--- SEARCH TYPE: {result.search_type} ---")
+    print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
+    
+    return {
+        "search_query": result.search_query,
+        "search_type": result.search_type,
+        "beverage": result.beverage,
+        "diet": result.diet,
+        "target_calories": result.target_calories,
+        "target_protein": result.target_protein,
+        "target_carbs": result.target_carbs
     }
     
 def retrieve_recipes_node(state: dict):
@@ -89,14 +135,16 @@ def retrieve_recipes_node(state: dict):
     print("--- RETRIEVING RECIPES ---")
 
     query = state.get("search_query", "")
+    search_type = state.get("search_type", "title")
     beverage = state.get("beverage", None)
     diet = state.get('diet', None)
     
     results = suggest_recipe.invoke({
-        "search_query": query, 
+        "search_query": query,
+        "search_type": search_type,
         "beverage": beverage,
         "diet": diet,
-        "k": 5,
+        "k": 5, 
     })
     
     # print(f"Search result: \n" + "\n".join([r.get("content", "") for r in results]))
@@ -105,6 +153,40 @@ def retrieve_recipes_node(state: dict):
         "retrieved_recipes": results
     }
 
+def select_recipe_node(state: SystemState):
+    print("--- NODE: SELECTING BEST RECIPE (LLM RERANKER) ---")
+    
+    recipes = state.get("retrieved_recipes", [])
+    if not recipes:
+        return {"retrieved_recipes": []}
+    
+    if state.get("search_type") == "title":
+        print(f"--- BYPASSING RERANKER (Title Match): {recipes[0].get('Recipe Name')} ---")
+        return {"retrieved_recipes": recipes}
+
+    options_list = []
+    for i, r in enumerate(recipes):
+        name = r.get('Recipe Name', '')
+        
+        raw_ings = r.get('ingredients', [])
+        ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
+        
+        options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
+        
+    options_str = "\n\n".join(options_list)
+    
+    chain = recipe_selection_prompt | small_llm.with_structured_output(RecipeSelection, strict=True)
+    selection = chain.invoke({
+        "options_str": options_str,
+        "chat_history": state["messages"][-3:] 
+    })
+    
+    best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
+    selected_recipe = recipes.pop(best_idx)
+    recipes.insert(0, selected_recipe)
+    
+    print(f"--- CHOSE RECIPE: {selected_recipe.get('Recipe Name')} ---")
+    return {"retrieved_recipes": recipes}
 
 def calculate_nutrition_node(state: SystemState):
     """
@@ -181,25 +263,94 @@ def calculate_nutrition_node(state: SystemState):
         "total_nutrition": final_totals # Now contains both total and per-serving
     }
 
+def scale_recipe_node(state: SystemState):
+    print("--- NODE: AUTO-SCALING MACROS ---")
+    
+    target_cal = state.get("target_calories")
+    target_pro = state.get("target_protein")
+    
+    # If no targets requested, skip scaling
+    if not target_cal and not target_pro:
+        return state 
+        
+    current_nutri = state["total_nutrition"].get("per_serving", {})
+    current_cal = current_nutri.get("Calories (kcal)", 0)
+    current_pro = current_nutri.get("Protein (g)", 0)
+    
+    if current_cal == 0: 
+        return state
+        
+    multiplier = 1.0
+    if target_cal:
+        multiplier = min(multiplier, target_cal / current_cal)
+    if target_pro:
+        # Prevent massive protein scaling if it blows out calories entirely
+        pro_multiplier = target_pro / (current_pro if current_pro > 0 else 1)
+        multiplier = max(multiplier, pro_multiplier)
+        
+    print(f"--- CALCULATED MULTIPLIER: {round(multiplier, 2)} ---")
+        
+    # If the multiplier is too extreme, mathematical scaling failed. We must substitute ingredients.
+    if multiplier > 1.5 or multiplier < 0.6:
+        print("--- SCALING FAILED: ROUTING TO MODIFICATION ENGINE ---")
+        return {"mode": "modify"} # Force the router to trigger modification
+        
+    # Otherwise, apply the scaling!
+    updated_ingredients = []
+    grand_totals = {}
+    
+    for ing in state["current_recipe_ingredients"]:
+        new_weight = ing["weight_grams"] * multiplier
+        new_nutrition = calculate_ingredient_nutrition.invoke({
+            "base_metadata": ing["nutrition"], 
+            "weight_in_grams": new_weight
+        })
+        updated_ingredients.append({
+            "name": ing["name"],
+            "weight_grams": round(new_weight, 1),
+            "nutrition": new_nutrition
+        })
+        for key, value in new_nutrition.items():
+            if isinstance(value, (int, float)):
+                grand_totals[key] = grand_totals.get(key, 0.0) + value
+
+    servings = state.get("current_recipe", {}).get("estimated_servings", 1)
+    final_totals = {
+        "total": {k: round(v, 2) for k, v in grand_totals.items()},
+        "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
+    }
+
+    return {
+        "current_recipe_ingredients": updated_ingredients,
+        "total_nutrition": final_totals
+    }
+
 def modify_recipe_node(state: SystemState):
     print("--- NODE: MODIFYING RECIPE ---")
     
     current_ingredients = state.get("current_recipe_ingredients", [])
     if not current_ingredients:
-        return {"messages": [AIMessage(content="No recipe loaded!")]}
+        return {"messages": [AIMessage(content="No recipe loaded to modify!")]}
 
     ingredient_list_str = "\n".join([f"- {ing['name']} ({ing['weight_grams']}g)" for ing in current_ingredients])
     
-    # 1. Ask LLM for the list of modifications
+    current_nutri = state.get("total_nutrition", {}).get("per_serving", {})
+    
     chain = modification_prompt | small_llm.with_structured_output(RecipeModifications, method="json_schema", strict=True)
     mod_result = chain.invoke({
         "ingredient_list_str": ingredient_list_str,
+        "target_calories": state.get("target_calories", "N/A"),
+        "target_protein": state.get("target_protein", "N/A"),
+        "target_carbs": state.get("target_carbs", "N/A"),
+        "current_calories": current_nutri.get("Calories (kcal)", 0),
+        "current_protein": current_nutri.get("Protein (g)", 0),
+        "current_carbs": current_nutri.get("Carbohydrates (g)", 0),
         "chat_history": state["messages"]
     })
     
     updated_ingredients = current_ingredients.copy()
     
-    # 2. Handle Removals FIRST
+    # 1. Handle Removals FIRST
     for mod in mod_result.modifications:
         if mod.action in ["remove", "substitute"] and mod.old_ingredient_name:
             updated_ingredients = [
@@ -207,28 +358,21 @@ def modify_recipe_node(state: SystemState):
                 if ing['name'].lower() != mod.old_ingredient_name.lower()
             ]
             
-    # 3. Gather all New Ingredients for a BATCH search
-    additions = [mod for mod in mod_result.modifications if mod.action in ["add", "substitute"] and mod.new_ingredient_query]
-    
-    if additions:
-        queries = [mod.new_ingredient_query for mod in additions]
-
-        current_diet = state.get("diet")
-        
-        batch_results = search_ingredients.invoke({
-            "queries": queries, 
-            "diet": current_diet, 
-            "k": 5
-        })
-        
-        # 4. Loop through the batch results to let the LLM pick the best match
-        for i, mod in enumerate(additions):
-            search_results = batch_results[i]
+    # 2. Handle Additions/Substitutions utilizing the DUAL-TOOL split
+    for mod in mod_result.modifications:
+        if mod.action in ["add", "substitute"] and mod.new_ingredient_query:
+            
+            # Route to the correct Qdrant search tool
+            if mod.search_strategy == "exact_keyword":
+                search_results = search_ingredient_keyword.invoke({"keyword": mod.new_ingredient_query, "k": 3})
+            else:
+                search_results = search_ingredient_substitute.invoke({"query": mod.new_ingredient_query, "k": 3})
             
             if search_results:
                 options_str = "\n".join([f"[{idx}] {res['name']}" for idx, res in enumerate(search_results)])
                 
-                selector_chain = ingredient_selection_prompt | small_llm.with_structured_output(IngredientSelection, method="json_schema", strict=True)
+                # LLM picks the best match from the chosen tool's results
+                selector_chain = ingredient_selection_prompt | small_llm.with_structured_output(IngredientSelection, strict=True)
                 selection = selector_chain.invoke({
                     "new_ingredient_query": mod.new_ingredient_query,
                     "recipe_name": state.get("current_recipe", {}).get("Recipe Name", ""),
@@ -249,16 +393,14 @@ def modify_recipe_node(state: SystemState):
                     "nutrition": new_nutrition
                 })
 
-    # 5. Recalculate Totals (unchanged)
+    # 3. Recalculate Totals
     grand_totals = {}
     for ing in updated_ingredients:
         for key, value in ing.get("nutrition", {}).items():
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
                 
-    recipe = state.get("current_recipe", {})
-    servings = recipe.get("estimated_servings", 1)
-
+    servings = state.get("current_recipe", {}).get("estimated_servings", 1)
     final_totals = {
         "total": {k: round(v, 2) for k, v in grand_totals.items()},
         "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
@@ -294,7 +436,6 @@ def generate_response_node(state: SystemState):
         for k, v in nutri["per_serving"].items():
             formatted_nutri_lines.append(f"- {k}: {v}")
     else:
-        # Fallback if it's flat
         for k, v in nutri.items():
             formatted_nutri_lines.append(f"- {k}: {v}")
             
@@ -304,10 +445,12 @@ def generate_response_node(state: SystemState):
     raw_ingredients = recipe.get("ingredients", [])
     original_ingredient_list_str = "\n".join([f"- {ing}" for ing in raw_ingredients])
 
+    search_type = state.get("search_type", "title")
+
     if state.get("mode") == "modify":
         chain = modification_response_prompt | small_llm
         
-        # 2. Grab the modified database names (to prevent hallucinations)
+        # 2. Grab the modified database names)
         current_ingredients = state.get("current_recipe_ingredients", [])
         updated_db_ingredients = "\n".join([f"- {ing['name']} ({ing['weight_grams']}g)" for ing in current_ingredients])
         
@@ -315,55 +458,66 @@ def generate_response_node(state: SystemState):
             "recipe_name": recipe_name,
             "servings": recipe.get("estimated_servings", 1),
             "full_nutrition_context": full_nutrition_context,
-            "original_ingredient_list_str": original_ingredient_list_str, # Pass original
+            "original_ingredient_list_str": original_ingredient_list_str,
             "updated_db_ingredients": updated_db_ingredients,
             "instruction_str": instruction_str,
             "chat_history": state["messages"][-5:] 
         })
-    else:
-        chain = generation_prompt | small_llm
+    elif search_type == "ingredients":
+        chain = generation_prompt_ingredients | small_llm
         response = chain.invoke({
             "recipe_name": recipe_name,
             "servings": recipe.get("estimated_servings", 1),
             "full_nutrition_context": full_nutrition_context,
-            "ingredient_list_str": original_ingredient_list_str, # Use original for standard suggestions
+            "ingredient_list_str": original_ingredient_list_str,
             "instruction_str": instruction_str,
             "chat_history": state["messages"][-5:] 
         })
-    # print(f"👨‍🍳 CHEF AI SAYS:\n{response.content}")
+        
+    else: # search_type == "title"
+        chain = generation_prompt_title | small_llm
+        response = chain.invoke({
+            "recipe_name": recipe_name,
+            "servings": recipe.get("estimated_servings", 1),
+            "full_nutrition_context": full_nutrition_context,
+            "ingredient_list_str": original_ingredient_list_str,
+            "instruction_str": instruction_str,
+            "chat_history": state["messages"][-5:] 
+        })
+    # print(f"AI SAYS:\n{response.content}")
     return {"messages": [response]}
 
 def summarize_memory_node(state: SystemState):
-    """Compresses old conversation history into a single SystemMessage."""
-    
-    print("--- NODE: SUMMARIZING MEMORY ---")
+    print("--- NODE: SUMMARIZING MEMORY & EXTRACTING PROFILE ---")
     
     messages = state["messages"]
     
+    # 1. Update Long-Term Profile
+    history_text_recent = "\n".join([f"{m.type}: {m.content}" for m in messages[-4:]])
+    chain = summarization_prompt | small_llm
+    profile_update = chain.invoke({"history_text": history_text_recent})
+    
+    current_profile = state.get("user_profile", {})
+    # Storing the LLM's observation in the profile dict
+    current_profile["preferences"] = profile_update.content 
+    
+    # 2. Short-Term Compression
     if len(messages) <= 6:
-        return {"messages": []} 
+        return {"user_profile": current_profile} 
         
     messages_to_summarize = messages[:-2]
-    
-    history_text = "\n".join([f"{m.type}: {m.content}" for m in messages_to_summarize])
-    
-    chain = summarization_prompt | small_llm
-    
-    response = chain.invoke({"history_text": history_text})
+    history_text_full = "\n".join([f"{m.type}: {m.content}" for m in messages_to_summarize])
     
     summary_message = SystemMessage(
-        content=f"Summary of previous conversation: {response.content}"
+        content=f"Summary of previous conversation: {history_text_full[-300:]}"
     )
     
     delete_commands = [RemoveMessage(id=m.id) for m in messages_to_summarize]
-    
-    print(f"--- MEMORY COMPRESSED ---")
-    print(f"Old Message Count: {len(messages)}")
-    print(f"New Summary Generated: {response.content}")
-    print(f"Messages Deleted: {len(delete_commands)}")
-    print(f"-------------------------")
 
-    return {"messages": delete_commands + [summary_message]}
+    return {
+        "user_profile": current_profile,
+        "messages": delete_commands + [summary_message]
+    }
 
 def translate_to_english_node(state: SystemState):
     print("--- NODE: PRE-TRANSLATION (USER TO ENGLISH) ---")

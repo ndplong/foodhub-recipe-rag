@@ -1,5 +1,3 @@
-import os
-from dotenv import load_dotenv
 from qdrant_client import QdrantClient
 from langchain_openai import ChatOpenAI
 from langchain_ollama import ChatOllama
@@ -23,8 +21,8 @@ small_llm = ChatOpenAI(
     api_key="none",
     model=LLM_MODEL_NAME,
     temperature=0.3,
-    presence_penalty=0.2,   # Gently discourages repeating the exact same phrases
-    frequency_penalty=0.2,  # Gently discourages overusing the exact same words
+    presence_penalty=0.2,
+    frequency_penalty=0.2,
     stop=["<|im_end|>", "<|endoftext|>"]
 )
 
@@ -34,8 +32,8 @@ intent_llm_base = ChatOpenAI(
     model=LLM_MODEL_NAME,
     temperature=0.1,
     max_tokens=1024,
-    presence_penalty=0.2,   # Gently discourages repeating the exact same phrases
-    frequency_penalty=0.2,  # Gently discourages overusing the exact same words
+    presence_penalty=0.2,
+    frequency_penalty=0.2,
     stop=["<|im_end|>", "<|endoftext|>"]
 )
 
