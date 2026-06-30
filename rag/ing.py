@@ -55,8 +55,6 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
             except (ValueError, SyntaxError):
                 metadata[col] = []
 
-        # 4. Handle Nested JSON Columns (mapped_ingredients)
-        # This contains dictionaries. json.loads is usually better if it's strict JSON
         mapped_val = row.get('mapped_ingredients', "[]")
         try:
             # Try json.loads first, fallback to ast.literal_eval
@@ -138,7 +136,6 @@ def ingest_collection(collection_name: str, filename: str, doc_type: str, batch_
         hnsw_config=models.HnswConfigDiff(m=16, ef_construct=300)
     )
 
-    # Dynamically create the payload index based on whether we are loading recipes or ingredients
     qdrant_client.create_payload_index(collection_name, id_key, field_schema="integer")
 
     if doc_type == "recipe":
@@ -155,7 +152,6 @@ def ingest_collection(collection_name: str, filename: str, doc_type: str, batch_
         batch_docs = docs[i:i+batch_size]
         texts = [doc.page_content for doc in batch_docs]
         
-        # Generate both Dense and Sparse embeddings
         embeddings = model.encode(texts, return_dense=True, return_sparse=True, return_colbert_vecs=False)
         
         dense_vecs = embeddings['dense_vecs']
@@ -169,7 +165,6 @@ def ingest_collection(collection_name: str, filename: str, doc_type: str, batch_
             payload = doc.metadata.copy()
             payload["page_content"] = doc.page_content
             
-            # Safely grab the correct ID dynamically 
             point_id = int(doc.metadata.get(id_key))
 
             points.append(models.PointStruct(
