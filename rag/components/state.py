@@ -18,6 +18,7 @@ class SystemState(MessagesState):
     user_profile: Dict[str, Any]
     mode: str # 'suggest', 'modify', 'clarify', 'discuss'
     search_query: str
+    search_type: Optional[str]
     beverage: Optional[str]
     diet: Optional[str]
     target_calories: Optional[int]
@@ -31,6 +32,9 @@ class SystemState(MessagesState):
 
 class StartIntent(BaseModel):
     """Schema for when NO recipe is loaded."""
+    reasoning: str = Field(
+        description="Briefly explain the user's core intent and why a specific mode is the best fit."
+    )
     mode: Literal["suggest", "clarify", "discuss"] = Field(
         description="Route to 'suggest' for new recipes, 'discuss' for general food/cooking chat, or 'clarify' if vague."
     )
@@ -40,6 +44,9 @@ class StartIntent(BaseModel):
 
 class ActiveRecipeIntent(BaseModel):
     """Schema for when an Active Recipe IS loaded."""
+    reasoning: str = Field(
+        description="Briefly explain the user's core intent and why a specific mode is the best fit."
+    )
     mode: Literal["suggest", "modify", "clarify", "discuss"] = Field(
         description="Route to 'suggest' for new recipes, 'modify' to change ingredients, 'discuss' for general food chat, or 'clarify' if vague."
     )
@@ -80,6 +87,10 @@ class RecipeConstraints(BaseModel):
         default=None, 
         description="Target maximum carbs in grams if requested. Otherwise null."
     )
+    target_servings: Optional[int] = Field(
+        default=None, 
+        description="The number of people the user wants to feed or the desired serving size. Otherwise null."
+    )
 
 class RecipeSelection(BaseModel):
     best_index: int = Field(
@@ -87,20 +98,27 @@ class RecipeSelection(BaseModel):
     )
 
 class SingleModification(BaseModel):
-    action: Literal["add", "remove", "substitute"] = Field(
-        description="Is the user adding, removing, or swapping an ingredient?"
+    action: Literal["add", "remove", "substitute", "reduce"] = Field(
+        description=(
+            "What to do with the ingredient: "
+            "'add' to add a new ingredient, "
+            "'remove' to remove one entirely, "
+            "'substitute' to swap one for another, "
+            "'reduce' to keep the ingredient but use less of it (e.g. 'less sweet', 'less salty', 'less butter'). "
+            "IMPORTANT: use 'reduce' not 'remove' when the user wants less of something."
+        )
     )
     old_ingredient_name: Optional[str] = Field(
-        description="The exact name of the current ingredient to remove or substitute. Null if adding."
+        description="The exact name of the current ingredient to remove, substitute, or reduce. Null only when adding."
     )
     new_ingredient_query: Optional[str] = Field(
-        description="A search query for the new ingredient to pull from the database. Null if just removing."
+        description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
     search_strategy: Literal["exact_keyword", "semantic_substitute"] = Field(
-        description="Use 'exact_keyword' for specific items (e.g., 'Chicken Breast'). Use 'semantic_substitute' for conceptual swaps (e.g., 'vegan butter alternative')."
+        description="Use 'exact_keyword' for specific items (e.g., 'Chicken Breast'). Use 'semantic_substitute' for conceptual swaps (e.g., 'vegan butter alternative'). For 'remove' and 'reduce', default to 'exact_keyword'."
     )
     estimated_grams: int = Field(
-        description="The estimated weight in grams for the new ingredient. Default to 100 if unsure."
+        description="For 'add'/'substitute': target weight in grams of the new ingredient (default 100). For 'reduce': the NEW reduced weight in grams (e.g. if original is 100g and user wants less, put 50). For 'remove': put 0."
     )
 
 class RecipeModifications(BaseModel):

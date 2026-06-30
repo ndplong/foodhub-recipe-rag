@@ -1,12 +1,13 @@
 import time
+import uuid
 from langchain_core.messages import HumanMessage
-from agent import app
+from rag.agent import app
 
-def start_culinary_session():
-    print("Welcome to your Culinary RAG Assistant!")
+def start_culinary_session(session_id: str = "default_session"):
+    print(f"Welcome to your Culinary RAG Assistant! (Session: {session_id})")
     print("Type 'exit' to quit.\n")
 
-    config = {"configurable": {"thread_id": "user_session_01"}}
+    config = {"configurable": {"thread_id": session_id}}
 
     while True:
         user_input = input("You: ")
@@ -47,4 +48,5 @@ def start_culinary_session():
         print(f"TOTAL TIME: {total_latency:.2f} seconds\n")
 
 if __name__ == "__main__":
-    start_culinary_session()
+    random_session = str(uuid.uuid4())
+    start_culinary_session(session_id=random_session)

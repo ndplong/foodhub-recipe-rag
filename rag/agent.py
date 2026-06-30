@@ -1,35 +1,40 @@
 from langgraph.graph import StateGraph, START, END
-from rag.src.components.nodes import (
+from rag.components.nodes import (
     classify_intent_node,
     extract_constraints_node,
     retrieve_recipes_node,
     select_recipe_node,
     calculate_nutrition_node,
-    scale_recipe_node,
+    scale_servings_node,
+    scale_macros_node,
     modify_recipe_node,
     generate_response_node,
     summarize_memory_node,
     translate_to_english_node,
     translate_to_user_lang_node
 )
-from rag.src.components.state import SystemState
+from rag.components.state import SystemState
 from langgraph.checkpoint.memory import MemorySaver
 
 workflow = StateGraph(SystemState)
 memory = MemorySaver()
 
+# Register all distinct nodes
 workflow.add_node("classify_intent", classify_intent_node)
 workflow.add_node("extract_constraints", extract_constraints_node)
 workflow.add_node("recipe_retrieval", retrieve_recipes_node)
 workflow.add_node("select_recipe", select_recipe_node)
 workflow.add_node("nutrition_engine", calculate_nutrition_node)
-workflow.add_node("scale_recipe", scale_recipe_node)
+workflow.add_node("scale_servings", scale_servings_node)
+workflow.add_node("scale_macros", scale_macros_node)
 workflow.add_node("modification_engine", modify_recipe_node)
 workflow.add_node("response_generator", generate_response_node)
 workflow.add_node("conversation_summarizer", summarize_memory_node)
 
 workflow.add_node("eng_translation", translate_to_english_node)
 workflow.add_node("user_translation", translate_to_user_lang_node)
+
+# --- ROUTING LOGIC ---
 
 def route_from_intent(state: SystemState):
     """Decides if we need to search databases or just chat."""
@@ -52,12 +57,45 @@ def route_from_constraints(state: SystemState):
     else:
         return "modification_engine"
 
-def route_from_scaling(state: SystemState):
-    """Checks if mathematical scaling was enough, or if we need LLM substitutions."""
+def route_after_servings(state: SystemState):
+    if not state.get("current_recipe"):
+        return "scale_macros"
+
     if state.get("mode") == "modify":
-        print("--- ROUTER FLAG: Auto-scaling limits exceeded. Routing to LLM modification ---")
         return "modification_engine"
-    return "response_generator"
+
+    current_nutri = state.get("total_nutrition", {}).get("per_serving", {})
+    current_cal = current_nutri.get("Calories (kcal)", 0)
+    current_pro = current_nutri.get("Protein (g)", 0)
+    current_carbs = current_nutri.get("Carbohydrates (g)", 0)
+    target_cal = state.get("target_calories")
+    target_pro = state.get("target_protein")
+    target_carbs = state.get("target_carbs")
+
+    if current_cal == 0:
+        return "scale_macros"
+
+    # Check each target for extreme deviation
+    if target_cal:
+        if not (0.6 <= target_cal / current_cal <= 1.5):
+            print(f"--- ROUTER: Calorie scaling extreme, routing to modification ---")
+            return "modification_engine"
+
+    if target_pro and current_pro > 0:
+        if not (0.6 <= target_pro / current_pro <= 1.5):
+            print(f"--- ROUTER: Protein scaling extreme, routing to modification ---")
+            return "modification_engine"
+
+    if target_carbs:
+        if current_carbs > 0 and not (0.6 <= target_carbs / current_carbs <= 1.5):
+            print(f"--- ROUTER: Carb scaling extreme, routing to modification ---")
+            return "modification_engine"
+
+    print("--- ROUTER: All targets within safe range, routing to macro scaling ---")
+    return "scale_macros"
+
+
+# --- GRAPH EDGES ---
 
 workflow.add_edge(START, "classify_intent")
 
@@ -81,20 +119,22 @@ workflow.add_conditional_edges(
 
 workflow.add_edge("recipe_retrieval", "select_recipe")
 workflow.add_edge("select_recipe", "nutrition_engine")
-workflow.add_edge("nutrition_engine", "scale_recipe")
+
+workflow.add_edge("nutrition_engine", "scale_servings")
 
 workflow.add_conditional_edges(
-    "scale_recipe",
-    route_from_scaling,
+    "scale_servings",
+    route_after_servings,
     {
         "modification_engine": "modification_engine",
-        "response_generator": "response_generator"
+        "scale_macros": "scale_macros"
     }
 )
 
-workflow.add_edge("modification_engine", "response_generator")
+workflow.add_edge("modification_engine", "scale_macros")
+
+workflow.add_edge("scale_macros", "response_generator")
 workflow.add_edge("response_generator", "conversation_summarizer")
 workflow.add_edge("conversation_summarizer", END)
 
-# app = workflow.compile(checkpointer=memory)
-app = workflow.compile()
+app = workflow.compile(checkpointer=memory)

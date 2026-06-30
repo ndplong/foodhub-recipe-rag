@@ -1,0 +1,15 @@
+# .dockerignore
+.git/
+.gitignore
+.venv/
+__pycache__/
+Report/
+data/output/
+data/log/
+data/cache
+tests/
+*.zip
+.langgraph_api
+langgraph.json
+.deepeval
+lid.176.ftz
