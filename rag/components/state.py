@@ -29,7 +29,12 @@ class SystemState(MessagesState):
     current_recipe: dict
     current_recipe_ingredients: List[dict]
     total_nutrition: dict
-
+    applied_modifications: Optional[List[str]]
+    failed_searches: Optional[List[str]]
+    validation_passed: Optional[bool]
+    validation_feedback: Optional[str]
+    suspected_violators: Optional[str]
+    modification_plan: Optional[str]
 class StartIntent(BaseModel):
     """Schema for when NO recipe is loaded."""
     reasoning: str = Field(
@@ -108,17 +113,21 @@ class SingleModification(BaseModel):
             "IMPORTANT: use 'reduce' not 'remove' when the user wants less of something."
         )
     )
-    old_ingredient_name: Optional[str] = Field(
-        description="The exact name of the current ingredient to remove, substitute, or reduce. Null only when adding."
+    # diet_compliance_reasoning: str = Field(
+    #     description="ONE short phrase (max ~8 words), NOT a step-by-step explanation. Detailed diet reasoning was already done in the modification plan above — do not repeat it here. If a strict diet was requested, state only the compliance verdict, e.g. 'violates Vegan, swapping to plant-based' or 'already compliant'. If no diet is requested, output 'N/A'."
+    # )
+    old_ingredient_index: Optional[int] = Field(
+        default=None,
+        description="The 0-based integer index of the current ingredient to remove, substitute, or reduce. Null only when adding."
     )
     new_ingredient_query: Optional[str] = Field(
         description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
-    search_strategy: Literal["exact_keyword", "semantic_substitute"] = Field(
-        description="Use 'exact_keyword' for specific items (e.g., 'Chicken Breast'). Use 'semantic_substitute' for conceptual swaps (e.g., 'vegan butter alternative'). For 'remove' and 'reduce', default to 'exact_keyword'."
-    )
-    estimated_grams: int = Field(
-        description="For 'add'/'substitute': target weight in grams of the new ingredient (default 100). For 'reduce': the NEW reduced weight in grams (e.g. if original is 100g and user wants less, put 50). For 'remove': put 0."
+    # search_strategy: Literal["exact_keyword", "semantic_substitute"] = Field(
+    #     description="Use 'exact_keyword' for specific items (e.g., 'Chicken Breast'). Use 'semantic_substitute' for conceptual swaps (e.g., 'vegan butter alternative'). For 'remove' and 'reduce', default to 'exact_keyword'."
+    # )
+    estimated_grams: float = Field(
+        description="Calculate the required weight of the NEW ingredient. Do NOT just copy the old weight blindly. (e.g., If replacing 100g of sugar with liquid stevia, the new weight should be much lower. If replacing 50g of fresh herbs with dried herbs, divide by 3). For 'remove', put 0."
     )
 
 class RecipeModifications(BaseModel):
@@ -129,4 +138,9 @@ class RecipeModifications(BaseModel):
 class IngredientSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most logical ingredient for a cooking recipe. Pick raw/whole ingredients over processed ones if applicable."
+    )
+
+class BatchIngredientSelection(BaseModel):
+    selections: List[int] = Field(
+        description="For each pending ingredient query IN ORDER, the integer best_index chosen from its own options list. Use -1 if none of that query's options are a valid culinary ingredient."
     )

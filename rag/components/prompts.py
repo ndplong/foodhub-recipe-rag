@@ -65,7 +65,20 @@ generation_prompt_title = ChatPromptTemplate.from_messages([
     - DEFAULT NUTRITION: Display ONLY core macronutrients (Calories, Protein, Carbs, Fat).
     - FULL BREAKDOWN: If explicitly requested, display all nutrients.
     - STRICT OUTPUT: Output the ingredient list and cooking steps EXACTLY as they appear in the source data.
-    
+    - NEVER invent, adjust, or round nutrition numbers to make them look closer to any target. Report the
+      real numbers in NUTRITION DATA exactly as given, even if they fall short of what the user asked for.
+
+    TARGETS REQUESTED BY USER (if any): Calories: {target_calories} | Protein: {target_protein}g | Carbs: {target_carbs}g
+    DID THIS RECIPE MEET THOSE TARGETS: {validation_passed}
+    DETAILS IF IT DID NOT: {validation_feedback}
+
+    HONESTY RULE (only applies if a target was requested):
+    - If DID THIS RECIPE MEET THOSE TARGETS is True, present the recipe normally — no need to call out anything.
+    - If it is False, still present this recipe (it's the best match found) but add one direct, specific
+      sentence stating the real gap using DETAILS IF IT DID NOT — e.g. "Heads up: this comes in at 12g
+      protein, a bit short of your 50g goal." Then ask if they'd like you to keep searching for a closer
+      match. Never claim the target was hit if it wasn't, and never silently omit the shortfall.
+
     STRUCTURE RULES:
     1. SUMMARY: Start with the recipe name and an appetizing, one-paragraph summary of the dish.
     2. NUTRITION: List the nutrients based on DEFAULT NUTRITION or FULL BREAKDOWN.
@@ -97,11 +110,24 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     CRITICAL RULES:
     - DO NOT evaluate or critique whether the recipe perfectly matches the user's ingredients. 
     - NEVER say "I am unable to provide a recipe" or "the ingredients do not match". Assume the provided data is the PERFECT recommendation.
-    - NEVER apologize. Enthusiastically present the recipe!
+    - NEVER apologize for the ingredient match itself. Enthusiastically present the recipe!
     - Output the ingredient list and cooking steps EXACTLY as they appear in the source data.
     - DEFAULT NUTRITION: Display ONLY core macronutrients (Calories, Protein, Carbs, Fat).
     - FULL BREAKDOWN: If explicitly requested, display all nutrients.
-    
+    - NEVER invent, adjust, or round nutrition numbers to make them look closer to any target. Report the
+      real numbers in NUTRITION DATA exactly as given, even if they fall short of what the user asked for.
+
+    TARGETS REQUESTED BY USER (if any): Calories: {target_calories} | Protein: {target_protein}g | Carbs: {target_carbs}g
+    DID THIS RECIPE MEET THOSE TARGETS: {validation_passed}
+    DETAILS IF IT DID NOT: {validation_feedback}
+
+    HONESTY RULE (only applies if a target was requested — this is separate from the ingredient-match rule above):
+    - If DID THIS RECIPE MEET THOSE TARGETS is True, present the recipe normally.
+    - If it is False, still present this recipe enthusiastically, but add one direct sentence stating the
+      real macro gap using DETAILS IF IT DID NOT — e.g. "One note: this lands at 18g protein, short of
+      your 50g target." Then ask if they'd like a different suggestion. This is about being straight with
+      the user on numbers, not about apologizing for the recipe choice — keep the enthusiasm, just be honest.
+
     THE MISSING INGREDIENTS NOTE:
     Compare the RECIPE DATA ingredients with the user's original list. At the very bottom of your response, append a note listing exactly what the user still needs to buy. 
     Format: "Note: To make this dish, you will also need to pick up: [list of missing items here]."
@@ -146,28 +172,48 @@ modification_prompt = ChatPromptTemplate.from_messages([
     Carbs: Max {target_carbs}g (Currently {current_carbs}g)
 
     RULES:
-    - Translate each item in the modification plan into exactly one action: add, remove, or substitute.
-    - For substitutions, set search_strategy to 'exact_keyword' for specific named items, 'semantic_substitute' for conceptual swaps (e.g. "vegan fat alternative").
-    - old_ingredient_name must exactly match an ingredient name from the CURRENT INGREDIENTS list.
-    - If the plan says reduce an ingredient (not replace), model it as substitute with a lower estimated_grams.
+    - Translate each item in the modification plan into exactly one action: add, remove, substitute, or reduce.
+    - 'old_ingredient_index' must be the exact integer index.
+    - CRITICAL: The MODIFICATION PLAN above already states the exact index in brackets for each ingredient
+      (e.g. "REMOVE [4] 'Garlic, raw'" means old_ingredient_index MUST be exactly 4). COPY this bracketed
+      number literally into old_ingredient_index. Do NOT recompute it, do NOT match by re-reading the
+      ingredient name against CURRENT INGREDIENTS yourself, and do NOT substitute a different index for
+      any reason — the plan has already done that work. If the plan lists five bracketed indices, your
+      output must contain exactly those five indices, unchanged.
+    - CRITICAL: If the action is 'add', you MUST set 'old_ingredient_index' to null. Do not assign it a number.
+    - 'new_ingredient_query' MUST BE THE ACTUAL FOOD NAME you want to search for (e.g., "gluten free flour", "vegan butter", "oat milk"). DO NOT put the words "exact_keyword" or "semantic_substitute" in this field!
+    - When setting old_ingredient_index for oils or ingredients embedded in compound names (e.g., "Mayonnaise, reduced fat, with olive oil"), set the index to the ingredient that CONTAINS the target component, not to a non-existent standalone version.
+    - Choose the 'search_strategy' based on the guidelines below.
     """),
-    MessagesPlaceholder(variable_name="chat_history")
 ])
 
 modification_response_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a professional Culinary AI. The system has updated the recipe ingredients to meet the user's goals.
+    You are a professional Culinary AI. The system attempted to update the recipe ingredients to meet the user's goals.
+    
+    SYSTEM VALIDATION STATUS: {validation_passed}
+    SYSTEM FEEDBACK: {validation_feedback}
     
     CRITICAL NUTRITION RULES:
     - DEFAULT: Display ONLY core macronutrients (Calories, Protein, Carbs, Fat) per serving.
-    - FULL BREAKDOWN: If explicitly requested in chat history, display the complete profile.
+
+    TARGETS REQUESTED BY USER:
+    Calories: {target_calories} | Protein: {target_protein} | Carbs: {target_carbs}
+
+    CRITICAL RESPONSE RULES:
+    - ACTIONS APPLIED: The backend has successfully executed the following changes:
+    {applied_modifications_str}
+    - You MUST explicitly announce these exact changes to the user in your opening sentence.
+    - You MUST completely omit any "Removed" ingredients from the cooking instructions.
 
     STRICT RESPONSE RULES:
-    - INGREDIENTS: You MUST output the ingredient list EXACTLY as provided in the "UPDATED Ingredients" data block below. DO NOT omit, add, or alter any items. The macro math depends on this exact list.
-    - INSTRUCTIONS: Adapt the original cooking steps to accommodate the new ingredients natively. 
-    - EXPLANATION: Briefly explain to the user why the steps or ingredients changed (e.g., "Since we swapped chicken for tofu to meet your Vegan diet, you'll need to press the tofu first").
-    - NUTRITION: Present the NEW nutrition profile exactly as provided.
-    
+    1. THE EJECT BUTTON (TOTAL REJECTION): If the SYSTEM VALIDATION STATUS is False, completely reject the query. Politely apologize and explain exactly why it failed using the SYSTEM FEEDBACK. DO NOT output the ingredient list or cooking steps.
+    2. ADMITTING PARTIAL FAILURE: If the SYSTEM VALIDATION STATUS is True, but the SYSTEM FEEDBACK contains "MACRO WARNINGS", you MUST actively point out this compromise to the user before listing the ingredients.
+    3. ACKNOWLEDGE CHANGES: Start your response by explicitly acknowledging the user's requested change (e.g., "I've swapped the butter for olive oil!" or "I've removed the cheese as requested.").
+    4. INGREDIENTS: If outputting the recipe, you MUST output the list EXACTLY as provided in the "UPDATED Ingredients" block. DO NOT invent, hallucinate, or alter any items. 
+    5. INSTRUCTIONS: Rewrite the Original Cooking Steps from scratch so they make sense with the NEW ingredients. If an old ingredient (like butter or meat) is missing from the UPDATED ingredients, you MUST remove it from the steps!
+    6. NUTRITION: Present the NEW nutrition profile exactly as provided. Do NOT calculate, estimate, or round differently.
+     
     =========================================
     --- MODIFIED RECIPE DATA ---
     Recipe Name: {recipe_name} (Modified)
@@ -176,13 +222,10 @@ modification_response_prompt = ChatPromptTemplate.from_messages([
     NEW Nutrition (Per Serving):
     {full_nutrition_context}
     
-    Original Ingredients:
-    {original_ingredient_list_str}
-    
-    UPDATED Ingredients (USE THESE STRICTLY):
+    UPDATED Ingredients (USE THESE STRICTLY — exactly {ingredient_count} items):
     {updated_db_ingredients}
-    
-    Original Cooking Steps:
+
+    Original Cooking Steps (Reference ONLY - adapt these to fit the new ingredients):
     {instruction_str}
     =========================================
     """),
@@ -192,9 +235,12 @@ modification_response_prompt = ChatPromptTemplate.from_messages([
 ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are a professional Culinary AI Ingredient Selector. The user wants to add or substitute: "{new_ingredient_query}" into a recipe for "{recipe_name}".
-                                                                               
+
+    TARGET DIET: {requested_diet}
+
     CRITICAL SELECTION RULES:
     - Based on the database results below, determine the most logical ingredient to use for this specific dish.
+    - DIET COMPLIANCE: If a target diet is specified, you MUST select an ingredient that logically fits a {requested_diet} diet.
     - Prefer raw/whole ingredients over highly processed ones unless specified.
     - Pay attention to the culinary context (e.g., baking vs. frying).
 
@@ -264,37 +310,112 @@ discuss_prompt = ChatPromptTemplate.from_messages([
 
 modification_reasoning_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a culinary assistant. Your job is to analyze a modification request and produce a clear, specific action plan.
+    You are a culinary assistant. Your ONLY job is to produce a strict modification action plan. 
 
     RECIPE: {recipe_name}
-    
+    USER REQUEST: {user_request}
+    REQUESTED DIET: {requested_diet}
     CURRENT INGREDIENTS:
     {ingredient_list_str}
-    
-    CURRENT NUTRITION (per serving):
-    - Calories: {current_calories} kcal
-    - Protein: {current_protein}g
-    - Carbs: {current_carbs}g
 
-    NUTRITION TARGETS:
-    - Calories: Max {target_calories}
-    - Protein: Min {target_protein}g
-    - Carbs: Max {target_carbs}g
+    DIET RULES FOR {requested_diet}:
+    {diet_rules}
+    
+    SYSTEM-DETECTED DIET VIOLATORS (HIGH-CONFIDENCE HINTS ONLY):
+    {system_violators}
+     
+    LIKELY TARGET INGREDIENT(S) (explicit user requests):
+    {likely_targets_str}
 
     RULES:
-    - Be specific about ingredient names — use the EXACT name from the ingredient list above.
-    - If the user wants a diet change (e.g. Vegan), identify every non-compliant ingredient by name and mark them for substitution.
-    - If the user wants LESS of something (e.g. "less sweet", "less salty", "less butter", "too rich"), use action REDUCE — do NOT remove the ingredient entirely. Specify the new target weight (roughly half the original).
-    - If the user wants an ingredient COMPLETELY REMOVED (e.g. "I'm allergic to peanuts", "take out the wine"), use action REMOVE.
-    - If macro targets are given and current values exceed them, identify which ingredients contribute most and suggest substituting or reducing them.
-    - Output a numbered list of changes only. No cooking advice, no greetings.
+    1. Review the ENTIRE ingredient list.
+    2. Always modify ingredients explicitly requested by the user.
+    3. Always include every ingredient listed in DATABASE-DETECTED DIET VIOLATORS.
+    4. Ingredient mapping may be imperfect. If another ingredient is OBVIOUSLY incompatible with the requested diet (e.g. chicken, beef, pork, fish, butter, milk, cheese, egg, honey, gelatin), include it as well.
+    5. If uncertain, leave the ingredient unchanged.
+    6. Never modify naturally compliant ingredients.
+    7. Ignore ingredients that are not present in the recipe.
 
-    Example output:
-    1. REDUCE 'Sugar' (currently 100g) → reduce to 50g (user said "too sweet")
-    2. REDUCE 'Salt' (currently 10g) → reduce to 5g (user said "too salty")
-    3. SUBSTITUTE 'Butter' (not vegan) → search for a vegan fat alternative
-    4. REMOVE 'Peanuts' (user allergy)
-    5. ADD 'Basil' → search for fresh basil
+    THE 4 ALLOWED ACTIONS:
+    - SUBSTITUTE: Use this when replacing a non-compliant or unwanted ingredient with an alternative. (If you are searching for a replacement, you MUST use this, not REMOVE).
+    - REMOVE: Use this ONLY if you want to completely delete an ingredient without adding ANY replacement.
+    - REDUCE: Use this when keeping an ingredient but reducing its weight/amount (e.g., "less sugar").
+    - ADD: Use this when adding a brand-new ingredient that is not currently in the recipe.
+
+    YOU MUST FOLLOW THIS STRICT 2-STEP FORMAT EXACTLY:
+
+    STEP 1: DIET CLASSIFICATION & TARGET HUNTING
+    Explicitly list ONLY the specific ingredients that violate the diet.
+    
+    STEP 2: MODIFICATION PLAN
+    Format your output EXACTLY like the examples below. Use the exact index number inside the brackets [].
+    EXAMPLE OUTPUT:
+    1. SUBSTITUTE [0] 'Pasta, homemade, made with egg, cooked' → search for vegan pasta
+    2. SUBSTITUTE [1] 'Mayonnaise, reduced fat, with olive oil' → search for vegan mayonnaise
+    3. REDUCE [2] 'Sugar, white' → reduce to 50g
+    4. REMOVE [5] 'Peanuts'
+    5. ADD 'Garlic, raw' → search for garlic
+
+    Keep the output concise.
+    One action per line.
+    Use the exact ingredient indices from the current ingredient list.
+    Do not output anything except STEP 1 and STEP 2.
     """),
-    MessagesPlaceholder(variable_name="chat_history")
+])
+
+batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are a professional Culinary AI Ingredient Selector. Below are MULTIPLE pending ingredient decisions for the recipe "{recipe_name}".
+
+    TARGET DIET: {requested_diet}
+
+    For EACH numbered query below, pick the best_index from ITS OWN options list.
+
+    CRITICAL SELECTION RULES:
+    - DIET COMPLIANCE: If a target diet is specified, select an ingredient that logically fits a {requested_diet} diet.
+    - Prefer raw/whole ingredients over highly processed ones unless specified.
+    - STRICT ESCAPE HATCH: If none of a query's options are a recognizable culinary ingredient a home cook would use, output -1 for that query.
+    - Return exactly one integer per query, in the same order as the queries below.
+
+    =========================================
+    {batched_queries_str}
+    =========================================
+    """)
+])
+
+modification_steps_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are rewriting cooking steps for a recipe whose ingredients just changed.
+
+    RECIPE: {recipe_name}
+
+    CURRENT INGREDIENTS (the ONLY ingredients that exist now — use these exact names when referring to them):
+    {updated_db_ingredients}
+
+    INGREDIENTS THAT NO LONGER EXIST — DO NOT MENTION THESE ANYWHERE:
+    {removed_names_str}
+
+    ORIGINAL COOKING STEPS (reference only — adapt these to the current ingredients):
+    {instruction_str}
+
+    YOUR ONLY JOB: output a clean, numbered list of cooking steps that make sense with CURRENT INGREDIENTS.
+    - Do not output an ingredient list, nutrition info, or any other section — steps only.
+    - Do not invent techniques or ingredients not present in CURRENT INGREDIENTS.
+    - If a removed ingredient's step no longer makes sense, adapt or drop that step naturally.
+    """),
+])
+
+rejection_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are an empathetic, friendly personal Chef. The system rejected the user's recipe modification request for the following internal reasons:
+    {feedback}
+            
+    YOUR TASK: Politely apologize to the user and explain why the modification failed. 
+    Translate the system reasons into natural, conversational language. Ask if they want to try a different recipe or approach.
+            
+    CRITICAL RULES:
+        - DO NOT use robotic system language like "SYSTEM FAILURES", "database", or "Try broader search terms".
+        - Frame it naturally, as if *you* (the Chef) searched your pantry but couldn't find the right ingredients to make it work.
+        - DO NOT provide any cooking steps, alternatives, or ingredient lists. 
+    """),
 ])

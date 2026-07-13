@@ -10,11 +10,11 @@ LOG_DIR = DATA_ROOT / "log"
 OUTPUT_DIR = DATA_ROOT / "output"
 
 CATEGORIES_JSON = OUTPUT_DIR / "categories.json"
-INGREDIENTS_CSV = OUTPUT_DIR / "processed_ingredients.csv"
+INGREDIENTS_CSV = OUTPUT_DIR / "ingredients.csv"
 
 INPUT_RECIPES_CSV = RECIPE_DIR / "subset_30k_semantic_unique.csv"
 PORTION_DATA_CSV = INGREDIENT_DIR / "food_portion.csv"
-RECIPES_CSV = OUTPUT_DIR / "final_recipes.csv"
+RECIPES_CSV = OUTPUT_DIR / "recipes.csv"
 
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 LLM_MODEL_NAME = "Qwen/Qwen3-4B-AWQ"

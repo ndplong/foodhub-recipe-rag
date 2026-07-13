@@ -23,7 +23,8 @@ small_llm = ChatOpenAI(
     temperature=0.3,
     presence_penalty=0.2,
     frequency_penalty=0.2,
-    stop=["<|im_end|>", "<|endoftext|>"]
+    stop=["<|im_end|>", "<|endoftext|>"],
+    seed=42,
 )
 
 intent_llm_base = ChatOpenAI(
@@ -34,7 +35,8 @@ intent_llm_base = ChatOpenAI(
     max_tokens=1024,
     presence_penalty=0.2,
     frequency_penalty=0.2,
-    stop=["<|im_end|>", "<|endoftext|>"]
+    stop=["<|im_end|>", "<|endoftext|>"],
+    seed=42,
 )
 
 start_intent_llm = intent_llm_base.with_structured_output(

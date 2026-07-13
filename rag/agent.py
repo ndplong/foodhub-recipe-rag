@@ -11,7 +11,8 @@ from rag.components.nodes import (
     generate_response_node,
     summarize_memory_node,
     translate_to_english_node,
-    translate_to_user_lang_node
+    translate_to_user_lang_node,
+    validate_recipe_node
 )
 from rag.components.state import SystemState
 from langgraph.checkpoint.memory import MemorySaver
@@ -19,7 +20,7 @@ from langgraph.checkpoint.memory import MemorySaver
 workflow = StateGraph(SystemState)
 memory = MemorySaver()
 
-# Register all distinct nodes
+workflow.add_node("eng_translation", translate_to_english_node)
 workflow.add_node("classify_intent", classify_intent_node)
 workflow.add_node("extract_constraints", extract_constraints_node)
 workflow.add_node("recipe_retrieval", retrieve_recipes_node)
@@ -28,11 +29,11 @@ workflow.add_node("nutrition_engine", calculate_nutrition_node)
 workflow.add_node("scale_servings", scale_servings_node)
 workflow.add_node("scale_macros", scale_macros_node)
 workflow.add_node("modification_engine", modify_recipe_node)
+workflow.add_node("validate_recipe", validate_recipe_node)
 workflow.add_node("response_generator", generate_response_node)
+workflow.add_node("user_translation", translate_to_user_lang_node)
 workflow.add_node("conversation_summarizer", summarize_memory_node)
 
-workflow.add_node("eng_translation", translate_to_english_node)
-workflow.add_node("user_translation", translate_to_user_lang_node)
 
 # --- ROUTING LOGIC ---
 
@@ -94,11 +95,14 @@ def route_after_servings(state: SystemState):
     print("--- ROUTER: All targets within safe range, routing to macro scaling ---")
     return "scale_macros"
 
-
 # --- GRAPH EDGES ---
 
+# 1. Start by translating the user's input to English
+# workflow.add_edge(START, "eng_translation")
+# workflow.add_edge("eng_translation", "classify_intent")
 workflow.add_edge(START, "classify_intent")
 
+# 2. Intent Routing
 workflow.add_conditional_edges(
     "classify_intent", 
     route_from_intent,
@@ -108,6 +112,7 @@ workflow.add_conditional_edges(
     }
 )
 
+# 3. Constraints & Retrieval
 workflow.add_conditional_edges(
     "extract_constraints", 
     route_from_constraints,
@@ -119,9 +124,9 @@ workflow.add_conditional_edges(
 
 workflow.add_edge("recipe_retrieval", "select_recipe")
 workflow.add_edge("select_recipe", "nutrition_engine")
-
 workflow.add_edge("nutrition_engine", "scale_servings")
 
+# 4. Routing to Mods vs Macros
 workflow.add_conditional_edges(
     "scale_servings",
     route_after_servings,
@@ -131,10 +136,16 @@ workflow.add_conditional_edges(
     }
 )
 
+# 5. Modification flows to macros, then to validation
 workflow.add_edge("modification_engine", "scale_macros")
+workflow.add_edge("scale_macros", "validate_recipe")
 
-workflow.add_edge("scale_macros", "response_generator")
+workflow.add_edge("validate_recipe", "response_generator")
+
+# 7. Final Output Pipeline (Generate -> Translate back to User -> Summarize -> End)
 workflow.add_edge("response_generator", "conversation_summarizer")
+# workflow.add_edge("response_generator", "user_translation")
+# workflow.add_edge("user_translation", "conversation_summarizer")
 workflow.add_edge("conversation_summarizer", END)
 
 app = workflow.compile(checkpointer=memory)
