@@ -2,6 +2,7 @@ import asyncio
 import os
 import numpy as np
 import pandas as pd
+import ast
 from FlagEmbedding import BGEM3FlagModel
 from qdrant_client import QdrantClient
 from qdrant_client import models
@@ -74,8 +75,14 @@ def init_qdrant(ing_df):
         for _, row in ing_df.iterrows():
             ing_name = str(row.get("Natural Name", row["Name"]))
             
-            # Calculate tags (passing "" for title skips beverage/alcohol logic)
-            diet_tags = calculate_dietary_tags("", [ing_name])
+            # --- 1. GRAB TAGS FROM CSV INSTEAD OF CALCULATING ---
+            tags_str = str(row.get("dietary_tags", "[]"))
+            try:
+                # Convert the string representation "['Vegan']" into a real Python list ['Vegan']
+                diet_tags = ast.literal_eval(tags_str) 
+            except (ValueError, SyntaxError):
+                diet_tags = []
+            # ----------------------------------------------------
             
             metas.append({
                 "ID": int(row["ID"]), 
@@ -114,6 +121,15 @@ def init_qdrant(ing_df):
                 collection_name=INGREDIENT_COLLECTION_NAME,
                 points=points,
             )
+
+        # --- 2. CREATE THE PAYLOAD INDEX FOR FAST SEARCHING ---
+        print("Creating payload index for dietary_tags...")
+        q_client.create_payload_index(
+            collection_name=INGREDIENT_COLLECTION_NAME,
+            field_name="dietary_tags",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+        # ------------------------------------------------------
 
     return q_client
 
