@@ -1,6 +1,6 @@
 import time
 import uuid
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, AIMessage
 from rag.agent import app
 
 def start_culinary_session(session_id: str = "default_session"):
@@ -21,7 +21,8 @@ def start_culinary_session(session_id: str = "default_session"):
         node_latencies = {}
         global_start_time = time.perf_counter()
         last_node_time = global_start_time
-        final_response = ""
+        
+        final_state = None
 
         for output in app.stream(inputs, config=config):
             for key, value in output.items():
@@ -33,10 +34,16 @@ def start_culinary_session(session_id: str = "default_session"):
                 
                 print(f"-> Node '{key}' completed.")
                 
-                if key == "generate_response_node" or key == "response_generator":
-                    final_response = value["messages"][-1].content
+                final_state = value
 
         total_latency = time.perf_counter() - global_start_time
+
+        final_response = ""
+        if final_state and "messages" in final_state:
+            for msg in reversed(final_state["messages"]):
+                if isinstance(msg, AIMessage) and msg.content:
+                    final_response = msg.content
+                    break
 
         print("\n" + "="*50)
         print(final_response)

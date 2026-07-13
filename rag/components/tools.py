@@ -166,13 +166,23 @@ def fetch_ingredient_by_id(id: int) -> Dict[str, Any]:
     }
 
 @tool
-def search_ingredient_keyword(keyword: str, k: int = 5):
+def search_ingredient_keyword(keyword: str, diet: Optional[str] = None, k: int = 5):
     """
     Use this tool when you need a SPECIFIC ingredient by name (e.g., 'Chicken Breast', 'Garlic Powder').
     It uses exact keyword matching to find the precise item in the database.
     """
     print(f"--- TOOL CALLED: search_ingredient_keyword | Query: {keyword} ---")
     
+    must_conditions = []
+
+    if diet and diet != "None":
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="dietary_tags",
+                match=qdrant_models.MatchValue(value=diet) 
+            )
+        )
+
     encoded = embedding_model.encode([keyword], return_dense=False, return_sparse=True)
     sparse_weights = encoded['lexical_weights'][0]
     
@@ -184,6 +194,7 @@ def search_ingredient_keyword(keyword: str, k: int = 5):
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         query=sparse_query,
+        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
         using="sparse",
         limit=k
     )
@@ -200,7 +211,7 @@ def search_ingredient_keyword(keyword: str, k: int = 5):
     return formatted_results
 
 @tool
-def search_ingredient_substitute(query: str, k: int = 5):
+def search_ingredient_substitute(query: str, diet: Optional[str] = None, k: int = 5):
     """
     Use this tool when you need a CONCEPTUAL SUBSTITUTE to fix a recipe's macros or match a diet 
     (e.g., 'vegan alternative to butter', 'low carb thickener', 'high protein meat').
@@ -208,12 +219,23 @@ def search_ingredient_substitute(query: str, k: int = 5):
     """
     print(f"--- TOOL CALLED: search_ingredient_substitute | Query: {query} ---")
     
+    must_conditions = []
+
+    if diet and diet != "None":
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="dietary_tags",
+                match=qdrant_models.MatchValue(value=diet) 
+            )
+        )
+
     encoded_query = embedding_model.encode([query], return_dense=True)
     dense_vector = encoded_query['dense_vecs'][0].tolist()
     
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         query=dense_vector,
+        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
         using="dense",
         limit=k
     )
@@ -229,33 +251,124 @@ def search_ingredient_substitute(query: str, k: int = 5):
         
     return formatted_results
 
-# @tool
-# def calculate_ingredient_nutrition(base_metadata: Dict[str, Any], weight_in_grams: float) -> Dict[str, float]:
-#     """
-#     Calculates the total nutritional value of an ingredient based on its weight in grams.
-#     Provide the raw metadata dictionary from the ingredient database and the target weight.
-#     """
-#     ingredient_name = base_metadata.get("Name", "Unknown Ingredient")
-    
-#     print(f"--- TOOL CALLED: calculate_ingredient_nutrition | Name: {ingredient_name} | Weight: {weight_in_grams}g ---")
-    
-#     multiplier = weight_in_grams / 100.0
-    
-#     calculated_nutrition = {}
-    
-#     ignore_keys = {"ID", "Name", "mapped_id"}
-    
-#     for key, value in base_metadata.items():
-#         if key in ignore_keys:
-#             continue
-            
-#         try:
-#             calculated_value = float(value) * multiplier
-#             calculated_nutrition[key] = round(calculated_value, 2)
-#         except (ValueError, TypeError):
-#             continue
-            
-#     return calculated_nutrition
+@tool
+def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5):
+    """
+    Use this tool as a fallback when you're unsure whether an exact keyword match
+    or a semantic/conceptual match is more appropriate. Combines both sparse
+    (keyword) and dense (semantic) search using Reciprocal Rank Fusion, giving
+    the best of both approaches in a single ranked result set.
+    """
+    print(f"--- TOOL CALLED: search_ingredient_hybrid | Query: {query} ---")
+
+    must_conditions = []
+
+    if diet and diet != "None":
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="dietary_tags",
+                match=qdrant_models.MatchValue(value=diet) 
+            )
+        )
+
+    encoded_query = embedding_model.encode(
+        [query], return_dense=True, return_sparse=True, return_colbert_vecs=False
+    )
+    dense_vector = encoded_query['dense_vecs'][0].tolist()
+    sparse_weights = encoded_query['lexical_weights'][0]
+
+    sparse_query = qdrant_models.SparseVector(
+        indices=[int(idx) for idx in sparse_weights.keys()],
+        values=[float(val) for val in sparse_weights.values()]
+    )
+
+    search_results = qdrant_client.query_points(
+        collection_name=INGREDIENT_COLLECTION_NAME,
+        prefetch=[
+            qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2),
+            qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2),
+        ],
+        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
+        query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
+        limit=k,
+    )
+
+    formatted_results = []
+    for point in search_results.points:
+        payload = point.payload if point.payload else {}
+        formatted_results.append({
+            "name": payload.get("Name", "Unknown Ingredient"),
+            "metadata": payload,
+            "relevance_score": point.score
+        })
+
+    return formatted_results
+
+@tool
+def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = None, k: int = 7):
+    """
+    Batched version of search_ingredient_hybrid. Accepts multiple ingredient queries at once,
+    encodes them in a single embedding call, and issues one Qdrant round-trip for all of them
+    instead of one call per query. Returns a list of result-lists, in the same order as `queries`.
+    Use this instead of calling search_ingredient_hybrid in a loop when you have several
+    ingredient lookups to perform in the same turn.
+    """
+    if not queries:
+        return []
+
+    print(f"--- TOOL CALLED: search_ingredient_hybrid_batch | {len(queries)} queries ---")
+
+    must_conditions = []
+    if diet and diet != "None":
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="dietary_tags",
+                match=qdrant_models.MatchValue(value=diet)
+            )
+        )
+    query_filter = qdrant_models.Filter(must=must_conditions) if must_conditions else None
+
+    encoded = embedding_model.encode(queries, return_dense=True, return_sparse=True, return_colbert_vecs=False)
+
+    requests = []
+    for i in range(len(queries)):
+        dense_vector = encoded['dense_vecs'][i].tolist()
+        sparse_weights = encoded['lexical_weights'][i]
+        sparse_query = qdrant_models.SparseVector(
+            indices=[int(idx) for idx in sparse_weights.keys()],
+            values=[float(val) for val in sparse_weights.values()]
+        )
+        requests.append(
+            qdrant_models.QueryRequest(
+                prefetch=[
+                    qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, filter=query_filter),
+                    qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, filter=query_filter),
+                ],
+                query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
+                limit=k,
+                filter=query_filter,
+                with_payload=True,
+            )
+        )
+
+    batch_results = qdrant_client.query_batch_points(
+        collection_name=INGREDIENT_COLLECTION_NAME,
+        requests=requests,
+    )
+
+    all_formatted = []
+    for result in batch_results:
+        formatted_results = []
+        for point in result.points:
+            payload = point.payload if point.payload else {}
+            formatted_results.append({
+                "name": payload.get("Name", "Unknown Ingredient"),
+                "metadata": payload,
+                "relevance_score": point.score
+            })
+        all_formatted.append(formatted_results)
+
+    return all_formatted
 
 def calculate_nutrition(payload: dict, grams: float) -> dict:
     multiplier = grams / 100.0
