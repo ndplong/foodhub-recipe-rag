@@ -1,70 +1,72 @@
-import argparse
-import asyncio
-import sys
-import os
-current_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(os.path.join(current_dir, "dataProcessing"))
-sys.path.append(os.path.join(current_dir, "rag", "src"))
-from dataProcessing.mapping import preprocess
-from dataProcessing.main import run_processing
-from rag.main import start_culinary_session
-from rag.ing import ingest_collection
-from config import RECIPE_COLLECTION_NAME, RECIPES_CSV
+from contextlib import asynccontextmanager
+from typing import Literal, Optional
 
-def build_pipeline_parser():
-    parser = argparse.ArgumentParser(description="Culinary AI Pipeline Orchestrator")
-    
-    # Pipeline Step Flags
-    parser.add_argument("--preprocess", action="store_true", help="Run Step 1: Data Pre-Processing")
-    parser.add_argument("--process", action="store_true", help="Run Step 2: Data Processing")
-    parser.add_argument("--ingest", action="store_true", help="Run Step 3: Data Ingestion")
-    parser.add_argument("--rag", action="store_true", help="Run Step 4: Interactive RAG Chat")
-    parser.add_argument("--all", action="store_true", help="Run the entire pipeline sequentially")
-    
-    # Processing-specific Arguments
-    parser.add_argument("--limit", type=int, default=30000, help="Row limit for data processing")
-    parser.add_argument("--rebuild-mapping", action="store_true", help="Rebuild ingredient mappings during processing")
-    
-    parser.add_argument("--session-id", type=str, default="user_session_01", help="Specify a unique session ID for the RAG chat history")
-    return parser
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 
-def main():
-    parser = build_pipeline_parser()
-    args = parser.parse_args()
-    
-    if not any([args.preprocess, args.process, args.ingest, args.rag, args.all]):
-        parser.print_help()
-        print("\nError: Please specify at least one pipeline step to run (e.g., --ingest, --rag, or --all).")
-        return
+from config import QDRANT_URL, RECIPE_COLLECTION_NAME
+from rag.components.models import initialize_models, models_ready
+from rag_service import run_chat
 
-    # --- STEP 1: Data Preprocessing ---
-    if args.preprocess or args.all:
-        print("\n" + "="*50)
-        print("=== STEP 1: DATA PREPROCESSING ===")
-        print("="*50)
-        asyncio.run(preprocess())
 
-    # --- STEP 2: Data Processing ---
-    if args.process or args.all:
-        print("\n" + "="*50)
-        print("=== STEP 2: DATA PROCESSING ===")
-        print("="*50)
-        asyncio.run(run_processing(limit=args.limit, rebuild_mapping=args.rebuild_mapping))
-        
-    # --- STEP 3: Data Ingestion ---
-    if args.ingest or args.all:
-        print("\n" + "="*50)
-        print("=== STEP 3: DATA INGESTION ===")
-        print("="*50)
-        
-        ingest_collection(RECIPE_COLLECTION_NAME, RECIPES_CSV, doc_type="recipe")
-        
-    # --- STEP 4: RAG Assistant ---
-    if args.rag or args.all:
-        print("\n" + "="*50)
-        print("=== STEP 4: RAG ASSISTANT ===")
-        print("="*50)
-        start_culinary_session(session_id=args.session_id)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    initialize_models()
+    yield
 
-if __name__ == "__main__":
-    main()
+
+app = FastAPI(title="FoodHub Text RAG", lifespan=lifespan)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    task_id: str
+    message: str
+    conversation_history: list[ChatMessage] = []
+    dietary_restrictions: list[str] = []
+    primary_goal: Optional[str] = None
+    ingredients: list[str] = []
+
+
+class RecipeItem(BaseModel):
+    title: str
+    ingredients: list[str] = []
+    directions: list[str] = []
+    ner: list[str] = []
+    estimated_servings: Optional[int] = None
+    mapped_ingredients: list[dict] = []
+    dietary_restrictions: list[str] = []
+
+
+class ChatResponse(BaseModel):
+    task_id: str
+    reply: str
+    recipes: list[RecipeItem] = []
+
+
+@app.get("/health")
+def health():
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are still loading")
+    return {
+        "status": "ok",
+        "qdrant_url": QDRANT_URL,
+        "recipe_collection": RECIPE_COLLECTION_NAME,
+    }
+
+
+@app.post("/v1/chat", response_model=ChatResponse)
+def chat(body: ChatRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    try:
+        result = run_chat(body.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
+
+    return ChatResponse(**result)
