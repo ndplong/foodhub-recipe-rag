@@ -6,13 +6,23 @@ from .state import StartIntent, ActiveRecipeIntent
 import fasttext
 
 from config import (
+    EMBEDDING_DEVICE,
     INGREDIENT_EMBEDDING_MODEL_NAME,
     LLM_MODEL_NAME,
+    OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
+    TRANSLATION_NUM_GPU,
 )
+from scripts.bootstrap_models import ensure_lid_model
 
-embedding_model = BGEM3FlagModel(INGREDIENT_EMBEDDING_MODEL_NAME, use_fp16=False)
+_models_ready = False
+
+embedding_model = BGEM3FlagModel(
+    INGREDIENT_EMBEDDING_MODEL_NAME,
+    use_fp16=EMBEDDING_DEVICE == "cuda",
+    device=EMBEDDING_DEVICE,
+)
 
 qdrant_client = QdrantClient(url=QDRANT_URL)
 
@@ -52,12 +62,33 @@ active_intent_llm = intent_llm_base.with_structured_output(
 )
 
 translation_llm = ChatOllama(
+    base_url=OLLAMA_BASE_URL,
     model="demonbyron/HY-MT1.5-1.8B",
     top_k=20,
     top_p=0.6,
     repeat_penalty=1.05,
     temperature=0.7,
-    num_gpu=0
+    num_gpu=TRANSLATION_NUM_GPU,
 )
 
-lang_model = fasttext.load_model("lid.176.bin")
+lang_model = fasttext.load_model(str(ensure_lid_model()))
+
+
+def initialize_models() -> None:
+    """Mark runtime models ready after process import/bootstrap."""
+    global _models_ready
+    ensure_lid_model()
+    _ = (
+        embedding_model,
+        lang_model,
+        small_llm,
+        start_intent_llm,
+        active_intent_llm,
+        translation_llm,
+        qdrant_client,
+    )
+    _models_ready = True
+
+
+def models_ready() -> bool:
+    return _models_ready

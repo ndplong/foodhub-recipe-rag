@@ -11,6 +11,7 @@ from tqdm import tqdm
 from config import (
     RECIPES_CSV,
     INGREDIENT_EMBEDDING_MODEL_NAME,
+    EMBEDDING_DEVICE,
     QDRANT_URL,
     RECIPE_COLLECTION_NAME,
 )
@@ -109,8 +110,12 @@ def ingest_collection(collection_name: str, filename: str, doc_type: str, batch_
         print(f"Invalid doc_type: {doc_type}. Ensure doc_type is either 'recipe' or 'ingredient'")
         return
     
-    print("Loading BGE-M3 embedding model...")
-    model = BGEM3FlagModel(INGREDIENT_EMBEDDING_MODEL_NAME, use_fp16=True, device='cuda')
+    print(f"Loading BGE-M3 embedding model on {EMBEDDING_DEVICE}...")
+    model = BGEM3FlagModel(
+        INGREDIENT_EMBEDDING_MODEL_NAME,
+        use_fp16=EMBEDDING_DEVICE == "cuda",
+        device=EMBEDDING_DEVICE,
+    )
     
     print(f"Connecting to local Qdrant at {QDRANT_URL}...")
     qdrant_client = QdrantClient(url=QDRANT_URL)

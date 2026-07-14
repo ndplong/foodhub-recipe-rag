@@ -87,15 +87,22 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     from rag.agent import app as rag_app
 
     conversation_history = payload.get("conversation_history") or []
+    thread_id = _session_id(payload["task_id"], conversation_history)
     inputs = {
         "messages": _to_messages(conversation_history, payload["message"]),
         "user_profile": _build_user_profile(payload),
     }
     config = {
         "configurable": {
-            "thread_id": _session_id(payload["task_id"], conversation_history),
+            "thread_id": thread_id,
         }
     }
+    print(
+        f"--- RAG DEBUG: task_id={payload.get('task_id')} | "
+        f"thread_id={thread_id} | "
+        f"history_turns={len(conversation_history)} | "
+        f"message={payload.get('message')!r}"
+    )
 
     final_response = ""
     current_recipe: dict[str, Any] | None = None

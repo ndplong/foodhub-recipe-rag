@@ -1,3 +1,5 @@
+import json
+import logging
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
@@ -7,6 +9,8 @@ from pydantic import BaseModel
 from config import QDRANT_URL, RECIPE_COLLECTION_NAME
 from rag.components.models import initialize_models, models_ready
 from rag_service import run_chat
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -64,8 +68,16 @@ def chat(body: ChatRequest):
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are not ready")
 
+    payload = body.model_dump()
+    logger.info(
+        "--- CLIENT PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    print("--- CLIENT PAYLOAD ---")
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
     try:
-        result = run_chat(body.model_dump())
+        result = run_chat(payload)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
 
