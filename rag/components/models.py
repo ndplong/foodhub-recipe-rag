@@ -2,7 +2,7 @@ from qdrant_client import QdrantClient
 from langchain_openai import ChatOpenAI
 from langchain_ollama import ChatOllama
 from FlagEmbedding import BGEM3FlagModel
-from .state import StartIntent, ActiveRecipeIntent
+from .state import StartIntent, ActiveRecipeIntent, TurnDecision
 import fasttext
 
 from config import (
@@ -61,6 +61,12 @@ active_intent_llm = intent_llm_base.with_structured_output(
     strict=True
 )
 
+turn_decision_llm = intent_llm_base.with_structured_output(
+    TurnDecision,
+    method="json_schema",
+    strict=True,
+)
+
 translation_llm = ChatOllama(
     base_url=OLLAMA_BASE_URL,
     model="demonbyron/HY-MT1.5-1.8B",
@@ -84,6 +90,7 @@ def initialize_models() -> None:
         small_llm,
         start_intent_llm,
         active_intent_llm,
+        turn_decision_llm,
         translation_llm,
         qdrant_client,
     )

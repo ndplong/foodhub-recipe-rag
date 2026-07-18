@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from config import QDRANT_URL, RECIPE_COLLECTION_NAME
 from rag.components.models import initialize_models, models_ready
-from rag_service import run_chat
+from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,15 @@ class ChatRequest(BaseModel):
     ingredients: list[str] = []
 
 
+class WelcomeRequest(BaseModel):
+    task_id: str
+    dietary_restrictions: list[str] = []
+    primary_goal: Optional[str] = None
+    ingredients: list[str] = []
+
+
 class RecipeItem(BaseModel):
+    recipe_id: Optional[str] = None
     title: str
     ingredients: list[str] = []
     directions: list[str] = []
@@ -49,6 +57,15 @@ class RecipeItem(BaseModel):
 class ChatResponse(BaseModel):
     task_id: str
     reply: str
+    phase: str = "gather"
+    recipes: list[RecipeItem] = []
+
+
+class WelcomeResponse(BaseModel):
+    task_id: str
+    reply: str
+    phase: str = "gather"
+    known_info: dict = {}
     recipes: list[RecipeItem] = []
 
 
@@ -61,6 +78,25 @@ def health():
         "qdrant_url": QDRANT_URL,
         "recipe_collection": RECIPE_COLLECTION_NAME,
     }
+
+
+@app.post("/v1/session/welcome", response_model=WelcomeResponse)
+def welcome(body: WelcomeRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    payload = body.model_dump()
+    logger.info(
+        "--- WELCOME PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+
+    try:
+        result = run_welcome(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Welcome failed: {exc}") from exc
+
+    return WelcomeResponse(**result)
 
 
 @app.post("/v1/chat", response_model=ChatResponse)

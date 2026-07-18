@@ -3,20 +3,33 @@ from pydantic import BaseModel, Field
 from langgraph.graph.message import MessagesState
 
 STRICT_DIETS = Literal[
-    "Vegan", 
-    "Vegetarian", 
-    "Pescetarian", 
-    "Gluten Free", 
-    "Dairy Free", 
+    "Vegan",
+    "Vegetarian",
+    "Pescetarian",
+    "Gluten Free",
+    "Dairy Free",
     "Nut Free",
     "Alcoholic",
-    "Non-Alcoholic"
+    "Non-Alcoholic",
 ]
+
+PhaseLiteral = Literal["gather", "suggest_candidates", "await_selection", "modify"]
+
+TurnActionLiteral = Literal[
+    "gather_more",
+    "run_basic_rag",
+    "select_recipe",
+    "modify",
+    "discuss",
+    "new_search",
+]
+
 
 class SystemState(MessagesState):
     user_language: Optional[str]
     user_profile: Dict[str, Any]
-    mode: str # 'suggest', 'modify', 'clarify', 'discuss'
+    phase: Optional[str]
+    mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail
     search_query: str
     search_type: Optional[str]
     beverage: Optional[str]
@@ -24,8 +37,10 @@ class SystemState(MessagesState):
     target_calories: Optional[int]
     target_protein: Optional[int]
     target_carbs: Optional[int]
+    target_servings: Optional[int]
     clarifying_question: Optional[str]
     retrieved_recipes: List[dict]
+    candidate_recipes: List[dict]
     current_recipe: dict
     current_recipe_ingredients: List[dict]
     total_nutrition: dict
@@ -35,8 +50,50 @@ class SystemState(MessagesState):
     validation_feedback: Optional[str]
     suspected_violators: Optional[str]
     modification_plan: Optional[str]
+    ready_for_rag: Optional[bool]
+    pending_criteria_notes: Optional[str]
+    turn_action: Optional[str]
+    selected_name_or_index: Optional[str]
+
+
+class TurnDecision(BaseModel):
+    """Companion turn classifier — decides the next phase action."""
+
+    reasoning: str = Field(
+        description="Briefly explain the user's intent and why this action fits the current phase."
+    )
+    action: TurnActionLiteral = Field(
+        description=(
+            "gather_more: still collecting info before search. "
+            "run_basic_rag: enough info to search for recipe candidates. "
+            "select_recipe: user picks a candidate by name or ordinal. "
+            "modify: change the bound (or explicitly named) recipe. "
+            "discuss: general food chat, no search/modify. "
+            "new_search: abandon current shortlist / start a different search."
+        )
+    )
+    ready_for_rag: bool = Field(
+        description=(
+            "True when the conversation has enough culinary signal to run basic recipe retrieval "
+            "(named dish and/or ingredients and/or clear meal intent). You decide — no hard checklist."
+        )
+    )
+    selected_name_or_index: Optional[str] = Field(
+        default=None,
+        description=(
+            "When the user picks a dish: the recipe name they said, or a 1-based index as a string "
+            "(e.g. '1', '2'). Null if not selecting."
+        ),
+    )
+    clarifying_question: Optional[str] = Field(
+        default=None,
+        description="If gather_more or selection is ambiguous, a short friendly question. Else null.",
+    )
+
+
 class StartIntent(BaseModel):
-    """Schema for when NO recipe is loaded."""
+    """Legacy schema kept for compatibility."""
+
     reasoning: str = Field(
         description="Briefly explain the user's core intent and why a specific mode is the best fit."
     )
@@ -47,8 +104,10 @@ class StartIntent(BaseModel):
         description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, null."
     )
 
+
 class ActiveRecipeIntent(BaseModel):
-    """Schema for when an Active Recipe IS loaded."""
+    """Legacy schema kept for compatibility."""
+
     reasoning: str = Field(
         description="Briefly explain the user's core intent and why a specific mode is the best fit."
     )
@@ -58,6 +117,7 @@ class ActiveRecipeIntent(BaseModel):
     clarifying_question: Optional[str] = Field(
         description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, null."
     )
+
 
 class RecipeConstraints(BaseModel):
     search_query: str = Field(
@@ -74,33 +134,35 @@ class RecipeConstraints(BaseModel):
         description=(
             "Return 'Beverage' ONLY for explicit liquid drinks such as juice, tea, coffee, cocktails, shakes, smoothies. "
             "Return null for ice cream, gelato, sorbet, frozen yogurt, desserts, cakes, or other food."
-        )
+        ),
     )
     diet: Optional[STRICT_DIETS] = Field(
         default=None,
-        description="Must be EXACTLY one of the allowed strict diets if explicitly demanded by the user. NO INFERENCE. Otherwise, null."
+        description="Must be EXACTLY one of the allowed strict diets if explicitly demanded by the user. NO INFERENCE. Otherwise, null.",
     )
     target_calories: Optional[int] = Field(
-        default=None, 
-        description="Target maximum calories if requested. Otherwise null."
+        default=None,
+        description="Target maximum calories if requested. Otherwise null.",
     )
     target_protein: Optional[int] = Field(
-        default=None, 
-        description="Target minimum protein in grams if requested. Otherwise null."
+        default=None,
+        description="Target minimum protein in grams if requested. Otherwise null.",
     )
     target_carbs: Optional[int] = Field(
-        default=None, 
-        description="Target maximum carbs in grams if requested. Otherwise null."
+        default=None,
+        description="Target maximum carbs in grams if requested. Otherwise null.",
     )
     target_servings: Optional[int] = Field(
-        default=None, 
-        description="The number of people the user wants to feed or the desired serving size. Otherwise null."
+        default=None,
+        description="The number of people the user wants to feed or the desired serving size. Otherwise null.",
     )
+
 
 class RecipeSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most appropriate recipe from the retrieved list."
     )
+
 
 class SingleModification(BaseModel):
     action: Literal["add", "remove", "substitute", "reduce"] = Field(
@@ -113,32 +175,29 @@ class SingleModification(BaseModel):
             "IMPORTANT: use 'reduce' not 'remove' when the user wants less of something."
         )
     )
-    # diet_compliance_reasoning: str = Field(
-    #     description="ONE short phrase (max ~8 words), NOT a step-by-step explanation. Detailed diet reasoning was already done in the modification plan above — do not repeat it here. If a strict diet was requested, state only the compliance verdict, e.g. 'violates Vegan, swapping to plant-based' or 'already compliant'. If no diet is requested, output 'N/A'."
-    # )
     old_ingredient_index: Optional[int] = Field(
         default=None,
-        description="The 0-based integer index of the current ingredient to remove, substitute, or reduce. Null only when adding."
+        description="The 0-based integer index of the current ingredient to remove, substitute, or reduce. Null only when adding.",
     )
     new_ingredient_query: Optional[str] = Field(
         description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
-    # search_strategy: Literal["exact_keyword", "semantic_substitute"] = Field(
-    #     description="Use 'exact_keyword' for specific items (e.g., 'Chicken Breast'). Use 'semantic_substitute' for conceptual swaps (e.g., 'vegan butter alternative'). For 'remove' and 'reduce', default to 'exact_keyword'."
-    # )
     estimated_grams: float = Field(
         description="Calculate the required weight of the NEW ingredient. Do NOT just copy the old weight blindly. (e.g., If replacing 100g of sugar with liquid stevia, the new weight should be much lower. If replacing 50g of fresh herbs with dried herbs, divide by 3). For 'remove', put 0."
     )
+
 
 class RecipeModifications(BaseModel):
     modifications: List[SingleModification] = Field(
         description="A list of all ingredient modifications requested by the user or required to hit macro targets."
     )
 
+
 class IngredientSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most logical ingredient for a cooking recipe. Pick raw/whole ingredients over processed ones if applicable."
     )
+
 
 class BatchIngredientSelection(BaseModel):
     selections: List[int] = Field(

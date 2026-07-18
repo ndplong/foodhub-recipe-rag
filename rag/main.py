@@ -8,7 +8,17 @@ def start_culinary_session(session_id: str = "default_session"):
     print("Type 'exit' to quit.\n")
 
     config = {"configurable": {"thread_id": session_id}}
-
+    # Seed companion gather phase for CLI sessions
+    app.update_state(
+        config,
+        {
+            "phase": "gather",
+            "candidate_recipes": [],
+            "ready_for_rag": False,
+            "mode": "clarify",
+            "user_profile": {"preferences": "None"},
+        },
+    )
     while True:
         user_input = input("You: ")
         if user_input.lower() in ["exit", "quit"]:

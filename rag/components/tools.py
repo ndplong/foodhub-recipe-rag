@@ -115,6 +115,7 @@ def suggest_recipe(
         p = point.payload
         formatted_results.append({
             **p,
+            "recipe_id": str(point.id),
             "servings": p.get("estimated_servings", 1),
             "content": p.get("page_content", ""),
             "relevance_score": point.score

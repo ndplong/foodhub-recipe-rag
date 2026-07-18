@@ -1,17 +1,16 @@
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from rag.components.prompts import welcome_prompt
+from rag.components.models import small_llm
 
-def _session_id(task_id: str, conversation_history: list[dict[str, str]]) -> str:
-    if not conversation_history:
-        return task_id
-    seed = "|".join(f"{m['role']}:{m['content']}" for m in conversation_history[:3])
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
-    return f"foodhub-{digest}"
+
+def _session_id(task_id: str) -> str:
+    """Stable thread id per conversation — client must send a stable task_id."""
+    return str(task_id)
 
 
 def _to_messages(conversation_history: list[dict[str, str]], message: str) -> list:
@@ -44,6 +43,14 @@ def _build_user_profile(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _known_info(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "dietary_restrictions": payload.get("dietary_restrictions") or [],
+        "primary_goal": payload.get("primary_goal"),
+        "ingredients": payload.get("ingredients") or [],
+    }
+
+
 def _map_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
     servings = recipe.get("estimated_servings")
     if servings is None:
@@ -72,7 +79,12 @@ def _map_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    recipe_id = recipe.get("recipe_id")
+    if recipe_id is not None:
+        recipe_id = str(recipe_id)
+
     return {
+        "recipe_id": recipe_id,
         "title": recipe.get("Recipe Name") or recipe.get("title") or "Untitled recipe",
         "ingredients": recipe.get("ingredients") or [],
         "directions": recipe.get("directions") or [],
@@ -83,40 +95,123 @@ def _map_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _recipes_for_response(state: dict[str, Any]) -> list[dict[str, Any]]:
+    phase = state.get("phase") or ""
+    candidates = state.get("candidate_recipes") or []
+    current = state.get("current_recipe") or {}
+
+    if phase in ("await_selection", "suggest_candidates") and candidates:
+        return [_map_recipe(r) for r in candidates if isinstance(r, dict)]
+
+    if current and (current.get("Recipe Name") or current.get("title")):
+        return [_map_recipe(current)]
+
+    if candidates:
+        return [_map_recipe(r) for r in candidates if isinstance(r, dict)]
+
+    return []
+
+
+def _last_ai_text(state: dict[str, Any]) -> str:
+    messages = state.get("messages") or []
+    for msg in reversed(messages):
+        content = getattr(msg, "content", None)
+        if content and getattr(msg, "type", None) == "ai":
+            return content
+        # AIMessage fallback
+        if msg.__class__.__name__ == "AIMessage" and content:
+            return content
+    return ""
+
+
+def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
+    from rag.agent import app as rag_app
+
+    thread_id = _session_id(payload["task_id"])
+    profile = _build_user_profile(payload)
+    known = _known_info(payload)
+
+    known_lines = []
+    if known["dietary_restrictions"]:
+        known_lines.append(f"- Dietary restrictions: {', '.join(known['dietary_restrictions'])}")
+    if known["primary_goal"]:
+        known_lines.append(f"- Primary goal: {known['primary_goal']}")
+    if known["ingredients"]:
+        known_lines.append(f"- Available ingredients: {', '.join(known['ingredients'])}")
+    known_info_str = "\n".join(known_lines) if known_lines else "(No preferences provided yet.)"
+
+    reply = (welcome_prompt | small_llm).invoke({"known_info_str": known_info_str}).content.strip()
+
+    config = {"configurable": {"thread_id": thread_id}}
+    rag_app.update_state(
+        config,
+        {
+            "messages": [AIMessage(content=reply)],
+            "user_profile": profile,
+            "phase": "gather",
+            "candidate_recipes": [],
+            "retrieved_recipes": [],
+            "ready_for_rag": False,
+            "mode": "clarify",
+            "current_recipe": {},
+            "current_recipe_ingredients": [],
+            "total_nutrition": {},
+        },
+    )
+
+    print(f"--- WELCOME: task_id={payload.get('task_id')} | thread_id={thread_id} ---")
+
+    return {
+        "task_id": payload["task_id"],
+        "reply": reply,
+        "phase": "gather",
+        "known_info": known,
+        "recipes": [],
+    }
+
+
 def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     from rag.agent import app as rag_app
 
     conversation_history = payload.get("conversation_history") or []
-    thread_id = _session_id(payload["task_id"], conversation_history)
-    inputs = {
-        "messages": _to_messages(conversation_history, payload["message"]),
-        "user_profile": _build_user_profile(payload),
-    }
-    config = {
-        "configurable": {
-            "thread_id": thread_id,
+    thread_id = _session_id(payload["task_id"])
+    config = {"configurable": {"thread_id": thread_id}}
+    profile = _build_user_profile(payload)
+
+    existing = rag_app.get_state(config)
+    has_checkpoint = bool(existing.values and existing.values.get("messages"))
+
+    if has_checkpoint:
+        inputs: dict[str, Any] = {
+            "messages": [HumanMessage(content=payload["message"])],
+            "user_profile": profile,
         }
-    }
+        # Ensure phase default if somehow missing
+        if not existing.values.get("phase"):
+            inputs["phase"] = "gather"
+    else:
+        inputs = {
+            "messages": _to_messages(conversation_history, payload["message"]),
+            "user_profile": profile,
+            "phase": "gather",
+            "candidate_recipes": [],
+            "ready_for_rag": False,
+        }
+
     print(
         f"--- RAG DEBUG: task_id={payload.get('task_id')} | "
         f"thread_id={thread_id} | "
+        f"checkpoint={has_checkpoint} | "
         f"history_turns={len(conversation_history)} | "
         f"message={payload.get('message')!r}"
     )
 
-    final_response = ""
-    current_recipe: dict[str, Any] | None = None
+    rag_app.invoke(inputs, config=config)
+    state = rag_app.get_state(config).values or {}
 
-    for output in rag_app.stream(inputs, config=config):
-        for _node_name, value in output.items():
-            if value.get("messages"):
-                final_response = value["messages"][-1].content
-            if value.get("current_recipe"):
-                current_recipe = value["current_recipe"]
-
-    recipes = [_map_recipe(current_recipe)] if current_recipe else []
     return {
         "task_id": payload["task_id"],
-        "reply": final_response,
-        "recipes": recipes,
+        "reply": _last_ai_text(state),
+        "phase": state.get("phase") or "gather",
+        "recipes": _recipes_for_response(state),
     }

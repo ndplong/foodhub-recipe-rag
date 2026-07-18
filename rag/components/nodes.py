@@ -1,38 +1,41 @@
 from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
 from .models import small_llm, qdrant_client, lang_model, translation_llm, intent_llm_base
 from .state import (
-    SystemState, 
-    StartIntent,
-    ActiveRecipeIntent,
-    RecipeConstraints, 
+    SystemState,
+    TurnDecision,
+    RecipeConstraints,
     RecipeSelection,
     SingleModification,
-    RecipeModifications, 
+    RecipeModifications,
     BatchIngredientSelection,
 )
 from .tools import (
-    search_ingredient_substitute, 
+    search_ingredient_substitute,
     search_ingredient_hybrid_batch,
     calculate_nutrition,
-    suggest_recipe
+    suggest_recipe,
 )
 from .prompts import (
-    routing_prompt, 
-    extraction_prompt, 
+    turn_decision_prompt,
+    gather_prompt,
+    candidate_reply_prompt,
+    need_selection_prompt,
+    extraction_prompt,
     recipe_selection_prompt,
-    discuss_prompt, 
+    discuss_prompt,
     generation_prompt_title,
-    generation_prompt_ingredients, 
+    generation_prompt_ingredients,
     modification_prompt,
     modification_reasoning_prompt,
     long_summarization_prompt,
     short_summarization_prompt,
     batch_ingredient_selection_prompt,
     modification_steps_prompt,
-    rejection_prompt
+    rejection_prompt,
 )
 from config import INGREDIENT_COLLECTION_NAME
 import re
+from difflib import SequenceMatcher
 
 FASTTEXT_LANG_MAP = {
     "zh": "Chinese",
@@ -100,46 +103,334 @@ GENERIC_INGREDIENT_WORDS = {
     "light", "regular", "table", "plain", "natural", "prepared",
 }
 
-def classify_intent_node(state: SystemState):
-    print("--- NODE: CLASSIFYING INTENT ---")
-    
-    has_recipe = bool(state.get("current_recipe")) or bool(state.get("current_recipe_ingredients"))
-    
-    if has_recipe:
-        schema = ActiveRecipeIntent
-        instructions = """
-        CRITICAL RULES (Active Recipe Loaded):
-        1. 'suggest': User explicitly asks for a recipe, meal idea, or instructions on what to cook.
-        2. 'modify': User wants to change an ingredient or alter the macros of the CURRENT active recipe.
-           This INCLUDES macro-only requests with no explicit edit verb — e.g. "I want at least 30g of
-           protein", "keep this under 400 calories", "boost the protein" are ALL 'modify', not 'suggest',
-           whenever a recipe is already loaded. A bare macro target stated about an existing recipe is
-           never a request for a brand new recipe.
-        3. 'discuss': User is asking for cooking techniques, general food advice (e.g., "how to keep chicken juicy"), or nutrition facts without asking for a full recipe.
-        4. 'clarify': Request is entirely vague (e.g., "I'm hungry").
-        """
-    else:
-        schema = StartIntent
-        instructions = """
-        CRITICAL RULES (No Recipe Loaded):
-        1. 'suggest': User explicitly asks for a recipe, meal idea, or instructions on what to cook.
-        2. 'discuss': User is asking for cooking techniques, general food advice (e.g., "how to keep chicken juicy"), or nutrition facts without asking for a full recipe.
-        3. 'clarify': Request is entirely vague (e.g., "I'm hungry").
-        """
-        
-    chain = routing_prompt | intent_llm_base.with_structured_output(schema, strict=True)
-    
-    result = chain.invoke({
-        "chat_history": state["messages"][-5:],
-        "mode_instructions": instructions.strip()
-    })
-    
-    print(f"--- ROUTED MODE: {result.mode} ---")
 
-    return {
-        "mode": result.mode,
-        "clarifying_question": getattr(result, "clarifying_question", None)
+def _candidates_display(candidates: list) -> str:
+    if not candidates:
+        return "(none)"
+    lines = []
+    for i, r in enumerate(candidates, start=1):
+        name = r.get("Recipe Name") or r.get("title") or "Untitled"
+        rid = r.get("recipe_id", "")
+        diets = r.get("dietary_restrictions") or []
+        diet_str = f" | diets: {', '.join(diets)}" if diets else ""
+        lines.append(f"{i}. {name} (recipe_id={rid}){diet_str}")
+    return "\n".join(lines)
+
+
+def _resolve_candidate(candidates: list, selected):
+    """Resolve chat selection by 1-based index or fuzzy recipe name. Never auto-picks."""
+    if not candidates or selected is None:
+        return None
+    raw = str(selected).strip()
+    if not raw:
+        return None
+
+    # Ordinal: "1", "2", "mon 1", "#3"
+    m = re.search(r"(?:^|[^\d])(\d{1,2})(?:[^\d]|$)", raw)
+    if raw.isdigit() or (m and re.fullmatch(r"(?:m[oó]n\s*)?#?\d{1,2}", raw, flags=re.IGNORECASE)):
+        idx = int(raw) if raw.isdigit() else int(m.group(1))
+        if 1 <= idx <= len(candidates):
+            return candidates[idx - 1]
+        return None
+
+    # Digits-only embedded like "món 2"
+    if m and len(raw) <= 12:
+        idx = int(m.group(1))
+        if 1 <= idx <= len(candidates):
+            return candidates[idx - 1]
+
+    needle = raw.lower()
+    best = None
+    best_score = 0.0
+    for r in candidates:
+        name = (r.get("Recipe Name") or r.get("title") or "").strip()
+        if not name:
+            continue
+        name_l = name.lower()
+        if needle == name_l or needle in name_l or name_l in needle:
+            return r
+        score = SequenceMatcher(None, needle, name_l).ratio()
+        if score > best_score:
+            best_score = score
+            best = r
+    if best is not None and best_score >= 0.55:
+        return best
+    return None
+
+
+def _criteria_notes(state: SystemState, recipes: list) -> str:
+    """Honest diet-tag notes only (no fake nutrition until post-select)."""
+    diet = state.get("diet")
+    profile = state.get("user_profile") or {}
+    dietary = profile.get("dietary_restrictions") or []
+    notes = []
+    if diet:
+        notes.append(f"Requested diet filter: {diet}")
+    if dietary:
+        notes.append(f"Profile dietary restrictions: {', '.join(dietary)}")
+    for t_name, t_val in (
+        ("calories", state.get("target_calories")),
+        ("protein", state.get("target_protein")),
+        ("carbs", state.get("target_carbs")),
+    ):
+        if t_val:
+            notes.append(
+                f"Macro target ({t_name}={t_val}) cannot be verified until the user picks a dish "
+                f"and nutrition is calculated — invite them to choose first, then adjust."
+            )
+            break
+
+    if diet and recipes:
+        tag = DIET_TAG_MAP.get(diet)
+        if tag:
+            short = []
+            for r in recipes:
+                tags = r.get("dietary_restrictions") or []
+                name = r.get("Recipe Name") or "Untitled"
+                if tag not in tags:
+                    short.append(name)
+            if short:
+                notes.append(
+                    f"These dishes may not already carry the '{diet}' tag and may need edits after selection: "
+                    + ", ".join(short)
+                )
+            else:
+                notes.append(f"All listed dishes carry the '{diet}' dietary tag in metadata.")
+    if not notes:
+        return "No unmet criteria flagged from metadata; invite the user to pick a dish and say what to tweak."
+    return "\n".join(notes)
+
+
+def classify_turn_node(state: SystemState):
+    print("--- NODE: CLASSIFYING TURN ---")
+    phase = state.get("phase") or "gather"
+    candidates = state.get("candidate_recipes") or []
+    has_bound = bool((state.get("current_recipe") or {}).get("Recipe Name")) or bool(
+        state.get("current_recipe_ingredients")
+    )
+
+    chain = turn_decision_prompt | intent_llm_base.with_structured_output(TurnDecision, strict=True)
+    result = chain.invoke({
+        "phase": phase,
+        "has_bound_recipe": str(has_bound),
+        "candidates_str": _candidates_display(candidates),
+        "user_profile_str": str(state.get("user_profile", {})),
+        "chat_history": state["messages"][-6:],
+    })
+
+    action = result.action
+    # Soft guards
+    if action in ("select_recipe", "modify") and not candidates and not has_bound:
+        if result.ready_for_rag:
+            action = "run_basic_rag"
+        else:
+            action = "gather_more"
+    if action == "gather_more" and result.ready_for_rag:
+        action = "run_basic_rag"
+    if action == "run_basic_rag" and not result.ready_for_rag:
+        action = "gather_more"
+
+    # Map to legacy mode for downstream nodes
+    mode_map = {
+        "gather_more": "clarify",
+        "run_basic_rag": "suggest",
+        "select_recipe": "detail",
+        "modify": "modify",
+        "discuss": "discuss",
+        "new_search": "suggest" if result.ready_for_rag else "clarify",
     }
+    mode = mode_map.get(action, "discuss")
+
+    print(f"--- TURN ACTION: {action} | ready={result.ready_for_rag} | phase={phase} ---")
+
+    updates = {
+        "turn_action": action,
+        "ready_for_rag": result.ready_for_rag,
+        "selected_name_or_index": result.selected_name_or_index,
+        "clarifying_question": result.clarifying_question,
+        "mode": mode,
+    }
+
+    if action == "new_search":
+        updates.update({
+            "candidate_recipes": [],
+            "current_recipe": {},
+            "current_recipe_ingredients": [],
+            "total_nutrition": {},
+            "phase": "gather" if not result.ready_for_rag else "gather",
+            "retrieved_recipes": [],
+        })
+        if result.ready_for_rag:
+            updates["turn_action"] = "run_basic_rag"
+            updates["mode"] = "suggest"
+            updates["phase"] = "suggest_candidates"
+
+    return updates
+
+
+def companion_response_node(state: SystemState):
+    """gather_more / discuss / need-selection replies without RAG."""
+    print("--- NODE: COMPANION RESPONSE ---")
+    action = state.get("turn_action")
+    candidates = state.get("candidate_recipes") or []
+    clarifying = state.get("clarifying_question") or ""
+    bound_name = (state.get("current_recipe") or {}).get("Recipe Name")
+
+    if action == "discuss":
+        chat_history = state["messages"][-7:]
+        if bound_name:
+            recipe_context = SystemMessage(
+                content=f"[Context: The user currently has '{bound_name}' loaded.]"
+            )
+            chat_history = [recipe_context] + chat_history
+        response = (discuss_prompt | small_llm).invoke({"chat_history": chat_history})
+        return {"messages": [response], "phase": state.get("phase") or "gather"}
+
+    # Ask which candidate when modify/select is ambiguous
+    if candidates and not bound_name and (
+        action == "modify"
+        or (
+            action in ("gather_more", "select_recipe")
+            and (state.get("phase") or "") == "await_selection"
+        )
+    ):
+        response = (need_selection_prompt | small_llm).invoke({
+            "candidates_str": _candidates_display(candidates),
+            "clarifying_question": clarifying or "Which dish did you mean? Say the name or the number.",
+            "chat_history": state["messages"][-5:],
+        })
+        return {"messages": [response], "phase": "await_selection"}
+
+    response = (gather_prompt | small_llm).invoke({
+        "user_profile_str": str(state.get("user_profile", {})),
+        "clarifying_question": clarifying or "What would you like to cook?",
+        "chat_history": state["messages"][-5:],
+    })
+    return {"messages": [response], "phase": "gather"}
+
+def reorder_candidates_node(state: SystemState):
+    """Light LLM reorder for ingredient search; keep the full shortlist (no collapse)."""
+    print("--- NODE: REORDERING CANDIDATES ---")
+    recipes = list(state.get("retrieved_recipes") or [])
+    if not recipes:
+        return {
+            "candidate_recipes": [],
+            "retrieved_recipes": [],
+            "phase": "await_selection",
+        }
+
+    if state.get("search_type") != "title" and len(recipes) > 1:
+        options_list = []
+        for i, r in enumerate(recipes):
+            name = r.get("Recipe Name", "")
+            raw_ings = r.get("ingredients", [])
+            ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
+            options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
+        options_str = "\n\n".join(options_list)
+        try:
+            chain = recipe_selection_prompt | small_llm.with_structured_output(RecipeSelection, strict=True)
+            selection = chain.invoke({
+                "options_str": options_str,
+                "user_profile_str": str(state.get("user_profile", {})),
+                "chat_history": state["messages"][-3:],
+            })
+            best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
+            selected = recipes.pop(best_idx)
+            recipes.insert(0, selected)
+        except Exception as e:
+            print(f"--- REORDER WARNING: {e} ---")
+
+    notes = _criteria_notes(state, recipes)
+    return {
+        "retrieved_recipes": recipes,
+        "candidate_recipes": recipes,
+        "pending_criteria_notes": notes,
+        "phase": "suggest_candidates",
+        "current_recipe": {},
+        "current_recipe_ingredients": [],
+    }
+
+
+def candidate_reply_node(state: SystemState):
+    print("--- NODE: CANDIDATE REPLY ---")
+    candidates = state.get("candidate_recipes") or state.get("retrieved_recipes") or []
+    if not candidates:
+        msg = (
+            "I searched my pantry but couldn't find recipes that fit those criteria. "
+            "Want to try a different dish name or ingredient list?"
+        )
+        return {
+            "messages": [AIMessage(content=msg)],
+            "phase": "gather",
+            "mode": "clarify",
+        }
+
+    lines = []
+    for i, r in enumerate(candidates, start=1):
+        name = r.get("Recipe Name") or r.get("title") or "Untitled"
+        rid = r.get("recipe_id", "")
+        lines.append(f"{i}. [{name}]({rid})")
+    candidates_str = "\n".join(lines)
+
+    response = (candidate_reply_prompt | small_llm).invoke({
+        "criteria_notes": state.get("pending_criteria_notes") or "None",
+        "candidates_str": candidates_str,
+    })
+    return {
+        "messages": [response],
+        "phase": "await_selection",
+        "mode": "candidates",
+    }
+
+
+def bind_selected_recipe_node(state: SystemState):
+    """Bind a candidate chosen by chat name/ordinal. Does not auto-pick."""
+    print("--- NODE: BIND SELECTED RECIPE ---")
+    candidates = state.get("candidate_recipes") or []
+    selected = _resolve_candidate(candidates, state.get("selected_name_or_index"))
+
+    # modify with already-bound recipe and no new selection
+    if (
+        selected is None
+        and state.get("turn_action") == "modify"
+        and state.get("current_recipe")
+    ):
+        recipe = state["current_recipe"]
+        return {
+            "retrieved_recipes": [recipe],
+            "mode": "modify",
+            "phase": "modify",
+        }
+
+    if selected is None:
+        print("--- BIND FAILED: could not resolve selection ---")
+        return {
+            "turn_action": "gather_more",
+            "mode": "clarify",
+            "clarifying_question": (
+                state.get("clarifying_question")
+                or "Which dish did you mean? You can say the name or the number from the list."
+            ),
+            "phase": "await_selection" if candidates else "gather",
+        }
+
+    print(f"--- BOUND RECIPE: {selected.get('Recipe Name')} ---")
+    others = [r for r in candidates if r is not selected and r.get("recipe_id") != selected.get("recipe_id")]
+    return {
+        "current_recipe": selected,
+        "current_recipe_ingredients": [],
+        "total_nutrition": {},
+        "retrieved_recipes": [selected] + others,
+        "candidate_recipes": candidates,
+        "phase": "modify" if state.get("turn_action") == "modify" else "await_selection",
+        "mode": "modify" if state.get("turn_action") == "modify" else "detail",
+    }
+
+
+def classify_intent_node(state: SystemState):
+    """Legacy wrapper — prefer classify_turn_node."""
+    return classify_turn_node(state)
+
 
 def extract_constraints_node(state: SystemState):
     print("--- NODE: EXTRACTING CONSTRAINTS ---")
@@ -192,43 +483,8 @@ def retrieve_recipes_node(state: dict):
     }
 
 def select_recipe_node(state: SystemState):
-    print("--- NODE: SELECTING BEST RECIPE (LLM RERANKER) ---")
-    
-    recipes = state.get("retrieved_recipes", [])
-    if not recipes:
-        return {"retrieved_recipes": []}
-    
-    if state.get("search_type") == "title":
-        print(f"--- BYPASSING RERANKER (Title Match): {recipes[0].get('Recipe Name')} ---")
-        return {"retrieved_recipes": recipes}
-
-    options_list = []
-    for i, r in enumerate(recipes):
-        name = r.get('Recipe Name', '')
-        
-        raw_ings = r.get('ingredients', [])
-        ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
-        
-        options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
-        
-    options_str = "\n\n".join(options_list)
-
-    user_profile_str = str(state.get("user_profile", {}))
-
-    chain = recipe_selection_prompt | small_llm.with_structured_output(RecipeSelection, strict=True)
-    selection = chain.invoke({
-        "options_str": options_str,
-        "user_profile_str": user_profile_str,
-        "chat_history": state["messages"][-3:] 
-    })
-
-    
-    best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
-    selected_recipe = recipes.pop(best_idx)
-    recipes.insert(0, selected_recipe)
-    
-    print(f"--- CHOSE RECIPE: {selected_recipe.get('Recipe Name')} ---")
-    return {"retrieved_recipes": recipes}
+    """Legacy name — reorders candidates without collapsing to one recipe."""
+    return reorder_candidates_node(state)
 
 def calculate_nutrition_node(state: SystemState):
     """
@@ -239,14 +495,18 @@ def calculate_nutrition_node(state: SystemState):
 
     print("--- NODE: INITIALIZING NUTRITION Calculation ---")
 
-    if not state.get("retrieved_recipes") or len(state["retrieved_recipes"]) == 0:
+    recipes = state.get("retrieved_recipes") or []
+    bound = state.get("current_recipe") or {}
+    if bound and bound.get("Recipe Name"):
+        recipe = bound
+    elif recipes:
+        recipe = recipes[0]
+    else:
         print("--- WARNING: No recipes found to calculate. Skipping to end. ---")
         return {
             "current_recipe": None,
             "total_nutrition": {}
-        }
-    
-    recipe = state["retrieved_recipes"][0] 
+        } 
 
     mapped_ingredients = recipe.get("mapped_ingredients", [])
     servings = recipe.get("estimated_servings", 1)
@@ -724,10 +984,13 @@ def generate_response_node(state: SystemState):
     """Generate LLM's respond based on current mode"""
 
     mode = state.get("mode")
+    phase_after = "await_selection"
+    if mode == "modify":
+        phase_after = "modify"
 
     if mode == "clarify":
         question = state.get("clarifying_question", "I'd love to help! To get us started, are we looking for something to eat, something to drink, or planning for a get-together?")
-        return {"messages": [AIMessage(content=question)]}
+        return {"messages": [AIMessage(content=question)], "phase": state.get("phase") or "gather"}
 
     if mode == "discuss":
         chat_history = state["messages"][-7:]
@@ -739,12 +1002,12 @@ def generate_response_node(state: SystemState):
             chat_history = [recipe_context] + chat_history
         discuss_chain = discuss_prompt | small_llm
         response = discuss_chain.invoke({"chat_history": chat_history})
-        return {"messages": [response]}
+        return {"messages": [response], "phase": state.get("phase") or "gather"}
 
     current_recipe = state.get("current_recipe")
     if not current_recipe:
         error_msg = "I searched my pantry, but I couldn't find a recipe that fits those specific criteria! Could we try a different cuisine or maybe a different main ingredient?"
-        return {"messages": [AIMessage(content=error_msg)]}
+        return {"messages": [AIMessage(content=error_msg)], "phase": "gather"}
 
     recipe_name = current_recipe.get("Recipe Name", "")
     raw_directions = current_recipe.get("directions", [])
@@ -775,7 +1038,7 @@ def generate_response_node(state: SystemState):
             response = small_llm.invoke(
                 rejection_prompt.invoke({"feedback": feedback}).to_messages() + state["messages"][-3:]
             )
-            return {"messages": [response]}
+            return {"messages": [response], "phase": phase_after}
 
     # --- NORMAL SUCCESS PATH ---
         current_ingredients = state.get("current_recipe_ingredients", [])
@@ -824,7 +1087,7 @@ def generate_response_node(state: SystemState):
         )
         response = AIMessage(content=final_text)
 
-    elif search_type == "ingredients":
+    elif search_type == "ingredients" and mode != "detail":
         chain = generation_prompt_ingredients | small_llm
         response = chain.invoke({
             "recipe_name": recipe_name,
@@ -855,8 +1118,7 @@ def generate_response_node(state: SystemState):
             "validation_feedback": state.get("validation_feedback", "None"),
             "chat_history": state["messages"][-5:] 
         })
-    return {"messages": [response]}
-
+    return {"messages": [response], "phase": phase_after}
 def summarize_memory_node(state: SystemState):
     print("--- NODE: SUMMARIZING MEMORY & EXTRACTING PROFILE ---")
     messages = state["messages"]
