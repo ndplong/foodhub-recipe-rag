@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait for Qdrant and vLLM before starting inference."""
+"""Wait for Qdrant and the OpenAI-compatible LLM (vLLM or Ollama) before inference."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def wait_for(name: str, url: str) -> None:
 
 def main() -> None:
     wait_for("Qdrant", f"{QDRANT_URL}/collections")
-    wait_for("vLLM", f"{SMALL_LLM_BASE_URL}/models")
+    wait_for("LLM", f"{SMALL_LLM_BASE_URL}/models")
 
 
 if __name__ == "__main__":

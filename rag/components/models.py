@@ -8,10 +8,10 @@ import fasttext
 from config import (
     EMBEDDING_DEVICE,
     INGREDIENT_EMBEDDING_MODEL_NAME,
-    LLM_MODEL_NAME,
     OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
+    SMALL_LLM_MODEL_NAME,
     TRANSLATION_NUM_GPU,
 )
 from scripts.bootstrap_models import ensure_lid_model
@@ -29,7 +29,7 @@ qdrant_client = QdrantClient(url=QDRANT_URL)
 small_llm = ChatOpenAI(
     base_url=SMALL_LLM_BASE_URL,
     api_key="none",
-    model=LLM_MODEL_NAME,
+    model=SMALL_LLM_MODEL_NAME,
     temperature=0.3,
     presence_penalty=0.2,
     frequency_penalty=0.2,
@@ -40,7 +40,7 @@ small_llm = ChatOpenAI(
 intent_llm_base = ChatOpenAI(
     base_url=SMALL_LLM_BASE_URL,
     api_key="none",
-    model=LLM_MODEL_NAME,
+    model=SMALL_LLM_MODEL_NAME,
     temperature=0.1,
     max_tokens=1024,
     presence_penalty=0.2,
