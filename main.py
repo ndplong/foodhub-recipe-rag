@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from config import QDRANT_URL, RECIPE_COLLECTION_NAME
-from rag.components.models import initialize_models, models_ready
+from rag.components.models import initialize_models, llm_status, models_ready
 from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
@@ -73,10 +73,14 @@ class WelcomeResponse(BaseModel):
 def health():
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are still loading")
+    status = llm_status()
     return {
         "status": "ok",
         "qdrant_url": QDRANT_URL,
         "recipe_collection": RECIPE_COLLECTION_NAME,
+        "llm_source": status["llm_source"],
+        "llm_base_url": status["base_url"],
+        "llm_model": status["model"],
     }
 
 

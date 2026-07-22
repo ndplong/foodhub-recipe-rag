@@ -1,9 +1,18 @@
-from qdrant_client import QdrantClient
-from langchain_openai import ChatOpenAI
-from langchain_ollama import ChatOllama
+"""LLM clients with primary host → Mac DMR runtime failover."""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Any, Optional
+
+import httpx
 from FlagEmbedding import BGEM3FlagModel
-from .state import StartIntent, ActiveRecipeIntent, TurnDecision
-import fasttext
+from langchain_core.runnables import Runnable
+from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
+from qdrant_client import QdrantClient
 
 from config import (
     EMBEDDING_DEVICE,
@@ -16,29 +25,248 @@ from config import (
     TRANSLATION_BACKEND,
     TRANSLATION_MODEL,
     TRANSLATION_NUM_GPU,
+    normalize_openai_base_url,
 )
 from scripts.bootstrap_models import ensure_lid_model
 
+from .state import ActiveRecipeIntent, StartIntent, TurnDecision
+
+import fasttext
+
+logger = logging.getLogger(__name__)
+
 _models_ready = False
+_failover_lock = threading.Lock()
 
 # Qwen3: same as Linux vLLM --default-chat-template-kwargs '{"enable_thinking": false}'
 _CHAT_TEMPLATE_KWARGS = {"enable_thinking": ENABLE_THINKING}
 _OPENAI_EXTRA_BODY = {
     "chat_template_kwargs": _CHAT_TEMPLATE_KWARGS,
-    # Some OpenAI-compatible servers (incl. Qwen3) also read this top-level flag
     "enable_thinking": ENABLE_THINKING,
 }
 
 
-def _chat_openai(**kwargs) -> ChatOpenAI:
-    """ChatOpenAI with Qwen3 thinking disabled by default (matches AWQ compose)."""
+def _env(key: str, default: str = "") -> str:
+    return (os.getenv(key) or default).strip()
+
+
+def _primary_url() -> str:
+    return normalize_openai_base_url(_env("LLM_PRIMARY_BASE_URL"))
+
+
+def _primary_model() -> str:
+    return _env("LLM_PRIMARY_MODEL", "Qwen/Qwen3-4B-AWQ")
+
+
+def _fallback_url() -> str:
+    return normalize_openai_base_url(
+        _env(
+            "LLM_FALLBACK_BASE_URL",
+            "http://model-runner.docker.internal:12434/engines/vllm/v1",
+        )
+    )
+
+
+def _fallback_model() -> str:
+    return _env(
+        "LLM_FALLBACK_MODEL",
+        "huggingface.co/qwen/qwen3-4b-mlx-4bit:latest",
+    )
+
+
+def _initial_source() -> str:
+    src = _env("LLM_SOURCE")
+    if src in {"primary", "fallback"}:
+        return src
+    # Infer from resolved SMALL_LLM_BASE_URL
+    current = normalize_openai_base_url(SMALL_LLM_BASE_URL)
+    if _primary_url() and current == _primary_url():
+        return "primary"
+    return "fallback"
+
+
+_active_source = _initial_source()
+_proxies: list["FailoverChatModel"] = []
+
+
+def llm_status() -> dict[str, str]:
+    if _active_source == "primary":
+        url, model = _primary_url() or SMALL_LLM_BASE_URL, _primary_model() or SMALL_LLM_MODEL_NAME
+    else:
+        url, model = _fallback_url(), _fallback_model()
+    if _active_source == "primary" and not _primary_url():
+        url, model = SMALL_LLM_BASE_URL, SMALL_LLM_MODEL_NAME
+    return {
+        "llm_source": _active_source,
+        "base_url": url or SMALL_LLM_BASE_URL,
+        "model": model or SMALL_LLM_MODEL_NAME,
+    }
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    if isinstance(
+        exc,
+        (
+            httpx.TransportError,
+            httpx.TimeoutException,
+            httpx.HTTPStatusError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        ),
+    ):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    needles = (
+        "connection",
+        "timeout",
+        "connect",
+        "refused",
+        "reset",
+        "unreachable",
+        "nodename",
+        "name or service not known",
+        "temporarily unavailable",
+        "503",
+        "502",
+        "504",
+        "api connection",
+    )
+    if any(n in name for n in ("connect", "timeout", "transport")):
+        return True
+    return any(n in msg for n in needles)
+
+
+def _make_chat_openai(base_url: str, model: str, **kwargs: Any) -> ChatOpenAI:
     return ChatOpenAI(
-        base_url=SMALL_LLM_BASE_URL,
+        base_url=base_url,
         api_key="none",
-        model=SMALL_LLM_MODEL_NAME,
+        model=model,
         extra_body=_OPENAI_EXTRA_BODY,
         **kwargs,
     )
+
+
+def _endpoint_for(source: str) -> tuple[str, str]:
+    if source == "primary":
+        url = _primary_url() or normalize_openai_base_url(
+            _env("SMALL_LLM_BASE_URL", SMALL_LLM_BASE_URL)
+        )
+        model = _primary_model() or _env("SMALL_LLM_MODEL_NAME", SMALL_LLM_MODEL_NAME)
+        return url, model
+    return _fallback_url(), _fallback_model()
+
+
+def _switch_all_to_fallback(reason: BaseException) -> bool:
+    """Switch every FailoverChatModel to Mac DMR. Returns True if switched."""
+    global _active_source
+    with _failover_lock:
+        if _active_source == "fallback":
+            return False
+        if not _fallback_url():
+            return False
+        logger.warning(
+            "Primary LLM failed (%s); switching all clients to Mac fallback %s",
+            reason,
+            _fallback_url(),
+        )
+        print(
+            f"---> Primary LLM failed ({reason}); switching to Mac fallback "
+            f"{_fallback_url()} ({_fallback_model()})",
+            flush=True,
+        )
+        _active_source = "fallback"
+        url, model = _endpoint_for("fallback")
+        os.environ["SMALL_LLM_BASE_URL"] = url
+        os.environ["SMALL_LLM_MODEL_NAME"] = model
+        os.environ["LLM_SOURCE"] = "fallback"
+        for proxy in _proxies:
+            proxy._rebind("fallback")
+        return True
+
+
+class FailoverStructured(Runnable):
+    """Structured-output wrapper that retries once after desktop→Mac failover."""
+
+    def __init__(self, parent: "FailoverChatModel", schema: Any, **kwargs: Any):
+        super().__init__()
+        self._parent = parent
+        self._schema = schema
+        self._kwargs = kwargs
+
+    def _bound(self):
+        return self._parent._llm.with_structured_output(self._schema, **self._kwargs)
+
+    def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            return self._bound().invoke(input, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    return self._bound().invoke(input, config=config, **kwargs)
+            raise
+
+    async def ainvoke(
+        self, input: Any, config: Optional[Any] = None, **kwargs: Any
+    ) -> Any:
+        try:
+            return await self._bound().ainvoke(input, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    return await self._bound().ainvoke(input, config=config, **kwargs)
+            raise
+
+
+class FailoverChatModel(Runnable):
+    """Stable Runnable identity; swaps inner ChatOpenAI on primary failure."""
+
+    def __init__(self, **chat_kwargs: Any):
+        super().__init__()
+        self._chat_kwargs = chat_kwargs
+        self._source = _active_source
+        self._llm = self._build(self._source)
+        _proxies.append(self)
+
+    def _build(self, source: str) -> ChatOpenAI:
+        url, model = _endpoint_for(source)
+        return _make_chat_openai(url, model, **self._chat_kwargs)
+
+    def _rebind(self, source: str) -> None:
+        self._source = source
+        self._llm = self._build(source)
+
+    def with_structured_output(self, schema: Any, **kwargs: Any) -> FailoverStructured:
+        return FailoverStructured(self, schema, **kwargs)
+
+    def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            return self._llm.invoke(input, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    return self._llm.invoke(input, config=config, **kwargs)
+            raise
+
+    async def ainvoke(
+        self, input: Any, config: Optional[Any] = None, **kwargs: Any
+    ) -> Any:
+        try:
+            return await self._llm.ainvoke(input, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    return await self._llm.ainvoke(input, config=config, **kwargs)
+            raise
+
+    def __getattr__(self, name: str) -> Any:
+        # Forward bind / stream / etc. to inner client when needed
+        return getattr(self._llm, name)
+
+
+def _chat_openai(**kwargs: Any) -> FailoverChatModel:
+    return FailoverChatModel(**kwargs)
 
 
 embedding_model = BGEM3FlagModel(
@@ -69,13 +297,13 @@ intent_llm_base = _chat_openai(
 start_intent_llm = intent_llm_base.with_structured_output(
     StartIntent,
     method="json_schema",
-    strict=True
+    strict=True,
 )
 
 active_intent_llm = intent_llm_base.with_structured_output(
     ActiveRecipeIntent,
     method="json_schema",
-    strict=True
+    strict=True,
 )
 
 turn_decision_llm = intent_llm_base.with_structured_output(
@@ -85,18 +313,11 @@ turn_decision_llm = intent_llm_base.with_structured_output(
 )
 
 if TRANSLATION_BACKEND == "openai":
-    # Mac / Docker Model Runner: reuse OpenAI-compatible LLM (no host Ollama)
-    _translation_model = TRANSLATION_MODEL
-    if not _translation_model or _translation_model == "demonbyron/HY-MT1.5-1.8B":
-        _translation_model = SMALL_LLM_MODEL_NAME
-    translation_llm = ChatOpenAI(
-        base_url=SMALL_LLM_BASE_URL,
-        api_key="none",
-        model=_translation_model,
+    # Mac: same OpenAI-compatible endpoint as chat (with desktop→Mac failover)
+    translation_llm = _chat_openai(
         temperature=0.7,
         max_tokens=1024,
         seed=42,
-        extra_body=_OPENAI_EXTRA_BODY,
     )
 else:
     translation_llm = ChatOllama(
@@ -137,6 +358,18 @@ def initialize_models() -> None:
         qdrant_client,
     )
     _models_ready = True
+    status = llm_status()
+    logger.info(
+        "LLM ready source=%s url=%s model=%s",
+        status["llm_source"],
+        status["base_url"],
+        status["model"],
+    )
+    print(
+        f"---> LLM runtime source={status['llm_source']} "
+        f"url={status['base_url']} model={status['model']}",
+        flush=True,
+    )
 
 
 def models_ready() -> bool:
