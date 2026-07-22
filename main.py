@@ -9,7 +9,6 @@ from pydantic import BaseModel
 from config import QDRANT_URL, RECIPE_COLLECTION_NAME
 from rag.components.models import (
     initialize_models,
-    llm_status,
     models_ready,
     prefer_primary_llm,
 )
