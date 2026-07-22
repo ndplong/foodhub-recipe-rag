@@ -2,7 +2,16 @@ import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATA_ROOT = Path(os.getenv("DATA_ROOT", str(REPO_ROOT / "data")))
+
+
+def recipe_data_root() -> Path:
+    mounted = Path("/recipe_data")
+    if mounted.is_dir():
+        return mounted
+    return REPO_ROOT.parent / "recipe_data"
+
+
+DATA_ROOT = Path(os.getenv("DATA_ROOT", str(recipe_data_root())))
 RECIPES_CSV = Path(os.getenv("RECIPES_CSV", str(DATA_ROOT / "recipes.csv")))
 SMALL_LLM_BASE_URL = os.getenv("SMALL_LLM_BASE_URL", "http://vllm:8000/v1")
 SMALL_LLM_MODEL_NAME = os.getenv(

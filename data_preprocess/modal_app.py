@@ -51,7 +51,7 @@ VLLM_PORT = 8000
 MINUTES = 60
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-LOCAL_RECIPES = REPO_ROOT / "data" / "recipes.csv"
+LOCAL_RECIPES = REPO_ROOT.parent / "recipe_data" / "recipes.csv"
 LOCAL_CHECKPOINT = (
     REPO_ROOT / "data_preprocess" / "checkpoints" / "filter_progress.jsonl"
 )
