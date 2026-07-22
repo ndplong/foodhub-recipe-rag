@@ -1,5 +1,6 @@
 .env
 .env.local
+.env.desktop
 __pycache__/
 *.pyc
 .pytest_cache/
