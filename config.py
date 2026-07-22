@@ -18,6 +18,13 @@ TRANSLATION_NUM_GPU = int(os.getenv("TRANSLATION_NUM_GPU", "99"))
 TRANSLATION_BACKEND = os.getenv("TRANSLATION_BACKEND", "ollama").strip().lower()
 TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "demonbyron/HY-MT1.5-1.8B")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+# Match Linux vLLM: --default-chat-template-kwargs '{"enable_thinking": false}'
+ENABLE_THINKING = os.getenv("ENABLE_THINKING", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 HF_HOME = os.getenv("HF_HOME", "/cache/huggingface")
 LID_MODEL_URL = os.getenv(
     "LID_MODEL_URL",

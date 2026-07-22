@@ -7,6 +7,7 @@ import fasttext
 
 from config import (
     EMBEDDING_DEVICE,
+    ENABLE_THINKING,
     INGREDIENT_EMBEDDING_MODEL_NAME,
     OLLAMA_BASE_URL,
     QDRANT_URL,
@@ -20,6 +21,26 @@ from scripts.bootstrap_models import ensure_lid_model
 
 _models_ready = False
 
+# Qwen3: same as Linux vLLM --default-chat-template-kwargs '{"enable_thinking": false}'
+_CHAT_TEMPLATE_KWARGS = {"enable_thinking": ENABLE_THINKING}
+_OPENAI_EXTRA_BODY = {
+    "chat_template_kwargs": _CHAT_TEMPLATE_KWARGS,
+    # Some OpenAI-compatible servers (incl. Qwen3) also read this top-level flag
+    "enable_thinking": ENABLE_THINKING,
+}
+
+
+def _chat_openai(**kwargs) -> ChatOpenAI:
+    """ChatOpenAI with Qwen3 thinking disabled by default (matches AWQ compose)."""
+    return ChatOpenAI(
+        base_url=SMALL_LLM_BASE_URL,
+        api_key="none",
+        model=SMALL_LLM_MODEL_NAME,
+        extra_body=_OPENAI_EXTRA_BODY,
+        **kwargs,
+    )
+
+
 embedding_model = BGEM3FlagModel(
     INGREDIENT_EMBEDDING_MODEL_NAME,
     use_fp16=EMBEDDING_DEVICE == "cuda",
@@ -28,10 +49,7 @@ embedding_model = BGEM3FlagModel(
 
 qdrant_client = QdrantClient(url=QDRANT_URL)
 
-small_llm = ChatOpenAI(
-    base_url=SMALL_LLM_BASE_URL,
-    api_key="none",
-    model=SMALL_LLM_MODEL_NAME,
+small_llm = _chat_openai(
     temperature=0.3,
     presence_penalty=0.2,
     frequency_penalty=0.2,
@@ -39,10 +57,7 @@ small_llm = ChatOpenAI(
     seed=42,
 )
 
-intent_llm_base = ChatOpenAI(
-    base_url=SMALL_LLM_BASE_URL,
-    api_key="none",
-    model=SMALL_LLM_MODEL_NAME,
+intent_llm_base = _chat_openai(
     temperature=0.1,
     max_tokens=1024,
     presence_penalty=0.2,
@@ -81,6 +96,7 @@ if TRANSLATION_BACKEND == "openai":
         temperature=0.7,
         max_tokens=1024,
         seed=42,
+        extra_body=_OPENAI_EXTRA_BODY,
     )
 else:
     translation_llm = ChatOllama(
@@ -94,6 +110,16 @@ else:
     )
 
 lang_model = fasttext.load_model(str(ensure_lid_model()))
+
+
+def strip_thinking(text: str) -> str:
+    """Remove Qwen3 <think>...</think> blocks if the server ignored enable_thinking=false."""
+    if not text or "<think>" not in text:
+        return text
+    import re
+
+    cleaned = re.sub(r"<think>[\s\S]*?</think>\s*", "", text, flags=re.IGNORECASE)
+    return cleaned.strip() or text.strip()
 
 
 def initialize_models() -> None:
