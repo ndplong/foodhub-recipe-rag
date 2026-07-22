@@ -28,8 +28,9 @@ ENV HF_HOME=/cache/huggingface
 ENV TRANSFORMERS_CACHE=/cache/huggingface
 ENV QDRANT_URL=http://qdrant:6333
 ENV EMBEDDING_DEVICE=cpu
-ENV SMALL_LLM_BASE_URL=http://host.docker.internal:8100/v1
-ENV OLLAMA_BASE_URL=http://host.docker.internal:11434
+# Overridden by Compose Model Runner inject (SMALL_LLM_*)
+ENV SMALL_LLM_BASE_URL=http://model-runner.docker.internal:12434/engines/v1
+ENV TRANSLATION_BACKEND=openai
 
 EXPOSE 8003
 

@@ -12,6 +12,8 @@ from config import (
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
     SMALL_LLM_MODEL_NAME,
+    TRANSLATION_BACKEND,
+    TRANSLATION_MODEL,
     TRANSLATION_NUM_GPU,
 )
 from scripts.bootstrap_models import ensure_lid_model
@@ -67,15 +69,29 @@ turn_decision_llm = intent_llm_base.with_structured_output(
     strict=True,
 )
 
-translation_llm = ChatOllama(
-    base_url=OLLAMA_BASE_URL,
-    model="demonbyron/HY-MT1.5-1.8B",
-    top_k=20,
-    top_p=0.6,
-    repeat_penalty=1.05,
-    temperature=0.7,
-    num_gpu=TRANSLATION_NUM_GPU,
-)
+if TRANSLATION_BACKEND == "openai":
+    # Mac / Docker Model Runner: reuse OpenAI-compatible LLM (no host Ollama)
+    _translation_model = TRANSLATION_MODEL
+    if not _translation_model or _translation_model == "demonbyron/HY-MT1.5-1.8B":
+        _translation_model = SMALL_LLM_MODEL_NAME
+    translation_llm = ChatOpenAI(
+        base_url=SMALL_LLM_BASE_URL,
+        api_key="none",
+        model=_translation_model,
+        temperature=0.7,
+        max_tokens=1024,
+        seed=42,
+    )
+else:
+    translation_llm = ChatOllama(
+        base_url=OLLAMA_BASE_URL,
+        model=TRANSLATION_MODEL or "demonbyron/HY-MT1.5-1.8B",
+        top_k=20,
+        top_p=0.6,
+        repeat_penalty=1.05,
+        temperature=0.7,
+        num_gpu=TRANSLATION_NUM_GPU,
+    )
 
 lang_model = fasttext.load_model(str(ensure_lid_model()))
 

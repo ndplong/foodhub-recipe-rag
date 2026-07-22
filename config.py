@@ -14,6 +14,9 @@ INGREDIENT_EMBEDDING_MODEL_NAME = os.getenv(
 )
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cuda")
 TRANSLATION_NUM_GPU = int(os.getenv("TRANSLATION_NUM_GPU", "99"))
+# ollama = Linux host Ollama; openai = same OpenAI-compatible LLM (Mac DMR)
+TRANSLATION_BACKEND = os.getenv("TRANSLATION_BACKEND", "ollama").strip().lower()
+TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "demonbyron/HY-MT1.5-1.8B")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
 HF_HOME = os.getenv("HF_HOME", "/cache/huggingface")
 LID_MODEL_URL = os.getenv(
@@ -26,6 +29,19 @@ LID_MODEL_PATH = Path(
 
 INGREDIENT_COLLECTION_NAME = os.getenv("INGREDIENT_COLLECTION_NAME", "ingredients")
 RECIPE_COLLECTION_NAME = os.getenv("RECIPE_COLLECTION_NAME", "recipes")
+
+
+def normalize_openai_base_url(url: str) -> str:
+    """Ensure OpenAI client base_url ends with /v1 or /engines/v1 (Docker Model Runner)."""
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return u
+    if u.endswith("/engines/v1") or u.endswith("/v1"):
+        return u
+    return f"{u}/engines/v1"
+
+
+SMALL_LLM_BASE_URL = normalize_openai_base_url(SMALL_LLM_BASE_URL)
 
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
 Path(HF_HOME).mkdir(parents=True, exist_ok=True)
