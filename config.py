@@ -32,13 +32,17 @@ RECIPE_COLLECTION_NAME = os.getenv("RECIPE_COLLECTION_NAME", "recipes")
 
 
 def normalize_openai_base_url(url: str) -> str:
-    """Ensure OpenAI client base_url ends with /v1 or /engines/v1 (Docker Model Runner)."""
+    """Ensure OpenAI client base_url ends with /v1 (DMR: /engines/v1 or /engines/vllm/v1)."""
     u = (url or "").strip().rstrip("/")
     if not u:
         return u
-    if u.endswith("/engines/v1") or u.endswith("/v1"):
+    if u.endswith("/v1"):
         return u
-    return f"{u}/engines/v1"
+    # Prefer vLLM engine on Mac Model Runner when only a host root is injected
+    if "model-runner.docker.internal" in u or ":12434" in u:
+        if "/engines/" not in u:
+            return f"{u}/engines/vllm/v1"
+    return f"{u}/v1"
 
 
 SMALL_LLM_BASE_URL = normalize_openai_base_url(SMALL_LLM_BASE_URL)
