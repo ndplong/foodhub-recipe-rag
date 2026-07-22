@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait for Qdrant and the OpenAI-compatible LLM (vLLM or Ollama) before inference."""
+"""Wait for Qdrant and the selected OpenAI-compatible LLM before inference."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ def wait_for(name: str, url: str) -> None:
 
 def main() -> None:
     wait_for("Qdrant", f"{QDRANT_URL}/collections")
+    # resolve_llm.py already selected a live endpoint; quick confirm.
     wait_for("LLM", f"{SMALL_LLM_BASE_URL}/models")
 
 

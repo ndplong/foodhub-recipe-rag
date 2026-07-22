@@ -28,8 +28,12 @@ ENV HF_HOME=/cache/huggingface
 ENV TRANSFORMERS_CACHE=/cache/huggingface
 ENV QDRANT_URL=http://qdrant:6333
 ENV EMBEDDING_DEVICE=cpu
-# DMR vLLM/Metal engine (not default llama.cpp) — Compose may override SMALL_LLM_*
+# Overridden at runtime by resolve_llm.py (primary desktop → Mac fallback)
 ENV SMALL_LLM_BASE_URL=http://model-runner.docker.internal:12434/engines/vllm/v1
+ENV LLM_PRIMARY_BASE_URL=http://localhost:8100/v1
+ENV LLM_PRIMARY_MODEL=Qwen/Qwen3-4B-AWQ
+ENV LLM_FALLBACK_BASE_URL=http://model-runner.docker.internal:12434/engines/vllm/v1
+ENV LLM_FALLBACK_MODEL=huggingface.co/qwen/qwen3-4b-mlx-4bit:latest
 ENV TRANSLATION_BACKEND=openai
 
 EXPOSE 8003
