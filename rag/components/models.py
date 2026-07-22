@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Any, Optional
 
 import httpx
@@ -87,6 +88,8 @@ def _initial_source() -> str:
 
 _active_source = _initial_source()
 _proxies: list["FailoverChatModel"] = []
+_probe_cache_ok: Optional[bool] = None
+_probe_cache_until = 0.0
 
 
 def llm_status() -> dict[str, str]:
@@ -101,6 +104,69 @@ def llm_status() -> dict[str, str]:
         "base_url": url or SMALL_LLM_BASE_URL,
         "model": model or SMALL_LLM_MODEL_NAME,
     }
+
+
+def _probe_primary(timeout: float) -> bool:
+    """Cheap GET /models on primary host. Fast fail on refused; bounded wait on hang."""
+    url = _primary_url()
+    if not url:
+        return False
+    models_url = f"{url.rstrip('/')}/models"
+    try:
+        response = httpx.get(models_url, timeout=timeout)
+        return response.status_code < 400
+    except Exception:
+        return False
+
+
+def _bind_all(source: str) -> None:
+    global _active_source
+    _active_source = source
+    url, model = _endpoint_for(source)
+    os.environ["SMALL_LLM_BASE_URL"] = url
+    os.environ["SMALL_LLM_MODEL_NAME"] = model
+    os.environ["LLM_SOURCE"] = source
+    for proxy in _proxies:
+        proxy._rebind(source)
+
+
+def prefer_primary_llm(*, force: bool = False) -> dict[str, str]:
+    """Prefer primary host when healthy; otherwise Mac fallback.
+
+    Call once per API request (chat/welcome). Short probe + small TTL cache so a
+    single turn with many LLM calls does not probe repeatedly.
+    """
+    global _probe_cache_ok, _probe_cache_until
+
+    if not _primary_url():
+        return llm_status()
+
+    timeout = float(_env("LLM_PRIMARY_HEALTH_TIMEOUT", "0.4"))
+    ttl = float(_env("LLM_PRIMARY_HEALTH_CACHE_SECONDS", "2"))
+    now = time.monotonic()
+
+    with _failover_lock:
+        use_cache = (
+            not force
+            and _probe_cache_ok is not None
+            and now < _probe_cache_until
+        )
+        cached_ok = _probe_cache_ok if use_cache else None
+
+    if cached_ok is None:
+        primary_ok = _probe_primary(timeout)
+        with _failover_lock:
+            _probe_cache_ok = primary_ok
+            _probe_cache_until = time.monotonic() + ttl
+    else:
+        primary_ok = cached_ok
+
+    if primary_ok:
+        _switch_all_to_primary()
+    elif _active_source == "primary":
+        _switch_all_to_fallback(RuntimeError("primary host /models health check failed"))
+
+    return llm_status()
 
 
 def _is_transport_error(exc: BaseException) -> bool:
@@ -160,7 +226,7 @@ def _endpoint_for(source: str) -> tuple[str, str]:
 
 def _switch_all_to_fallback(reason: BaseException) -> bool:
     """Switch every FailoverChatModel to Mac DMR. Returns True if switched."""
-    global _active_source
+    global _probe_cache_ok, _probe_cache_until
     with _failover_lock:
         if _active_source == "fallback":
             return False
@@ -176,13 +242,33 @@ def _switch_all_to_fallback(reason: BaseException) -> bool:
             f"{_fallback_url()} ({_fallback_model()})",
             flush=True,
         )
-        _active_source = "fallback"
-        url, model = _endpoint_for("fallback")
-        os.environ["SMALL_LLM_BASE_URL"] = url
-        os.environ["SMALL_LLM_MODEL_NAME"] = model
-        os.environ["LLM_SOURCE"] = "fallback"
-        for proxy in _proxies:
-            proxy._rebind("fallback")
+        _probe_cache_ok = False
+        _probe_cache_until = time.monotonic() + float(
+            _env("LLM_PRIMARY_HEALTH_CACHE_SECONDS", "2")
+        )
+        _bind_all("fallback")
+        return True
+
+
+def _switch_all_to_primary() -> bool:
+    """Switch back to primary host when it is healthy again."""
+    global _probe_cache_ok, _probe_cache_until
+    with _failover_lock:
+        if not _primary_url():
+            return False
+        if _active_source == "primary":
+            return False
+        logger.info("Primary LLM healthy again; switching back to primary host")
+        print(
+            f"---> Primary LLM healthy; switching back to primary host "
+            f"{_primary_url()} ({_primary_model()})",
+            flush=True,
+        )
+        _probe_cache_ok = True
+        _probe_cache_until = time.monotonic() + float(
+            _env("LLM_PRIMARY_HEALTH_CACHE_SECONDS", "2")
+        )
+        _bind_all("primary")
         return True
 
 

@@ -7,7 +7,12 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from config import QDRANT_URL, RECIPE_COLLECTION_NAME
-from rag.components.models import initialize_models, llm_status, models_ready
+from rag.components.models import (
+    initialize_models,
+    llm_status,
+    models_ready,
+    prefer_primary_llm,
+)
 from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
@@ -73,7 +78,8 @@ class WelcomeResponse(BaseModel):
 def health():
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are still loading")
-    status = llm_status()
+    # Refresh routing preference so /health reflects live primary host status
+    status = prefer_primary_llm()
     return {
         "status": "ok",
         "qdrant_url": QDRANT_URL,
@@ -89,6 +95,7 @@ def welcome(body: WelcomeRequest):
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are not ready")
 
+    prefer_primary_llm()
     payload = body.model_dump()
     logger.info(
         "--- WELCOME PAYLOAD ---\n%s",
@@ -108,6 +115,7 @@ def chat(body: ChatRequest):
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are not ready")
 
+    prefer_primary_llm()
     payload = body.model_dump()
     logger.info(
         "--- CLIENT PAYLOAD ---\n%s",
