@@ -6,7 +6,6 @@ from pathlib import Path
 from langchain_core.documents import Document
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
-from FlagEmbedding import BGEM3FlagModel
 from tqdm import tqdm
 from config import (
     RECIPES_CSV,
@@ -15,6 +14,7 @@ from config import (
     QDRANT_URL,
     RECIPE_COLLECTION_NAME,
 )
+from rag.components.embeddings import get_embedding_model
 
 def clean_list_string(val):
     """Converts "['a', 'b']" into a clean string "a, b"."""
@@ -110,12 +110,8 @@ def ingest_collection(collection_name: str, filename: str, doc_type: str, batch_
         print(f"Invalid doc_type: {doc_type}. Ensure doc_type is either 'recipe' or 'ingredient'")
         return
     
-    print(f"Loading BGE-M3 embedding model on {EMBEDDING_DEVICE}...")
-    model = BGEM3FlagModel(
-        INGREDIENT_EMBEDDING_MODEL_NAME,
-        use_fp16=EMBEDDING_DEVICE == "cuda",
-        device=EMBEDDING_DEVICE,
-    )
+    print(f"Loading embedding model ({INGREDIENT_EMBEDDING_MODEL_NAME}, device={EMBEDDING_DEVICE})...")
+    model = get_embedding_model()
     
     print(f"Connecting to local Qdrant at {QDRANT_URL}...")
     qdrant_client = QdrantClient(url=QDRANT_URL)

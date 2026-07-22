@@ -54,6 +54,15 @@ def main() -> int:
         print(f"Timed out waiting for Qdrant at {QDRANT_URL}", file=sys.stderr)
         return 1
 
+    backend = (os.getenv("EMBEDDING_BACKEND") or "local").strip().lower()
+    if backend in {"http", "remote", "mac"}:
+        embed_url = os.getenv(
+            "EMBEDDING_BASE_URL", "http://host.docker.internal:8005"
+        ).rstrip("/")
+        if not wait_for("Embedding", f"{embed_url}/health", MAX_WAIT_SECONDS):
+            print(f"Timed out waiting for embedding at {embed_url}", file=sys.stderr)
+            return 1
+
     llm_url = os.getenv("SMALL_LLM_BASE_URL", "http://vllm:8000/v1").rstrip("/")
     source = os.getenv("LLM_SOURCE", "")
 

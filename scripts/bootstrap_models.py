@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cache inference models (fastText LID + BGE-M3)."""
+"""Cache inference models (fastText LID + optional local BGE-M3)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from config import (  # noqa: E402
+    EMBEDDING_BACKEND,
+    EMBEDDING_BASE_URL,
     EMBEDDING_DEVICE,
     HF_HOME,
     INGREDIENT_EMBEDDING_MODEL_NAME,
@@ -45,6 +47,18 @@ def ensure_lid_model() -> Path:
 def warm_hf_cache() -> None:
     os.environ.setdefault("HF_HOME", HF_HOME)
     os.environ.setdefault("TRANSFORMERS_CACHE", HF_HOME)
+
+    backend = (EMBEDDING_BACKEND or "local").lower()
+    if backend in {"http", "remote", "mac"}:
+        print(f"Embedding backend=http — skipping in-container BGE cache ({EMBEDDING_BASE_URL})")
+        try:
+            import httpx
+
+            r = httpx.get(f"{EMBEDDING_BASE_URL.rstrip('/')}/health", timeout=10)
+            print(f"Native embed health: {r.status_code} {r.text[:200]}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: native embed not reachable yet: {exc}")
+        return
 
     print(f"Caching embedding model: {INGREDIENT_EMBEDDING_MODEL_NAME} ({EMBEDDING_DEVICE})")
     from FlagEmbedding import BGEM3FlagModel

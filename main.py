@@ -6,7 +6,12 @@ from typing import Literal, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from config import QDRANT_URL, RECIPE_COLLECTION_NAME
+from config import (
+    EMBEDDING_BACKEND,
+    EMBEDDING_BASE_URL,
+    QDRANT_URL,
+    RECIPE_COLLECTION_NAME,
+)
 from rag.components.models import (
     initialize_models,
     models_ready,
@@ -79,14 +84,28 @@ def health():
         raise HTTPException(status_code=503, detail="Models are still loading")
     # Refresh routing preference so /health reflects live primary host status
     status = prefer_primary_llm()
-    return {
+    payload = {
         "status": "ok",
         "qdrant_url": QDRANT_URL,
         "recipe_collection": RECIPE_COLLECTION_NAME,
         "llm_source": status["llm_source"],
         "llm_base_url": status["base_url"],
         "llm_model": status["model"],
+        "embedding_backend": EMBEDDING_BACKEND,
     }
+    if EMBEDDING_BACKEND.lower() in {"http", "remote", "mac"}:
+        payload["embedding_base_url"] = EMBEDDING_BASE_URL
+        try:
+            import httpx
+
+            er = httpx.get(f"{EMBEDDING_BASE_URL.rstrip('/')}/health", timeout=2)
+            payload["embedding_health"] = er.json() if er.status_code < 400 else {
+                "status": "error",
+                "http": er.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            payload["embedding_health"] = {"status": "unreachable", "error": str(exc)}
+    return payload
 
 
 @app.post("/v1/session/welcome", response_model=WelcomeResponse)

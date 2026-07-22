@@ -23,6 +23,11 @@ INGREDIENT_EMBEDDING_MODEL_NAME = os.getenv(
     "INGREDIENT_EMBEDDING_MODEL_NAME", "BAAI/bge-m3"
 )
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cuda")
+# local = FlagEmbedding in-process; http = native Mac MPS server (host.docker.internal)
+EMBEDDING_BACKEND = os.getenv("EMBEDDING_BACKEND", "local").strip().lower()
+EMBEDDING_BASE_URL = os.getenv(
+    "EMBEDDING_BASE_URL", "http://host.docker.internal:8005"
+).rstrip("/")
 TRANSLATION_NUM_GPU = int(os.getenv("TRANSLATION_NUM_GPU", "99"))
 # ollama = Linux host Ollama; openai = same OpenAI-compatible LLM (Mac DMR)
 TRANSLATION_BACKEND = os.getenv("TRANSLATION_BACKEND", "ollama").strip().lower()

@@ -9,16 +9,13 @@ import time
 from typing import Any, Optional
 
 import httpx
-from FlagEmbedding import BGEM3FlagModel
 from langchain_core.runnables import Runnable
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from qdrant_client import QdrantClient
 
 from config import (
-    EMBEDDING_DEVICE,
     ENABLE_THINKING,
-    INGREDIENT_EMBEDDING_MODEL_NAME,
     OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
@@ -30,6 +27,7 @@ from config import (
 )
 from scripts.bootstrap_models import ensure_lid_model
 
+from .embeddings import embedding_model
 from .state import ActiveRecipeIntent, StartIntent, TurnDecision
 
 import fasttext
@@ -354,12 +352,6 @@ class FailoverChatModel(Runnable):
 def _chat_openai(**kwargs: Any) -> FailoverChatModel:
     return FailoverChatModel(**kwargs)
 
-
-embedding_model = BGEM3FlagModel(
-    INGREDIENT_EMBEDDING_MODEL_NAME,
-    use_fp16=EMBEDDING_DEVICE == "cuda",
-    device=EMBEDDING_DEVICE,
-)
 
 qdrant_client = QdrantClient(url=QDRANT_URL)
 

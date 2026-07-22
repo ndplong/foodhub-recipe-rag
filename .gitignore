@@ -9,3 +9,5 @@ data/*
 lid.176.bin
 lid.176.ftz
 *.partial
+.venv-embed-mac/
+.run/
