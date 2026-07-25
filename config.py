@@ -20,6 +20,8 @@ LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "Qwen/Qwen3-4B-AWQ")
 SMALL_LLM_BASE_URL = os.getenv("SMALL_LLM_BASE_URL", "http://vllm:8000/v1")
 SMALL_LLM_MODEL_NAME = os.getenv("SMALL_LLM_MODEL_NAME", LLM_MODEL_NAME)
 SMALL_LLM_MAX_TOKENS = int(os.getenv("SMALL_LLM_MAX_TOKENS", "2048"))
+# Turn/intent classifiers must stay tiny — large caps let Qwen pad unused fields to the limit.
+INTENT_LLM_MAX_TOKENS = int(os.getenv("INTENT_LLM_MAX_TOKENS", "256"))
 INGREDIENT_EMBEDDING_MODEL_NAME = os.getenv(
     "INGREDIENT_EMBEDDING_MODEL_NAME", "BAAI/bge-m3"
 )

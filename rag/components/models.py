@@ -19,6 +19,7 @@ from config import (
     OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
+    INTENT_LLM_MAX_TOKENS,
     SMALL_LLM_MAX_TOKENS,
     SMALL_LLM_MODEL_NAME,
     TRANSLATION_BACKEND,
@@ -29,7 +30,7 @@ from config import (
 from scripts.bootstrap_models import ensure_lid_model
 
 from .embeddings import embedding_model
-from .state import ActiveRecipeIntent, StartIntent, TurnDecision
+from .state import TurnDecision
 
 import fasttext
 
@@ -377,23 +378,11 @@ small_llm = _chat_openai(
 
 intent_llm_base = _chat_openai(
     temperature=0.1,
-    max_tokens=1024,
+    max_tokens=INTENT_LLM_MAX_TOKENS,
     presence_penalty=0.2,
     frequency_penalty=0.2,
     stop=["<|im_end|>", "<|endoftext|>"],
     seed=42,
-)
-
-start_intent_llm = intent_llm_base.with_structured_output(
-    StartIntent,
-    method="json_schema",
-    strict=True,
-)
-
-active_intent_llm = intent_llm_base.with_structured_output(
-    ActiveRecipeIntent,
-    method="json_schema",
-    strict=True,
 )
 
 turn_decision_llm = intent_llm_base.with_structured_output(
@@ -441,8 +430,6 @@ def initialize_models() -> None:
         embedding_model,
         lang_model,
         small_llm,
-        start_intent_llm,
-        active_intent_llm,
         turn_decision_llm,
         translation_llm,
         qdrant_client,

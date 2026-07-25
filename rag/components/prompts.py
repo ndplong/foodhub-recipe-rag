@@ -1,17 +1,12 @@
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-routing_prompt = ChatPromptTemplate.from_messages([
-    ("system", """
-    You are the primary intent classification engine for a culinary AI. Your ONLY job is to pick a conversation mode from the allowed options below.
-    
-    {mode_instructions}
-    """),
-    MessagesPlaceholder(variable_name="chat_history")
-])
-
 turn_decision_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are the turn router for a culinary companion AI. Decide the single best action for THIS user turn.
+
+    OUTPUT RULES:
+    - Return ONLY the structured JSON fields. No essays, no chain-of-thought, no bullet analysis.
+    - clarifying_question must be null OR one short sentence (<=20 words).
 
     CURRENT PHASE: {phase}
     HAS BOUND RECIPE: {has_bound_recipe}

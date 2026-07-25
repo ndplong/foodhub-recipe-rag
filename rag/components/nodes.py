@@ -459,9 +459,7 @@ def bind_selected_recipe_node(state: SystemState):
     }
 
 
-def classify_intent_node(state: SystemState):
-    """Legacy wrapper — prefer classify_turn_node."""
-    return classify_turn_node(state)
+
 
 
 def extract_constraints_node(state: SystemState):

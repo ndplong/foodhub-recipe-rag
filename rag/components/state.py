@@ -63,9 +63,6 @@ class SystemState(MessagesState):
 class TurnDecision(BaseModel):
     """Companion turn classifier — decides the next phase action."""
 
-    reasoning: str = Field(
-        description="Briefly explain the user's intent and why this action fits the current phase."
-    )
     action: TurnActionLiteral = Field(
         description=(
             "gather_more: still collecting info before search. "
@@ -91,36 +88,14 @@ class TurnDecision(BaseModel):
     )
     clarifying_question: Optional[str] = Field(
         default=None,
-        description="If gather_more or selection is ambiguous, a short friendly question. Else null.",
+        description=(
+            "If gather_more or selection is ambiguous, one short friendly question "
+            "(max ~20 words). Else null. Do NOT write long explanations."
+        ),
     )
 
 
-class StartIntent(BaseModel):
-    """Legacy schema kept for compatibility."""
 
-    reasoning: str = Field(
-        description="Briefly explain the user's core intent and why a specific mode is the best fit."
-    )
-    mode: Literal["suggest", "clarify", "discuss"] = Field(
-        description="Route to 'suggest' for new recipes, 'discuss' for general food/cooking chat, or 'clarify' if vague."
-    )
-    clarifying_question: Optional[str] = Field(
-        description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, null."
-    )
-
-
-class ActiveRecipeIntent(BaseModel):
-    """Legacy schema kept for compatibility."""
-
-    reasoning: str = Field(
-        description="Briefly explain the user's core intent and why a specific mode is the best fit."
-    )
-    mode: Literal["suggest", "modify", "clarify", "discuss"] = Field(
-        description="Route to 'suggest' for new recipes, 'modify' to change ingredients, 'discuss' for general food chat, or 'clarify' if vague."
-    )
-    clarifying_question: Optional[str] = Field(
-        description="If mode is 'clarify', write a short, friendly Chef-persona question. Otherwise, null."
-    )
 
 
 class RecipeConstraints(BaseModel):
