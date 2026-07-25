@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config import (
     EMBEDDING_BACKEND,
@@ -18,6 +18,7 @@ from rag.components.models import (
     models_ready,
     prefer_primary_llm,
 )
+from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
 from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ class ChatRequest(BaseModel):
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
+    user_id: Optional[int] = None
+    language: Optional[str] = None
 
 
 class WelcomeRequest(BaseModel):
@@ -51,6 +54,8 @@ class WelcomeRequest(BaseModel):
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
+    user_id: Optional[int] = None
+    language: Optional[str] = None
 
 
 class RecipeItem(BaseModel):
@@ -77,6 +82,31 @@ class WelcomeResponse(BaseModel):
     phase: str = "gather"
     known_info: dict = {}
     recipes: list[RecipeItem] = []
+
+
+class MappedIngredientPayload(BaseModel):
+    mapped_id: int
+    mapped_name: str = ""
+    total_grams: float = 0.0
+    grams_per_serving: float = 0.0
+
+
+class RecipeUpsertRequest(BaseModel):
+    recipe_id: int
+    title: str = Field(min_length=1)
+    ingredients: list[str] = []
+    directions: list[str] = []
+    ner: list[str] = []
+    estimated_servings: Optional[int] = None
+    mapped_ingredients: list[MappedIngredientPayload] = []
+    dietary_restrictions: list[str] = []
+    owner_id: Optional[int] = None
+    visibility: Literal["private", "public"] = "private"
+
+
+class RecipeUpsertResponse(BaseModel):
+    ok: bool = True
+    recipe_id: int
 
 
 @app.get("/health")
@@ -150,3 +180,25 @@ def chat(body: ChatRequest):
         raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
 
     return ChatResponse(**result)
+
+
+@app.post("/v1/recipes/upsert", response_model=RecipeUpsertResponse)
+def upsert_recipe(body: RecipeUpsertRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+    try:
+        result = upsert_recipe_document(body.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Recipe upsert failed: {exc}") from exc
+    return RecipeUpsertResponse(**result)
+
+
+@app.delete("/v1/recipes/{recipe_id}", response_model=RecipeUpsertResponse)
+def delete_recipe(recipe_id: int):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+    try:
+        result = delete_recipe_document(recipe_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Recipe delete failed: {exc}") from exc
+    return RecipeUpsertResponse(ok=True, recipe_id=recipe_id)

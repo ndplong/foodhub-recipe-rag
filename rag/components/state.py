@@ -27,6 +27,7 @@ TurnActionLiteral = Literal[
 
 class SystemState(MessagesState):
     user_language: Optional[str]
+    user_id: Optional[int]
     user_profile: Dict[str, Any]
     phase: Optional[str]
     mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail

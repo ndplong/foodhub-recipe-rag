@@ -512,6 +512,7 @@ def retrieve_recipes_node(state: dict):
         "diet": diet,
         "excluded_ingredients": excluded_ingredients,
         "past_suggestions": past_suggestions,
+        "user_id": state.get("user_id"),
         "k": 5, 
     })
 

@@ -71,6 +71,8 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
             "RecipeId": int(row["id"]),
             "Recipe Name": str(row["title"]),
             "estimated_servings": row.get("estimated_servings", 1),
+            "visibility": "public",
+            "owner_id": None,
         }
 
         list_cols = ["ingredients", "directions", "ner", "dietary_restrictions"]
@@ -183,6 +185,19 @@ def ingest_collection(
             collection_name=collection_name,
             field_name="dietary_restrictions",
             field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+
+        print("Creating keyword index for visibility...")
+        qdrant_client.create_payload_index(
+            collection_name=collection_name,
+            field_name="visibility",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+        print("Creating integer index for owner_id...")
+        qdrant_client.create_payload_index(
+            collection_name=collection_name,
+            field_name="owner_id",
+            field_schema=models.PayloadSchemaType.INTEGER,
         )
 
         print("Creating TEXT index on ingredients (max_token_len=50)...")

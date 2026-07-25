@@ -148,6 +148,8 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         {
             "messages": [AIMessage(content=reply)],
             "user_profile": profile,
+            "user_id": payload.get("user_id"),
+            "user_language": payload.get("language") or payload.get("user_language"),
             "phase": "gather",
             "candidate_recipes": [],
             "retrieved_recipes": [],
@@ -185,7 +187,10 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         inputs: dict[str, Any] = {
             "messages": [HumanMessage(content=payload["message"])],
             "user_profile": profile,
+            "user_id": payload.get("user_id"),
         }
+        if payload.get("language") or payload.get("user_language"):
+            inputs["user_language"] = payload.get("language") or payload.get("user_language")
         # Ensure phase default if somehow missing
         if not existing.values.get("phase"):
             inputs["phase"] = "gather"
@@ -193,6 +198,8 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         inputs = {
             "messages": _to_messages(conversation_history, payload["message"]),
             "user_profile": profile,
+            "user_id": payload.get("user_id"),
+            "user_language": payload.get("language") or payload.get("user_language"),
             "phase": "gather",
             "candidate_recipes": [],
             "ready_for_rag": False,
