@@ -104,25 +104,36 @@ def delete_recipe_document(recipe_id: int) -> dict[str, Any]:
 
 
 def visibility_filter(user_id: Optional[int]) -> qdrant_models.Filter:
-    """Return Qdrant filter: public (or legacy missing) OR owned by user_id."""
-    conditions: list = [
-        qdrant_models.FieldCondition(
-            key="visibility",
-            match=qdrant_models.MatchValue(value="public"),
-        ),
-        # Legacy catalog points before visibility metadata was added
-        qdrant_models.IsNullCondition(
-            is_null=qdrant_models.PayloadField(key="visibility")
-        ),
-    ]
-    if user_id is not None:
-        conditions.append(
+    """Allow public + legacy catalog (no visibility field) + caller's private recipes.
+
+    Catalog points ingested before visibility metadata often have *no* `visibility`
+    key. Matching `visibility == public` or `IsNull(visibility)` misses those, so
+    only `owner_id == user` matched — RAG returned only the user's recipes.
+
+    Correct rule: exclude `visibility == private` unless `owner_id == user_id`.
+    Missing/absent visibility is treated as public.
+    """
+    not_private = qdrant_models.Filter(
+        must_not=[
             qdrant_models.FieldCondition(
-                key="owner_id",
-                match=qdrant_models.MatchValue(value=int(user_id)),
+                key="visibility",
+                match=qdrant_models.MatchValue(value="private"),
             )
-        )
-    # Newer qdrant-client expects MinShould model, not a raw int.
+        ]
+    )
+
+    if user_id is None:
+        return not_private
+
     return qdrant_models.Filter(
-        min_should=qdrant_models.MinShould(conditions=conditions, min_count=1)
+        min_should=qdrant_models.MinShould(
+            conditions=[
+                not_private,
+                qdrant_models.FieldCondition(
+                    key="owner_id",
+                    match=qdrant_models.MatchValue(value=int(user_id)),
+                ),
+            ],
+            min_count=1,
+        )
     )
