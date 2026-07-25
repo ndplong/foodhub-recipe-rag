@@ -225,9 +225,6 @@ class RecipeSteps(BaseModel):
     acknowledgment: str = Field(
         description="A friendly, empathetic opening paragraph explaining WHAT was changed and explicitly acknowledging WHY (e.g., mentioning the user's allergy, diet, or macro goal). Do not use bullet points."
     )
-    ingredients: List[str] = Field(
-        description="A clean array of the updated ingredient strings. Merge original measurements (cups, tbsp) with the new ingredient names. Replace or drop removed items."
-    )
     steps: List[str] = Field(
         description="A clean, logical array of cooking steps using ONLY the provided updated ingredients."
     )

@@ -502,15 +502,11 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
        - If you reduced an ingredient, explicitly state it (e.g., "I reduced the butter to make it lighter.").
        - If you substituted, name both the old and new ingredients.
        
-    2. 'ingredients' array: Rewrite the ingredient list. 
-       - Translate bracketed weights like [METADATA_WEIGHT: 15g] into standard culinary measurements (e.g., "1 tbsp", "1/2 cup").
-       - RULE 1: Every single item in the CURRENT INGREDIENTS list MUST appear in your final output array. Do not drop untouched ingredients.
-       - RULE 2: NEVER include items from the REMOVED INGREDIENTS list.
-       
-    3. 'steps' array: Rewrite the cooking instructions.
+    2. 'steps' array: Rewrite the cooking instructions.
        - CRITICAL REMOVAL RULE: You MUST read the REMOVED INGREDIENTS list. If any step mentions an item on this list, DO NOT delete the entire step if it contains other ingredients. Instead, surgically rewrite the step to simply omit the removed item (e.g., change "Add the onions and mushrooms" to "Add the onions"). ONLY delete a step completely if the removed item is the only ingredient being handled in that step.
        - Actively replace old ingredient names with the new ones if they were substituted.
        - Ensure the instructions make logical sense with the NEW ingredients.
+       - Keep each step concise so the complete JSON response fits within the output limit.
     """)
 ])
 

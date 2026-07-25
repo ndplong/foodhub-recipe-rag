@@ -19,6 +19,7 @@ from config import (
     OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
+    SMALL_LLM_MAX_TOKENS,
     SMALL_LLM_MODEL_NAME,
     TRANSLATION_BACKEND,
     TRANSLATION_MODEL,
@@ -357,6 +358,7 @@ qdrant_client = QdrantClient(url=QDRANT_URL)
 
 small_llm = _chat_openai(
     temperature=0.3,
+    max_tokens=SMALL_LLM_MAX_TOKENS,
     presence_penalty=0.2,
     frequency_penalty=0.2,
     stop=["<|im_end|>", "<|endoftext|>"],
