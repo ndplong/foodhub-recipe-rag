@@ -283,14 +283,21 @@ class FailoverStructured(Runnable):
     def _bound(self):
         return self._parent._llm.with_structured_output(self._schema, **self._kwargs)
 
+    def _error(self, exc: BaseException) -> RuntimeError:
+        schema_name = getattr(self._schema, "__name__", str(self._schema))
+        return RuntimeError(f"Structured output failed for {schema_name}: {exc}")
+
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
         try:
             return self._bound().invoke(input, config=config, **kwargs)
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
-                    return self._bound().invoke(input, config=config, **kwargs)
-            raise
+                    try:
+                        return self._bound().invoke(input, config=config, **kwargs)
+                    except Exception as fallback_exc:
+                        raise self._error(fallback_exc) from fallback_exc
+            raise self._error(exc) from exc
 
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
@@ -300,8 +307,11 @@ class FailoverStructured(Runnable):
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
-                    return await self._bound().ainvoke(input, config=config, **kwargs)
-            raise
+                    try:
+                        return await self._bound().ainvoke(input, config=config, **kwargs)
+                    except Exception as fallback_exc:
+                        raise self._error(fallback_exc) from fallback_exc
+            raise self._error(exc) from exc
 
 
 class FailoverChatModel(Runnable):

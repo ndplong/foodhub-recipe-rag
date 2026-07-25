@@ -1,8 +1,13 @@
 from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
-from .models import small_llm, qdrant_client, lang_model, translation_llm, intent_llm_base
+from .models import (
+    small_llm,
+    qdrant_client,
+    lang_model,
+    translation_llm,
+    turn_decision_llm,
+)
 from .state import (
     SystemState,
-    TurnDecision,
     RecipeConstraints,
     RecipeSelection,
     SingleModification,
@@ -232,7 +237,7 @@ def classify_turn_node(state: SystemState):
         state.get("current_recipe_ingredients")
     )
 
-    chain = turn_decision_prompt | intent_llm_base.with_structured_output(TurnDecision, strict=True)
+    chain = turn_decision_prompt | turn_decision_llm
     result = chain.invoke({
         "phase": phase,
         "has_bound_recipe": str(has_bound),
@@ -351,7 +356,11 @@ def reorder_candidates_node(state: SystemState):
             options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
         options_str = "\n\n".join(options_list)
         try:
-            chain = recipe_selection_prompt | small_llm.with_structured_output(RecipeSelection, strict=True)
+            chain = recipe_selection_prompt | small_llm.with_structured_output(
+                RecipeSelection,
+                method="json_schema",
+                strict=True,
+            )
             selection = chain.invoke({
                 "options_str": options_str,
                 "user_profile_str": str(state.get("user_profile", {})),
@@ -460,7 +469,11 @@ def extract_constraints_node(state: SystemState):
     
     user_profile_str = str(state.get("user_profile", {}))
     
-    chain = extraction_prompt | small_llm.with_structured_output(RecipeConstraints, strict=True)
+    chain = extraction_prompt | small_llm.with_structured_output(
+        RecipeConstraints,
+        method="json_schema",
+        strict=True,
+    )
     result = chain.invoke({
         "chat_history": state["messages"][-3:],
         "user_profile_str": user_profile_str
@@ -1024,7 +1037,9 @@ def modify_recipe_node(state: SystemState):
             for i, p in enumerate(pending)
         ])
         batch_chain = batch_ingredient_selection_prompt | small_llm.with_structured_output(
-            BatchIngredientSelection, strict=True
+            BatchIngredientSelection,
+            method="json_schema",
+            strict=True,
         )
         batch_result = batch_chain.invoke({
             "recipe_name": recipe_name,
@@ -1178,7 +1193,9 @@ def generate_response_node(state: SystemState):
         ])
 
         steps_chain = modification_steps_prompt | small_llm.with_structured_output(
-            RecipeSteps, strict=True
+            RecipeSteps,
+            method="json_schema",
+            strict=True,
         )
         steps_response = steps_chain.invoke({
             "recipe_name": recipe_name,

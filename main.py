@@ -11,6 +11,7 @@ from config import (
     EMBEDDING_BASE_URL,
     QDRANT_URL,
     RECIPE_COLLECTION_NAME,
+    SMALL_LLM_MAX_TOKENS,
 )
 from rag.components.models import (
     initialize_models,
@@ -91,6 +92,7 @@ def health():
         "llm_source": status["llm_source"],
         "llm_base_url": status["base_url"],
         "llm_model": status["model"],
+        "llm_max_output_tokens": SMALL_LLM_MAX_TOKENS,
         "embedding_backend": EMBEDDING_BACKEND,
     }
     if EMBEDDING_BACKEND.lower() in {"http", "remote", "mac"}:
