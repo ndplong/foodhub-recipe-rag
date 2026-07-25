@@ -105,7 +105,7 @@ def delete_recipe_document(recipe_id: int) -> dict[str, Any]:
 
 def visibility_filter(user_id: Optional[int]) -> qdrant_models.Filter:
     """Return Qdrant filter: public (or legacy missing) OR owned by user_id."""
-    should: list[qdrant_models.Condition] = [
+    conditions: list = [
         qdrant_models.FieldCondition(
             key="visibility",
             match=qdrant_models.MatchValue(value="public"),
@@ -116,10 +116,13 @@ def visibility_filter(user_id: Optional[int]) -> qdrant_models.Filter:
         ),
     ]
     if user_id is not None:
-        should.append(
+        conditions.append(
             qdrant_models.FieldCondition(
                 key="owner_id",
                 match=qdrant_models.MatchValue(value=int(user_id)),
             )
         )
-    return qdrant_models.Filter(should=should, min_should=1)
+    # Newer qdrant-client expects MinShould model, not a raw int.
+    return qdrant_models.Filter(
+        min_should=qdrant_models.MinShould(conditions=conditions, min_count=1)
+    )
