@@ -840,6 +840,7 @@ def modify_recipe_node(state: SystemState):
             mod.old_ingredient_index
             for mod in mod_result.modifications
             if mod.action == "substitute"
+            and mod.old_ingredient_index is not None
         }
 
         mod_result.modifications = [
