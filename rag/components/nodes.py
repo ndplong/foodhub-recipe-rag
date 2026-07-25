@@ -5,6 +5,7 @@ from .models import (
     lang_model,
     translation_llm,
     turn_decision_llm,
+    intent_llm_base
 )
 from .state import (
     SystemState,
@@ -730,41 +731,6 @@ def modify_recipe_node(state: SystemState):
             return ", ".join(part.strip() for part in parts[:2])
         return name.strip()
 
-    def resolve_modification_index(mod) -> int | None:
-        """Prefer the model's ingredient name and retain the numeric index as fallback."""
-        target_name = (getattr(mod, "ingredient_name", None) or "").strip().lower()
-        if target_name:
-            normalized_target = re.sub(r"[^a-z0-9]+", " ", target_name).strip()
-            best_index = None
-            best_score = 0.0
-            for idx, ingredient in enumerate(current_ingredients):
-                aliases = [
-                    ingredient.get("display_string"),
-                    ingredient.get("natural_name"),
-                    ingredient.get("name"),
-                ]
-                for alias in aliases:
-                    normalized_alias = re.sub(r"[^a-z0-9]+", " ", (alias or "").lower()).strip()
-                    if not normalized_alias:
-                        continue
-                    if (
-                        normalized_target == normalized_alias
-                        or normalized_target in normalized_alias
-                        or normalized_alias in normalized_target
-                    ):
-                        return idx
-                    score = SequenceMatcher(None, normalized_target, normalized_alias).ratio()
-                    if score > best_score:
-                        best_index = idx
-                        best_score = score
-            if best_index is not None and best_score >= 0.55:
-                return best_index
-
-        fallback = getattr(mod, "old_ingredient_index", None)
-        if fallback is not None and 0 <= fallback < len(current_ingredients):
-            return fallback
-        return None
-
     print("--- NODE: MODIFYING RECIPE ---")
     failed_searches = []
 
@@ -870,15 +836,12 @@ def modify_recipe_node(state: SystemState):
             "current_carbs": current_nutri.get("Carbohydrates (g)", 0),
         })
 
-        for mod in mod_result.modifications:
-            if mod.action != "add":
-                mod.old_ingredient_index = resolve_modification_index(mod)
-
         indices_substituted = {
             mod.old_ingredient_index
             for mod in mod_result.modifications
-            if mod.action == "substitute" and mod.old_ingredient_index is not None
+            if mod.action == "substitute"
         }
+
         mod_result.modifications = [
             mod for mod in mod_result.modifications
             if not (
