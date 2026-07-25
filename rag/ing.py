@@ -31,19 +31,27 @@ def clean_list_string(val):
     return val
 
 
-def parse_mapped_ingredients(val):
+def parse_mapped_ingredients(val, recipe_title: str = ""):
     if not val or val == "[]":
         return []
     if isinstance(val, list):
         return val
     if isinstance(val, str):
         try:
-            return json.loads(val.replace("'", '"'))
-        except (json.JSONDecodeError, ValueError):
+            return json.loads(val) if isinstance(val, str) else val
+        except (json.JSONDecodeError, ValueError, TypeError):
             try:
-                return ast.literal_eval(val)
-            except (ValueError, SyntaxError):
-                return []
+                return json.loads(val.replace("'", '"'))
+            except (json.JSONDecodeError, ValueError, TypeError):
+                try:
+                    return ast.literal_eval(val)
+                except (ValueError, SyntaxError):
+                    label = f" for recipe '{recipe_title}'" if recipe_title else ""
+                    print(
+                        f"--- INGEST WARNING: failed to parse mapped_ingredients{label} "
+                        f"— check for malformed JSON ---"
+                    )
+                    return []
     return []
 
 
@@ -62,7 +70,7 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
         metadata = {
             "RecipeId": int(row["id"]),
             "Recipe Name": str(row["title"]),
-            "Estimated Servings": row.get("estimated_servings", 0),
+            "estimated_servings": row.get("estimated_servings", 1),
         }
 
         list_cols = ["ingredients", "directions", "ner", "dietary_restrictions"]
@@ -71,10 +79,16 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
             try:
                 metadata[col] = ast.literal_eval(val) if val else []
             except (ValueError, SyntaxError):
-                metadata[col] = []
+                # Match utils.parse_str's fallback instead of silently zeroing the list —
+                # an empty list here while mapped_ingredients stays non-empty reintroduces
+                # the exact index-mismatch bug from before, just at the ingestion boundary.
+                metadata[col] = [
+                    item.strip() for item in str(val).split(",") if item.strip()
+                ]
 
         metadata["mapped_ingredients"] = parse_mapped_ingredients(
-            row.get("mapped_ingredients", "[]")
+            row.get("mapped_ingredients", "[]"),
+            recipe_title=str(row.get("title", "")),
         )
 
         docs.append(Document(page_content=page_content, metadata=metadata))
@@ -170,6 +184,20 @@ def ingest_collection(
             field_name="dietary_restrictions",
             field_schema=models.PayloadSchemaType.KEYWORD,
         )
+
+        print("Creating TEXT index on ingredients (max_token_len=50)...")
+        qdrant_client.create_payload_index(
+            collection_name=collection_name,
+            field_name="ingredients",
+            field_schema=models.TextIndexParams(
+                type="text",
+                tokenizer=models.TokenizerType.WORD,
+                lowercase=True,
+                min_token_len=2,
+                max_token_len=50,
+            ),
+        )
+        print("--- TEXT INDEX SUCCESSFULLY CREATED! ---")
 
     print(f"Embedding and inserting {len(docs)} documents...")
     for i in tqdm(range(0, len(docs), batch_size), desc="Ingesting Batches"):

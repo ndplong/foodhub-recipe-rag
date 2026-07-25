@@ -8,6 +8,7 @@ from .state import (
     SingleModification,
     RecipeModifications,
     BatchIngredientSelection,
+    RecipeSteps,
 )
 from .tools import (
     search_ingredient_substitute,
@@ -102,6 +103,28 @@ GENERIC_INGREDIENT_WORDS = {
     "without", "added", "canned", "part", "skim", "reduced", "whole",
     "light", "regular", "table", "plain", "natural", "prepared",
 }
+
+SHORT_INGREDIENT_WORDS = {"nut", "nuts", "soy", "egg", "eggs", "fat", "oil", "ham", "cod"}
+
+REMOVAL_SIGNAL_WORDS = {"remove", "take out", "leave out", "without", "no more", "get rid of", "omit", "allergic", "allergy"}
+REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cut back", "a bit less", "not as much"}
+
+
+def find_likely_target_indices(user_request: str, current_ingredients: list) -> list[int]:
+    """Deterministic keyword pre-match shared across nodes."""
+    request_lower = user_request.lower()
+    matches = []
+    for idx, ing in enumerate(current_ingredients):
+        name = (ing.get("display_string") or ing.get("natural_name") or ing.get("name") or "").lower()
+        for word in re.findall(r"[a-z]{3,}", name):
+            if word in GENERIC_INGREDIENT_WORDS:
+                continue
+            if len(word) < 4 and word not in SHORT_INGREDIENT_WORDS:
+                continue
+            if word in request_lower:
+                matches.append(idx)
+                break
+    return matches
 
 
 def _candidates_display(candidates: list) -> str:
@@ -452,6 +475,7 @@ def extract_constraints_node(state: SystemState):
         "search_type": result.search_type,
         "beverage": result.beverage,
         "diet": result.diet,
+        "excluded_ingredients": result.excluded_ingredients,
         "target_calories": result.target_calories,
         "target_protein": result.target_protein,
         "target_carbs": result.target_carbs,
@@ -467,19 +491,30 @@ def retrieve_recipes_node(state: dict):
     search_type = state.get("search_type", "title")
     beverage = state.get("beverage", None)
     diet = state.get('diet', None)
+    excluded_ingredients = state.get("excluded_ingredients", [])
+    past_suggestions = state.get("past_suggestions", [])
     
     results = suggest_recipe.invoke({
         "search_query": query,
         "search_type": search_type,
         "beverage": beverage,
         "diet": diet,
+        "excluded_ingredients": excluded_ingredients,
+        "past_suggestions": past_suggestions,
         "k": 5, 
     })
-    
-    # print(f"Search result: \n" + "\n".join([r.get("content", "") for r in results]))
+
+    updated_past_suggestions = list(past_suggestions)
+    seen_titles = set(updated_past_suggestions)
+    for recipe in results:
+        title = recipe.get("Recipe Name") or recipe.get("title")
+        if title and title not in seen_titles:
+            updated_past_suggestions.append(title)
+            seen_titles.add(title)
 
     return {
-        "retrieved_recipes": results
+        "retrieved_recipes": results,
+        "past_suggestions": updated_past_suggestions,
     }
 
 def select_recipe_node(state: SystemState):
@@ -526,15 +561,19 @@ def calculate_nutrition_node(state: SystemState):
         db_ingredients = {point.id: point.payload for point in retrieved_points}
 
     # 3. Calculate based on the grams provided in the recipe metadata
-    for ing_data in mapped_ingredients:
+    original_strings = recipe.get("ingredients", [])
+    for i, ing_data in enumerate(mapped_ingredients):
         ing_id = ing_data.get("mapped_id")
         grams = ing_data.get("grams_per_serving", 0)
 
         if ing_id in db_ingredients:
             payload = db_ingredients[ing_id]
             calc_nutri = calculate_nutrition(payload, float(grams))
+            orig_string = original_strings[i] if i < len(original_strings) else payload.get("Name")
             full_breakdown.append({
                 "name": payload.get("Name"),
+                "display_string": orig_string,
+                "is_modified": False,
                 "weight_grams": grams,
                 "nutrition": calc_nutri,
                 "base_metadata": payload
@@ -577,10 +616,9 @@ def scale_servings_node(state: SystemState):
         new_weight = ing["weight_grams"] * multiplier
         new_nutrition = calculate_nutrition(ing["base_metadata"], new_weight)
         updated_ingredients.append({
-            "name": ing["name"],
+            **ing,
             "weight_grams": round(new_weight, 1),
             "nutrition": new_nutrition,
-            "base_metadata": ing["base_metadata"]
         })
         for key, value in new_nutrition.items():
             if isinstance(value, (int, float)):
@@ -651,10 +689,9 @@ def scale_macros_node(state: SystemState):
         
         new_nutrition = calculate_nutrition(base_metadata, new_weight)
         updated_ingredients.append({
-            "name": ing["name"],
+            **ing,
             "weight_grams": round(new_weight, 1),
             "nutrition": new_nutrition,
-            "base_metadata": base_metadata
         })
         for key, value in new_nutrition.items():
             if isinstance(value, (int, float)):
@@ -672,30 +709,49 @@ def scale_macros_node(state: SystemState):
     }
 
 def modify_recipe_node(state: SystemState):
-    def find_likely_target_indices(user_request: str, current_ingredients: list) -> list[int]:
-        """Deterministic keyword pre-match: find ingredient indices whose name literally
-        appears in the user's request. Used as a hint to the small model, not a replacement
-        for its judgment — but it catches the 'named ingredient never touched' failure mode."""
-        request_lower = user_request.lower()
-        matches = []
-        for idx, ing in enumerate(current_ingredients):
-            name = (ing.get("natural_name") or ing.get("name", "")).lower()
-            # check each significant word in the ingredient name against the request
-            for word in re.findall(r"[a-z]{4,}", name):
-                if word in request_lower:
-                    matches.append(idx)
-                    break
-        return matches
+    def shorten_for_prompt(name: str) -> str:
+        """
+        Truncate verbose USDA-style names while preserving ordinary culinary names.
+        """
+        parts = name.split(",")
+        if len(parts) > 2:
+            return ", ".join(part.strip() for part in parts[:2])
+        return name.strip()
 
-    def shorten_for_prompt(name: str, max_words: int = 4) -> str:
-        """
-        Truncates a verbose USDA-style ingredient name down to its core clause for PROMPT DISPLAY ONLY.
-        """
-        core = name.split(",")[0].strip()
-        words = core.split()
-        if len(words) > max_words:
-            core = " ".join(words[:max_words])
-        return core
+    def resolve_modification_index(mod) -> int | None:
+        """Prefer the model's ingredient name and retain the numeric index as fallback."""
+        target_name = (getattr(mod, "ingredient_name", None) or "").strip().lower()
+        if target_name:
+            normalized_target = re.sub(r"[^a-z0-9]+", " ", target_name).strip()
+            best_index = None
+            best_score = 0.0
+            for idx, ingredient in enumerate(current_ingredients):
+                aliases = [
+                    ingredient.get("display_string"),
+                    ingredient.get("natural_name"),
+                    ingredient.get("name"),
+                ]
+                for alias in aliases:
+                    normalized_alias = re.sub(r"[^a-z0-9]+", " ", (alias or "").lower()).strip()
+                    if not normalized_alias:
+                        continue
+                    if (
+                        normalized_target == normalized_alias
+                        or normalized_target in normalized_alias
+                        or normalized_alias in normalized_target
+                    ):
+                        return idx
+                    score = SequenceMatcher(None, normalized_target, normalized_alias).ratio()
+                    if score > best_score:
+                        best_index = idx
+                        best_score = score
+            if best_index is not None and best_score >= 0.55:
+                return best_index
+
+        fallback = getattr(mod, "old_ingredient_index", None)
+        if fallback is not None and 0 <= fallback < len(current_ingredients):
+            return fallback
+        return None
 
     print("--- NODE: MODIFYING RECIPE ---")
     failed_searches = []
@@ -705,11 +761,21 @@ def modify_recipe_node(state: SystemState):
         return {"messages": [AIMessage(content="No recipe loaded to modify!")]}
 
     recipe_name = state.get("current_recipe", {}).get("Recipe Name", "")
-    requested_diet = state.get("diet") or state.get("user_profile", {}).get("diet", "None")
+    requested_diet = state.get("diet")
     latest_user_request = state["messages"][-1].content if state.get("messages") else ""
+
+    if not requested_diet or requested_diet == "None":
+        normalized_request = latest_user_request.lower().replace("-", " ")
+        for diet_key in DIET_TAG_MAP:
+            if diet_key.lower() in normalized_request:
+                requested_diet = diet_key
+                break
+
+    if not requested_diet or requested_diet == "None":
+        requested_diet = state.get("user_profile", {}).get("diet", "None")
     
     ingredient_list_str = "\n".join([
-        f"[{idx}] {shorten_for_prompt(i.get('natural_name') or i.get('name', 'Unknown'))} ({i['weight_grams']}g)"
+        f"[{idx}] {i.get('display_string') or shorten_for_prompt(i.get('name') or i.get('natural_name') or 'Unknown')} ({i['weight_grams']}g)"
         for idx, i in enumerate(current_ingredients)
     ])
     current_nutri = state.get("total_nutrition", {}).get("per_serving", {})
@@ -718,7 +784,7 @@ def modify_recipe_node(state: SystemState):
     likely_target_indices = find_likely_target_indices(latest_user_request, current_ingredients)
     if likely_target_indices:
         likely_targets_str = "\n".join([
-            f"[{idx}] {shorten_for_prompt(current_ingredients[idx].get('natural_name', current_ingredients[idx].get('name')))}"
+            f"[{idx}] {current_ingredients[idx].get('display_string') or shorten_for_prompt(current_ingredients[idx].get('name') or current_ingredients[idx].get('natural_name') or '')}"
             for idx in likely_target_indices
         ])
     else:
@@ -731,11 +797,13 @@ def modify_recipe_node(state: SystemState):
         if required_tag:
             for idx, ing in enumerate(current_ingredients):
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                if required_tag not in tags and "Water" not in ing.get("name", ""):
-                    known_violators.append(f"[{idx}] {ing.get('natural_name', ing.get('name'))}")
+                if required_tag not in tags and "Water" not in (ing.get("name") or ""):
+                    known_violators.append(f"[{idx}] {ing.get('display_string') or ing.get('natural_name') or ing.get('name')}")
                     violator_indices.add(idx)
-                    
-    violators_str = "\n".join(known_violators) if known_violators else "None automatically detected."
+
+        violators_str = "\n".join(known_violators) if known_violators else "None explicitly detected by the database."
+    else:
+        violators_str = "None. No strict diet requested."
 
     active_diet_rules = DIET_RULES_MAP.get(
         requested_diet, 
@@ -752,6 +820,12 @@ def modify_recipe_node(state: SystemState):
             "diet_rules": active_diet_rules,
             "system_violators": violators_str,
             "likely_targets_str": likely_targets_str,
+            "target_calories": state.get("target_calories", "N/A"),
+            "target_protein": state.get("target_protein", "N/A"),
+            "target_carbs": state.get("target_carbs", "N/A"),
+            "current_calories": current_nutri.get("Calories (kcal)", 0),
+            "current_protein": current_nutri.get("Protein (g)", 0),
+            "current_carbs": current_nutri.get("Carbohydrates (g)", 0),
         })
         modification_plan = reasoning_result.content
     except Exception as e:
@@ -783,6 +857,23 @@ def modify_recipe_node(state: SystemState):
             "current_protein": current_nutri.get("Protein (g)", 0),
             "current_carbs": current_nutri.get("Carbohydrates (g)", 0),
         })
+
+        for mod in mod_result.modifications:
+            if mod.action != "add":
+                mod.old_ingredient_index = resolve_modification_index(mod)
+
+        indices_substituted = {
+            mod.old_ingredient_index
+            for mod in mod_result.modifications
+            if mod.action == "substitute" and mod.old_ingredient_index is not None
+        }
+        mod_result.modifications = [
+            mod for mod in mod_result.modifications
+            if not (
+                mod.action == "remove"
+                and mod.old_ingredient_index in indices_substituted
+            )
+        ]
     except Exception as e:
         print(f"--- MODIFY NODE ERROR: extraction call failed ({e}) — degrading to safe rejection ---")
         return {
@@ -796,31 +887,40 @@ def modify_recipe_node(state: SystemState):
             "validation_feedback": "SYSTEM FAILURES:\n- The modification engine encountered an internal error while structuring the change. Try a simpler or more specific request.",
         }
     
-    # --- ACTION-CONSISTENCY GUARD: catch "remove" chosen for a "less X" request ---
-    REMOVAL_SIGNAL_WORDS = {"remove", "take out", "leave out", "without", "no more", "get rid of", "omit", "allergic", "allergy"}
-    REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cut back", "a bit less", "not as much"}
+    substitution_map = {}
+    for mod in mod_result.modifications:
+        if mod.action == "substitute" and mod.old_ingredient_index is not None:
+            old_ing = current_ingredients[mod.old_ingredient_index]
+            substitution_map[str(mod.old_ingredient_index)] = {
+                "old": old_ing.get("display_string") or old_ing.get("natural_name") or old_ing.get("name"),
+                "new": mod.new_ingredient_query,
+            }
 
+    # --- ACTION-CONSISTENCY GUARD: preserve reduction intent ---
     request_lower = latest_user_request.lower()
     user_wants_reduction = any(w in request_lower for w in REDUCTION_SIGNAL_WORDS)
     user_wants_removal = any(w in request_lower for w in REMOVAL_SIGNAL_WORDS)
 
     if user_wants_reduction and not user_wants_removal:
         for mod in mod_result.modifications:
-            if mod.action == "remove":
-                print(f"--- ACTION GUARD: overriding 'remove' → 'reduce' for index {mod.old_ingredient_index} (user said 'less/reduce', not 'remove') ---")
+            if mod.action in ("remove", "substitute"):
+                print(f"--- ACTION GUARD: overriding '{mod.action}' -> 'reduce' for index {mod.old_ingredient_index} ---")
+                if mod.action == "substitute":
+                    substitution_map.pop(str(mod.old_ingredient_index), None)
+                    mod.new_ingredient_query = None
                 mod.action = "reduce"
-                if not mod.estimated_grams or mod.estimated_grams <= 0:
-                    # fall back to the existing 50% default in the reduce branch below
-                    mod.estimated_grams = 0
+                mod.estimated_grams = 0
 
     updated_ingredients = []
     applied_mods = []
+    removed_raw_phrases = []
 
     # Map all modifications by their target index for easy lookup
     mods_by_index = {}
     for mod in mod_result.modifications:
-        if hasattr(mod, "old_ingredient_index") and mod.old_ingredient_index is not None:
-            mods_by_index[mod.old_ingredient_index] = mod
+        if mod.old_ingredient_index is None:
+            continue
+        mods_by_index[mod.old_ingredient_index] = mod
 
     # --- SAFETY NET: substitute (never remove) any known diet violator the model missed ---
     for v_idx in violator_indices:
@@ -829,7 +929,7 @@ def modify_recipe_node(state: SystemState):
             continue
 
         ing = current_ingredients[v_idx]
-        ing_name = ing.get("natural_name", ing.get("name", ""))
+        ing_name = ing.get("display_string") or shorten_for_prompt(ing.get("name") or ing.get("natural_name") or "")
         print(f"--- SAFETY NET: model missed violator '{ing_name}' at index {v_idx}, searching for substitute ---")
 
         sub_results = search_ingredient_substitute.invoke({
@@ -837,15 +937,18 @@ def modify_recipe_node(state: SystemState):
             "diet": requested_diet,
             "k": 3,
         })
-        sub_results = [r for r in sub_results if r.get("relevance_score", 0) >= 0.01]
-
         if sub_results:
             mods_by_index[v_idx] = SingleModification(
                 action="substitute",
                 old_ingredient_index=v_idx,
+                ingredient_name=ing_name,
                 new_ingredient_query=f"{requested_diet}-compliant alternative to {ing_name}",
                 estimated_grams=ing.get("weight_grams", 0),
             )
+            substitution_map[str(v_idx)] = {
+                "old": ing_name,
+                "new": f"{requested_diet}-compliant alternative to {ing_name}",
+            }
         else:
             print(f"--- SAFETY NET: no substitute found for '{ing_name}', leaving as-is — validate_recipe_node will reject ---")
 
@@ -855,12 +958,16 @@ def modify_recipe_node(state: SystemState):
         
         if mod:
             if mod.action == "remove":
-                print(f"--- REMOVE: Dropping index {idx} ('{ing.get('name')}') ---")
-                applied_mods.append(f"- Removed: {ing.get('natural_name', ing.get('name'))}")
+                display_name = ing.get("display_string") or ing.get("natural_name") or ing.get("name")
+                print(f"--- REMOVE: Dropping index {idx} ('{display_name}') ---")
+                applied_mods.append(f"- Removed: {display_name}")
+                removed_raw_phrases.append(ing.get("display_string") or ing.get("name"))
                 continue
                 
             elif mod.action == "substitute":
-                print(f"--- SUBSTITUTE: Dropping index {idx} ('{ing.get('name')}') ---")
+                display_name = ing.get("display_string") or ing.get("natural_name") or ing.get("name")
+                print(f"--- SUBSTITUTE: Dropping index {idx} ('{display_name}') ---")
+                removed_raw_phrases.append(ing.get("display_string") or ing.get("name"))
                 continue
                 
             elif mod.action == "reduce":
@@ -870,10 +977,12 @@ def modify_recipe_node(state: SystemState):
 
                 ing_copy = ing.copy()
                 ing_copy["weight_grams"] = round(new_weight, 1)
+                ing_copy["is_modified"] = True
                 ing_copy["nutrition"] = calculate_nutrition(ing_copy.get("base_metadata", {}), ing_copy["weight_grams"])
                 ing_copy["manually_reduced"] = True
 
-                applied_mods.append(f"- Reduced: {ing_copy.get('natural_name', ing_copy.get('name'))} from {original_weight}g to {ing_copy['weight_grams']}g")
+                reduced_name = ing_copy.get("display_string") or ing_copy.get("natural_name") or ing_copy.get("name")
+                applied_mods.append(f"- Reduced: {reduced_name} from {original_weight}g to {ing_copy['weight_grams']}g")
                 updated_ingredients.append(ing_copy)
         else:
             updated_ingredients.append(ing.copy())
@@ -898,8 +1007,7 @@ def modify_recipe_node(state: SystemState):
             "k": 7,
         })
 
-        for mod, search_results in zip(candidate_mods, batch_search_results):
-            valid_results = [r for r in search_results if r.get("relevance_score", 0) >= 0.01]
+        for mod, valid_results in zip(candidate_mods, batch_search_results):
             if not valid_results:
                 print(f"--- SELECTOR ESCAPE: '{mod.new_ingredient_query}' — no valid culinary match found. ---")
                 failed_searches.append(mod.new_ingredient_query)
@@ -941,17 +1049,22 @@ def modify_recipe_node(state: SystemState):
             if mod.action == "substitute":
                 if mod.old_ingredient_index is not None and 0 <= mod.old_ingredient_index < len(current_ingredients):
                     old_ing = current_ingredients[mod.old_ingredient_index]
-                    old_name = old_ing.get("natural_name", old_ing.get("name", ""))
-                    applied_mods.append(f"- Substituted: {old_name} with {new_item['name']} ({mod.estimated_grams}g)")
+                    old_name = old_ing.get("display_string") or old_ing.get("natural_name") or old_ing.get("name")
+                    new_name = new_item["metadata"].get("Natural Name", new_item["name"])
+                    applied_mods.append(f"- Substituted: {old_name} with {new_name} ({mod.estimated_grams}g)")
+                    substitution_map[str(mod.old_ingredient_index)]["new"] = new_name
                 else:
                     applied_mods.append(f"- Substituted with {new_item['name']} ({mod.estimated_grams}g)")
             elif mod.action == "add":
-                applied_mods.append(f"- Added: {new_item['name']} ({mod.estimated_grams}g)")
+                new_name = new_item["metadata"].get("Natural Name", new_item["name"])
+                applied_mods.append(f"- Added: {new_name} ({mod.estimated_grams}g)")
 
             new_nutrition = calculate_nutrition(new_item["metadata"], float(mod.estimated_grams))
             updated_ingredients.append({
                 "name": new_item["name"],
                 "natural_name": new_item["metadata"].get("Natural Name", new_item["name"]),
+                "is_modified": True,
+                "is_new_ingredient": True,
                 "weight_grams": mod.estimated_grams,
                 "nutrition": new_nutrition,
                 "base_metadata": new_item["metadata"]
@@ -975,9 +1088,11 @@ def modify_recipe_node(state: SystemState):
         "current_recipe_ingredients": updated_ingredients,
         "total_nutrition": final_totals,
         "applied_modifications": applied_mods,
+        "removed_raw_phrases": removed_raw_phrases,
         "failed_searches": failed_searches,
         "suspected_violators": violators_str,
-        "modification_plan": modification_plan
+        "modification_plan": modification_plan,
+        "substitution_map": substitution_map,
     }
 
 def generate_response_node(state: SystemState):
@@ -1042,46 +1157,64 @@ def generate_response_node(state: SystemState):
 
     # --- NORMAL SUCCESS PATH ---
         current_ingredients = state.get("current_recipe_ingredients", [])
-
         applied_mods = state.get("applied_modifications", [])
         applied_mods_str = "\n".join(applied_mods) if applied_mods else "No structural ingredient changes applied."
 
-        updated_db_ingredients = "\n".join([
-            f"- {ing.get('natural_name', ing['name'])} ({ing['weight_grams']}g)"
-            for ing in current_ingredients
+        updated_db_ingredients_list = []
+        for ing in current_ingredients:
+            if ing.get("is_new_ingredient") or ing.get("manually_reduced"):
+                name = ing.get("natural_name", ing.get("name"))
+                updated_db_ingredients_list.append(f"- {name} ({ing['weight_grams']}g)")
+            else:
+                display = ing.get("display_string", ing.get("natural_name", ing.get("name")))
+                updated_db_ingredients_list.append(f"- {display}")
+        final_user_ingredients = "\n".join(updated_db_ingredients_list)
+
+        raw_phrases_list = state.get("removed_raw_phrases", [])
+        removed_names_str = ", ".join(raw_phrases_list) if raw_phrases_list else "None"
+        substitution_map_str = "\n".join([
+            f"- '{value['old']}' -> '{value['new']}'"
+            for value in state.get("substitution_map", {}).values()
         ])
 
-        removed_names = []
-        for line in applied_mods:
-            if line.startswith("- Removed:") or line.startswith("- Substituted:"):
-                removed_names.append(line.split(":", 1)[1].split(" with ")[0].strip())
-
-        steps_chain = modification_steps_prompt | small_llm
+        steps_chain = modification_steps_prompt | small_llm.with_structured_output(
+            RecipeSteps, strict=True
+        )
         steps_response = steps_chain.invoke({
             "recipe_name": recipe_name,
-            "updated_db_ingredients": updated_db_ingredients,
-            "removed_names_str": ", ".join(removed_names) if removed_names else "None",
+            "original_ingredient_list": original_ingredient_list_str,
+            "updated_db_ingredients": final_user_ingredients,
+            "removed_names_str": removed_names_str,
+            "applied_modifications_str": applied_mods_str,
+            "substitution_map": substitution_map_str,
             "instruction_str": instruction_str,
         })
-        rewritten_steps = steps_response.content.strip()
+        rewritten_steps = "\n".join([
+            f"{i + 1}. {step}" for i, step in enumerate(steps_response.steps)
+        ])
 
         target_lines = []
         if state.get("target_calories"):
-            target_lines.append(f"Target calories: ≤{state.get('target_calories')} kcal")
+            diff = abs(nutri.get("per_serving", {}).get("Calories (kcal)", 0) - state.get("target_calories"))
+            note = " *(Note: Scaled as close as possible without ruining recipe proportions)*" if diff > 5 else ""
+            target_lines.append(f"Target calories: ≤{state.get('target_calories')} kcal{note}")
         if state.get("target_protein"):
-            target_lines.append(f"Target protein: ≥{state.get('target_protein')}g")
+            diff = abs(nutri.get("per_serving", {}).get("Protein (g)", 0) - state.get("target_protein"))
+            note = " *(Note: Scaled as close as possible without ruining recipe proportions)*" if diff > 2 else ""
+            target_lines.append(f"Target protein: ≥{state.get('target_protein')}g{note}")
         if state.get("target_carbs"):
-            target_lines.append(f"Target carbs: ≤{state.get('target_carbs')}g")
+            diff = abs(nutri.get("per_serving", {}).get("Carbohydrates (g)", 0) - state.get("target_carbs"))
+            note = " *(Note: Scaled as close as possible without ruining recipe proportions)*" if diff > 2 else ""
+            target_lines.append(f"Target carbs: ≤{state.get('target_carbs')}g{note}")
         targets_note = ("\n" + "\n".join(target_lines)) if target_lines else ""
 
         final_text = (
             f"**{recipe_name} (Modified)**\n\n"
-            f"**What changed:**\n"
-            f"{applied_mods_str}\n\n"
+            f"{steps_response.acknowledgment}\n\n"
             f"**Nutrition (Per Serving):**\n"
             f"{full_nutrition_context}{targets_note}\n\n"
             f"**Ingredients (Servings: {current_recipe.get('estimated_servings', 1)}):**\n"
-            f"{updated_db_ingredients}\n\n"
+            f"{final_user_ingredients}\n\n"
             f"**Cooking Steps:**\n"
             f"{rewritten_steps}"
         )
@@ -1248,13 +1381,13 @@ def validate_recipe_node(state: SystemState):
     tolerance = 0.15
     if target_cal:
         curr_cal = nutri.get("Calories (kcal)", 0)
-        if not (target_cal * (1 - tolerance) <= curr_cal <= target_cal * (1 + tolerance)):
-            deterministic_errors.append(f"Calories ({curr_cal}) missed target ({target_cal}).")
+        if curr_cal > target_cal * (1 + tolerance):
+            deterministic_errors.append(f"Calories ({curr_cal}) exceeded maximum target ({target_cal}).")
             
     if target_pro:
         curr_pro = nutri.get("Protein (g)", 0)
-        if curr_pro < (target_pro * 0.9): 
-            deterministic_errors.append(f"Protein ({curr_pro}g) is below target ({target_pro}g).")
+        if curr_pro < target_pro * (1 - tolerance):
+            deterministic_errors.append(f"Protein ({curr_pro}g) is below minimum target ({target_pro}g).")
 
     if target_carbs:
         curr_carbs = nutri.get("Carbohydrates (g)", 0)
@@ -1267,10 +1400,28 @@ def validate_recipe_node(state: SystemState):
         if required_tag:
             for ing in current_ingredients:
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                if required_tag not in tags and "Water" not in ing.get("name", ""):
+                if required_tag not in tags and "Water" not in (ing.get("name") or ""):
                     deterministic_errors.append(f"'{ing.get('name')}' violates the {active_diet} diet.")
 
-    # --- Routing Logic ---
+    # 4. Check that a named removal/reduction target was actually acted on.
+    latest_user_request = state["messages"][-1].content if state.get("messages") else ""
+    request_lower = latest_user_request.lower()
+    user_wants_removal = any(word in request_lower for word in REMOVAL_SIGNAL_WORDS)
+    user_wants_reduction = any(word in request_lower for word in REDUCTION_SIGNAL_WORDS)
+
+    if user_wants_removal or user_wants_reduction:
+        for idx in find_likely_target_indices(latest_user_request, current_ingredients):
+            ing = current_ingredients[idx]
+            ing_name = ing.get("display_string") or ing.get("natural_name") or ing.get("name")
+            if user_wants_removal:
+                deterministic_errors.append(
+                    f"The user asked to remove '{ing_name}' but it is still in the recipe."
+                )
+            elif user_wants_reduction and not ing.get("manually_reduced"):
+                deterministic_errors.append(
+                    f"The user asked to reduce '{ing_name}' but its amount was not changed."
+                )
+
     if deterministic_errors:
         combined_feedback = "SYSTEM FAILURES:\n- " + "\n- ".join(deterministic_errors)
         print(f"--- VALIDATION STATUS: FAIL ---")

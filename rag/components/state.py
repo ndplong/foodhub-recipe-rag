@@ -34,6 +34,7 @@ class SystemState(MessagesState):
     search_type: Optional[str]
     beverage: Optional[str]
     diet: Optional[str]
+    excluded_ingredients: List[str]
     target_calories: Optional[int]
     target_protein: Optional[int]
     target_carbs: Optional[int]
@@ -45,11 +46,14 @@ class SystemState(MessagesState):
     current_recipe_ingredients: List[dict]
     total_nutrition: dict
     applied_modifications: Optional[List[str]]
+    removed_raw_phrases: Optional[List[str]]
     failed_searches: Optional[List[str]]
     validation_passed: Optional[bool]
     validation_feedback: Optional[str]
     suspected_violators: Optional[str]
     modification_plan: Optional[str]
+    past_suggestions: List[str]
+    substitution_map: Optional[Dict[str, Any]]
     ready_for_rag: Optional[bool]
     pending_criteria_notes: Optional[str]
     turn_action: Optional[str]
@@ -140,6 +144,14 @@ class RecipeConstraints(BaseModel):
         default=None,
         description="Must be EXACTLY one of the allowed strict diets if explicitly demanded by the user. NO INFERENCE. Otherwise, null.",
     )
+    excluded_ingredients: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Ingredients the user explicitly wants excluded. "
+            "CRITICAL: You MUST include the exact ingredient AND its common culinary synonyms. "
+            "For example, if the user says 'no green onions', output ['green onion', 'scallions', 'spring onions']."
+        ),
+    )
     target_calories: Optional[int] = Field(
         default=None,
         description="Target maximum calories if requested. Otherwise null.",
@@ -179,6 +191,10 @@ class SingleModification(BaseModel):
         default=None,
         description="The 0-based integer index of the current ingredient to remove, substitute, or reduce. Null only when adding.",
     )
+    ingredient_name: Optional[str] = Field(
+        default=None,
+        description="The exact ingredient name to remove, substitute, or reduce. Null ONLY when action is 'add'.",
+    )
     new_ingredient_query: Optional[str] = Field(
         description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
@@ -202,4 +218,16 @@ class IngredientSelection(BaseModel):
 class BatchIngredientSelection(BaseModel):
     selections: List[int] = Field(
         description="For each pending ingredient query IN ORDER, the integer best_index chosen from its own options list. Use -1 if none of that query's options are a valid culinary ingredient."
+    )
+
+
+class RecipeSteps(BaseModel):
+    acknowledgment: str = Field(
+        description="A friendly, empathetic opening paragraph explaining WHAT was changed and explicitly acknowledging WHY (e.g., mentioning the user's allergy, diet, or macro goal). Do not use bullet points."
+    )
+    ingredients: List[str] = Field(
+        description="A clean array of the updated ingredient strings. Merge original measurements (cups, tbsp) with the new ingredient names. Replace or drop removed items."
+    )
+    steps: List[str] = Field(
+        description="A clean, logical array of cooking steps using ONLY the provided updated ingredients."
     )

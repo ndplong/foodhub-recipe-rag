@@ -25,6 +25,8 @@ def suggest_recipe(
     search_type: Literal["title", "ingredients"] = "title",
     beverage: Optional[Literal["Beverage"]] = None,  
     diet: Optional[STRICT_DIETS] = None,
+    excluded_ingredients: Optional[List[str]] = None,
+    past_suggestions: Optional[List[str]] = None,
     k: int = 10
 ):
     """
@@ -58,7 +60,25 @@ def suggest_recipe(
                 match=qdrant_models.MatchValue(value=diet)
             )
         )
-        
+    
+    if excluded_ingredients:
+        for term in excluded_ingredients:
+            not_condition.append(
+                qdrant_models.FieldCondition(
+                    key="ingredients",
+                    match=qdrant_models.MatchText(text=term)
+                )
+            )
+
+    if past_suggestions:
+        for title in past_suggestions:
+            not_condition.append(
+                qdrant_models.FieldCondition(
+                    key="Recipe Name", 
+                    match=qdrant_models.MatchValue(value=title)
+                )
+            )
+
     qdrant_filter = qdrant_models.Filter(
         must=must_conditions if must_conditions else None,
         must_not=not_condition if not_condition else None
@@ -286,8 +306,8 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         prefetch=[
-            qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2),
-            qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2),
+            qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, score_threshold=0.30),
+            qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, score_threshold=0.10),
         ],
         query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
         query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
@@ -342,8 +362,8 @@ def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = Non
         requests.append(
             qdrant_models.QueryRequest(
                 prefetch=[
-                    qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, filter=query_filter),
-                    qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, filter=query_filter),
+                    qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, filter=query_filter, score_threshold=0.30),
+                    qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, filter=query_filter, score_threshold=0.10),
                 ],
                 query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
                 limit=k,
