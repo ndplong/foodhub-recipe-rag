@@ -5,7 +5,8 @@ from .models import (
     lang_model,
     translation_llm,
     turn_decision_llm,
-    intent_llm_base
+    intent_llm_base,
+    nlp,
 )
 from .state import (
     SystemState,
@@ -102,6 +103,8 @@ DIET_TAG_MAP = {
     "Gluten Free": "Gluten Free",
     "Dairy Free": "Dairy Free",
     "Nut Free": "Nut Free",
+    "Alcoholic": "Alcoholic",
+    "Non-Alcoholic": "Non-Alcoholic",
 }
 
 GENERIC_INGREDIENT_WORDS = {
@@ -115,21 +118,36 @@ SHORT_INGREDIENT_WORDS = {"nut", "nuts", "soy", "egg", "eggs", "fat", "oil", "ha
 REMOVAL_SIGNAL_WORDS = {"remove", "take out", "leave out", "without", "no more", "get rid of", "omit", "allergic", "allergy"}
 REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cut back", "a bit less", "not as much"}
 
+SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", "yeast", "spice", "extract"]
 
 def find_likely_target_indices(user_request: str, current_ingredients: list) -> list[int]:
-    """Deterministic keyword pre-match shared across nodes."""
+    """Deterministic keyword pre-match using spaCy lemmatization."""
     request_lower = user_request.lower()
+    
+    # 1. Lemmatize the user's request, filtering out noise
+    req_doc = nlp(request_lower)
+    req_lemmas = {
+        token.lemma_ for token in req_doc 
+        if token.is_alpha 
+        and len(token.text) > 2
+        and token.lemma_ not in GENERIC_INGREDIENT_WORDS 
+        and token.lemma_ not in REMOVAL_SIGNAL_WORDS 
+        and token.lemma_ not in REDUCTION_SIGNAL_WORDS
+        and token.text not in GENERIC_INGREDIENT_WORDS
+    }
+    
     matches = []
     for idx, ing in enumerate(current_ingredients):
         name = (ing.get("display_string") or ing.get("natural_name") or ing.get("name") or "").lower()
-        for word in re.findall(r"[a-z]{3,}", name):
-            if word in GENERIC_INGREDIENT_WORDS:
-                continue
-            if len(word) < 4 and word not in SHORT_INGREDIENT_WORDS:
-                continue
-            if word in request_lower:
-                matches.append(idx)
-                break
+        
+        # 2. Lemmatize the ingredient name from the database
+        ing_doc = nlp(name)
+        ing_lemmas = {token.lemma_ for token in ing_doc if token.is_alpha}
+        
+        # 3. Set Intersection: If any core lemma overlaps, we have a safe match
+        if req_lemmas.intersection(ing_lemmas):
+            matches.append(idx)
+            
     return matches
 
 
@@ -775,7 +793,9 @@ def modify_recipe_node(state: SystemState):
         if required_tag:
             for idx, ing in enumerate(current_ingredients):
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                if required_tag not in tags and "Water" not in (ing.get("name") or ""):
+                name_lower = (ing.get("name") or "").lower()
+                is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
+                if required_tag not in tags and not is_safe_fundamental:
                     known_violators.append(f"[{idx}] {ing.get('display_string') or ing.get('natural_name') or ing.get('name')}")
                     violator_indices.add(idx)
 
@@ -1380,7 +1400,9 @@ def validate_recipe_node(state: SystemState):
         if required_tag:
             for ing in current_ingredients:
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                if required_tag not in tags and "Water" not in (ing.get("name") or ""):
+                name_lower = (ing.get("name") or "").lower()
+                is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
+                if required_tag not in tags and not is_safe_fundamental:
                     deterministic_errors.append(f"'{ing.get('name')}' violates the {active_diet} diet.")
 
     # 4. Check that a named removal/reduction target was actually acted on.

@@ -33,6 +33,7 @@ from .embeddings import embedding_model
 from .state import TurnDecision
 
 import fasttext
+import spacy
 
 logger = logging.getLogger(__name__)
 
@@ -390,6 +391,8 @@ turn_decision_llm = intent_llm_base.with_structured_output(
     method="json_schema",
     strict=True,
 )
+
+nlp = spacy.load("en_core_web_sm")
 
 if TRANSLATION_BACKEND == "openai":
     # Mac: same OpenAI-compatible endpoint as chat (with desktop→Mac failover)
