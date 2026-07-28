@@ -46,7 +46,7 @@ class ChatRequest(BaseModel):
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
     user_id: Optional[int] = None
-    language: Optional[str] = None
+    language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
 
 
 class WelcomeRequest(BaseModel):
@@ -55,7 +55,7 @@ class WelcomeRequest(BaseModel):
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
     user_id: Optional[int] = None
-    language: Optional[str] = None
+    language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
 
 
 class RecipeItem(BaseModel):

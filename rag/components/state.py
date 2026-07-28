@@ -201,6 +201,12 @@ class RecipeSteps(BaseModel):
     acknowledgment: str = Field(
         description="A friendly, empathetic opening paragraph explaining WHAT was changed and explicitly acknowledging WHY (e.g., mentioning the user's allergy, diet, or macro goal). Do not use bullet points."
     )
+    recipe_title: str = Field(
+        description="Recipe name translated into the reply language."
+    )
+    ingredients: List[str] = Field(
+        description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
+    )
     steps: List[str] = Field(
-        description="A clean, logical array of cooking steps using ONLY the provided updated ingredients."
+        description="A clean, logical array of cooking steps using ONLY the provided updated ingredients, in the reply language."
     )

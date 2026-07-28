@@ -42,48 +42,14 @@ from .prompts import (
     rejection_prompt,
 )
 from config import INGREDIENT_COLLECTION_NAME
+from .language import (
+    is_vietnamese,
+    normalize_language_code,
+    reply_language_from_state,
+    reply_language_name,
+)
 import re
 from difflib import SequenceMatcher
-
-FASTTEXT_LANG_MAP = {
-    "zh": "Chinese",
-    "en": "English",
-    "fr": "French",
-    "pt": "Portuguese",
-    "es": "Spanish",
-    "ja": "Japanese",
-    "tr": "Turkish",
-    "ru": "Russian",
-    "ar": "Arabic",
-    "ko": "Korean",
-    "th": "Thai",
-    "it": "Italian",
-    "de": "German",
-    "vi": "Vietnamese",
-    "ms": "Malay",
-    "id": "Indonesian",
-    "tl": "Filipino",
-    "hi": "Hindi",
-    "pl": "Polish",
-    "cs": "Czech",
-    "nl": "Dutch",
-    "km": "Khmer",
-    "my": "Burmese",
-    "fa": "Persian",
-    "gu": "Gujarati",
-    "ur": "Urdu",
-    "te": "Telugu",
-    "mr": "Marathi",
-    "he": "Hebrew",
-    "bn": "Bengali",
-    "ta": "Tamil",
-    "uk": "Ukranian",
-    "bo": "Tibetan",
-    "kk": "Kazakh",
-    "mn": "Mongolian",
-    "ug": "Uyghur",
-    "yue": "Cantonese"
-}
 
 DIET_RULES_MAP = {
     "Vegan": "- Compliant: Plant-based foods, fruits, vegetables, grains, legumes, nuts, seeds, mushrooms, vegetable oils, water, dry spices.\n- VIOLATIONS: Animal meats, poultry, fish, seafood, dairy (milk, butter, cheese, cream, yogurt), eggs, honey, gelatin, lard.",
@@ -322,6 +288,7 @@ def companion_response_node(state: SystemState):
     candidates = state.get("candidate_recipes") or []
     clarifying = state.get("clarifying_question") or ""
     bound_name = (state.get("current_recipe") or {}).get("Recipe Name")
+    reply_language = reply_language_from_state(state)
 
     if action == "discuss":
         chat_history = state["messages"][-7:]
@@ -330,7 +297,10 @@ def companion_response_node(state: SystemState):
                 content=f"[Context: The user currently has '{bound_name}' loaded.]"
             )
             chat_history = [recipe_context] + chat_history
-        response = (discuss_prompt | small_llm).invoke({"chat_history": chat_history})
+        response = (discuss_prompt | small_llm).invoke({
+            "chat_history": chat_history,
+            "reply_language": reply_language,
+        })
         return {"messages": [response], "phase": state.get("phase") or "gather"}
 
     # Ask which candidate when modify/select is ambiguous
@@ -345,6 +315,7 @@ def companion_response_node(state: SystemState):
             "candidates_str": _candidates_display(candidates),
             "clarifying_question": clarifying or "Which dish did you mean? Say the name or the number.",
             "chat_history": state["messages"][-5:],
+            "reply_language": reply_language,
         })
         return {"messages": [response], "phase": "await_selection"}
 
@@ -352,6 +323,7 @@ def companion_response_node(state: SystemState):
         "user_profile_str": str(state.get("user_profile", {})),
         "clarifying_question": clarifying or "What would you like to cook?",
         "chat_history": state["messages"][-5:],
+        "reply_language": reply_language,
     })
     return {"messages": [response], "phase": "gather"}
 
@@ -405,11 +377,18 @@ def reorder_candidates_node(state: SystemState):
 def candidate_reply_node(state: SystemState):
     print("--- NODE: CANDIDATE REPLY ---")
     candidates = state.get("candidate_recipes") or state.get("retrieved_recipes") or []
+    reply_language = reply_language_from_state(state)
     if not candidates:
-        msg = (
-            "I searched my pantry but couldn't find recipes that fit those criteria. "
-            "Want to try a different dish name or ingredient list?"
-        )
+        if is_vietnamese(reply_language):
+            msg = (
+                "🍽️ Mình đã tìm trong kho công thức nhưng chưa thấy món nào khớp tiêu chí đó. "
+                "Bạn muốn thử tên món khác hoặc danh sách nguyên liệu khác không?"
+            )
+        else:
+            msg = (
+                "🍽️ I searched my pantry but couldn't find recipes that fit those criteria. "
+                "Want to try a different dish name or ingredient list?"
+            )
         return {
             "messages": [AIMessage(content=msg)],
             "phase": "gather",
@@ -426,6 +405,7 @@ def candidate_reply_node(state: SystemState):
     response = (candidate_reply_prompt | small_llm).invoke({
         "criteria_notes": state.get("pending_criteria_notes") or "None",
         "candidates_str": candidates_str,
+        "reply_language": reply_language,
     })
     return {
         "messages": [response],
@@ -1100,6 +1080,7 @@ def generate_response_node(state: SystemState):
     phase_after = "await_selection"
     if mode == "modify":
         phase_after = "modify"
+    reply_language = reply_language_from_state(state)
 
     if mode == "clarify":
         question = state.get("clarifying_question", "I'd love to help! To get us started, are we looking for something to eat, something to drink, or planning for a get-together?")
@@ -1114,12 +1095,24 @@ def generate_response_node(state: SystemState):
             )
             chat_history = [recipe_context] + chat_history
         discuss_chain = discuss_prompt | small_llm
-        response = discuss_chain.invoke({"chat_history": chat_history})
+        response = discuss_chain.invoke({
+            "chat_history": chat_history,
+            "reply_language": reply_language,
+        })
         return {"messages": [response], "phase": state.get("phase") or "gather"}
 
     current_recipe = state.get("current_recipe")
     if not current_recipe:
-        error_msg = "I searched my pantry, but I couldn't find a recipe that fits those specific criteria! Could we try a different cuisine or maybe a different main ingredient?"
+        if is_vietnamese(reply_language):
+            error_msg = (
+                "🍽️ Mình đã tìm trong kho công thức nhưng chưa thấy món nào khớp tiêu chí đó. "
+                "Bạn thử đổi món chính hoặc nguyên liệu chính nhé?"
+            )
+        else:
+            error_msg = (
+                "🍽️ I searched my pantry, but I couldn't find a recipe that fits those specific criteria! "
+                "Could we try a different cuisine or maybe a different main ingredient?"
+            )
         return {"messages": [AIMessage(content=error_msg)], "phase": "gather"}
 
     recipe_name = current_recipe.get("Recipe Name", "")
@@ -1149,7 +1142,10 @@ def generate_response_node(state: SystemState):
             feedback = state.get("validation_feedback", "The requested modifications couldn't be satisfied.")
 
             response = small_llm.invoke(
-                rejection_prompt.invoke({"feedback": feedback}).to_messages() + state["messages"][-3:]
+                rejection_prompt.invoke({
+                    "feedback": feedback,
+                    "reply_language": reply_language,
+                }).to_messages() + state["messages"][-3:]
             )
             return {"messages": [response], "phase": phase_after}
 
@@ -1188,10 +1184,15 @@ def generate_response_node(state: SystemState):
             "applied_modifications_str": applied_mods_str,
             "substitution_map": substitution_map_str,
             "instruction_str": instruction_str,
+            "reply_language": reply_language,
         })
         rewritten_steps = "\n".join([
             f"{i + 1}. {step}" for i, step in enumerate(steps_response.steps)
         ])
+        translated_ingredients = "\n".join(
+            f"- {line.lstrip('- ').strip()}" for line in (steps_response.ingredients or [])
+        ) or final_user_ingredients
+        display_title = (steps_response.recipe_title or recipe_name).strip() or recipe_name
 
         target_lines = []
         if state.get("target_calories"):
@@ -1208,14 +1209,26 @@ def generate_response_node(state: SystemState):
             target_lines.append(f"Target carbs: ≤{state.get('target_carbs')}g{note}")
         targets_note = ("\n" + "\n".join(target_lines)) if target_lines else ""
 
+        servings = current_recipe.get("estimated_servings", 1)
+        if is_vietnamese(reply_language):
+            nutri_header = "**🔥 Dinh dưỡng (Mỗi khẩu phần):**"
+            ing_header = f"**🥗 Nguyên liệu (Khẩu phần: {servings}):**"
+            steps_header = "**👨‍🍳 Cách làm:**"
+            modified_suffix = "(Đã chỉnh sửa)"
+        else:
+            nutri_header = "**🔥 Nutrition (Per Serving):**"
+            ing_header = f"**🥗 Ingredients (Servings: {servings}):**"
+            steps_header = "**👨‍🍳 Cooking Steps:**"
+            modified_suffix = "(Modified)"
+
         final_text = (
-            f"**{recipe_name} (Modified)**\n\n"
+            f"**🍽️ {display_title} {modified_suffix}**\n\n"
             f"{steps_response.acknowledgment}\n\n"
-            f"**Nutrition (Per Serving):**\n"
+            f"{nutri_header}\n"
             f"{full_nutrition_context}{targets_note}\n\n"
-            f"**Ingredients (Servings: {current_recipe.get('estimated_servings', 1)}):**\n"
-            f"{final_user_ingredients}\n\n"
-            f"**Cooking Steps:**\n"
+            f"{ing_header}\n"
+            f"{translated_ingredients}\n\n"
+            f"{steps_header}\n"
             f"{rewritten_steps}"
         )
         response = AIMessage(content=final_text)
@@ -1234,6 +1247,7 @@ def generate_response_node(state: SystemState):
             "validation_passed": state.get("validation_passed", True),
             "validation_feedback": state.get("validation_feedback", "None"),
             "chat_history": state["messages"][-5:],
+            "reply_language": reply_language,
         })
         
     else:
@@ -1249,7 +1263,8 @@ def generate_response_node(state: SystemState):
             "target_carbs": state.get("target_carbs"),
             "validation_passed": state.get("validation_passed", True),
             "validation_feedback": state.get("validation_feedback", "None"),
-            "chat_history": state["messages"][-5:] 
+            "chat_history": state["messages"][-5:],
+            "reply_language": reply_language,
         })
     return {"messages": [response], "phase": phase_after}
 def summarize_memory_node(state: SystemState):
@@ -1299,61 +1314,70 @@ def summarize_memory_node(state: SystemState):
 
 def translate_to_english_node(state: SystemState):
     print("--- NODE: PRE-TRANSLATION (USER TO ENGLISH) ---")
-    
+
     last_user_message = state["messages"][-1]
     clean_text = last_user_message.content.replace("\n", " ")
-    
+    # Prefer language from ChatRequest/WelcomeRequest; detection is fallback only
+    client_language = state.get("user_language")
+
     try:
         predictions = lang_model.predict(clean_text)
         detected_lang_code = predictions[0][0].replace("__label__", "")
-        
+        detected_code = normalize_language_code(detected_lang_code)
 
-        full_lang_name = FASTTEXT_LANG_MAP.get(detected_lang_code, detected_lang_code)
-        
-        print(f"--- DETECTED LANGUAGE: {full_lang_name} ({detected_lang_code}) ---")
-        
-        if detected_lang_code == 'en':
-            return {"user_language": "English"}
-            
+        print(f"--- DETECTED LANGUAGE: {detected_code} ---")
+
+        lang_code = (
+            normalize_language_code(client_language)
+            if client_language
+            else detected_code
+        )
+
+        if detected_code == "en":
+            return {"user_language": lang_code}
+
         prompt = f"Translate the following segment into English, without additional explanation.\n\n{last_user_message.content}"
         english_translation = translation_llm.invoke(prompt).content.strip()
-        
+
         new_english_msg = HumanMessage(content=english_translation)
-        
         delete_foreign_msg = RemoveMessage(id=last_user_message.id)
-        
+
         return {
-            "user_language": full_lang_name, 
-            "messages": [delete_foreign_msg, new_english_msg]
+            "user_language": lang_code,
+            "messages": [delete_foreign_msg, new_english_msg],
         }
 
     except Exception as e:
         print(f"ERROR IN PRE-TRANSLATION: {e}")
-        return {"user_language": "English"}
+        return {"user_language": normalize_language_code(client_language)}
 
 
 def translate_to_user_lang_node(state: SystemState):
     print("--- NODE: POST-TRANSLATION (ENGLISH TO USER) ---")
-    
-    user_language = state.get("user_language", "English")
-    
-    if user_language.lower() == "english":
+
+    lang_code = normalize_language_code(state.get("user_language"))
+    lang_name = reply_language_name(lang_code)
+
+    if lang_code == "en":
         print("--- NO TRANSLATION NEEDED ---")
         return {"messages": []}
-        
+
     english_response = state["messages"][-1]
-    
-    prompt = f"Translate the following segment into {user_language}, without additional explanation.\n\n{english_response.content}"
-    
+
+    prompt = (
+        f"Translate the following segment into {lang_name}, "
+        f"without additional explanation.\n\n{english_response.content}"
+    )
+
     try:
         translated_result = translation_llm.invoke(prompt)
-        
+
         delete_english_msg = RemoveMessage(id=english_response.id)
         final_translated_msg = AIMessage(content=translated_result.content)
-        
-        print(f"--- TRANSLATED RESPONSE TO {user_language.upper()} SUCCESSFULLY ---")
+
+        print(f"--- TRANSLATED RESPONSE TO {lang_code} ({lang_name}) SUCCESSFULLY ---")
         return {"messages": [delete_english_msg, final_translated_msg]}
-        
+
     except Exception as e:
         print(f"ERROR IN POST-TRANSLATION: {e}")
         return {"messages": []}

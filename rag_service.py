@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from rag.components.prompts import welcome_prompt
 from rag.components.models import small_llm
+from rag.components.language import normalize_language_code, reply_language_name
 
 
 def _session_id(task_id: str) -> str:
@@ -130,6 +131,9 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     thread_id = _session_id(payload["task_id"])
     profile = _build_user_profile(payload)
     known = _known_info(payload)
+    reply_language = normalize_language_code(
+        payload.get("language") or payload.get("user_language")
+    )
 
     known_lines = []
     if known["dietary_restrictions"]:
@@ -140,7 +144,12 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         known_lines.append(f"- Available ingredients: {', '.join(known['ingredients'])}")
     known_info_str = "\n".join(known_lines) if known_lines else "(No preferences provided yet.)"
 
-    reply = (welcome_prompt | small_llm).invoke({"known_info_str": known_info_str}).content.strip()
+    reply = (
+        welcome_prompt | small_llm
+    ).invoke({
+        "known_info_str": known_info_str,
+        "reply_language": reply_language_name(reply_language),
+    }).content.strip()
 
     config = {"configurable": {"thread_id": thread_id}}
     rag_app.update_state(
@@ -149,7 +158,7 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
             "messages": [AIMessage(content=reply)],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
-            "user_language": payload.get("language") or payload.get("user_language"),
+            "user_language": reply_language,
             "phase": "gather",
             "candidate_recipes": [],
             "retrieved_recipes": [],
@@ -161,7 +170,10 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
-    print(f"--- WELCOME: task_id={payload.get('task_id')} | thread_id={thread_id} ---")
+    print(
+        f"--- WELCOME: task_id={payload.get('task_id')} | "
+        f"thread_id={thread_id} | language={reply_language} ---"
+    )
 
     return {
         "task_id": payload["task_id"],
@@ -179,6 +191,9 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     thread_id = _session_id(payload["task_id"])
     config = {"configurable": {"thread_id": thread_id}}
     profile = _build_user_profile(payload)
+    reply_language = normalize_language_code(
+        payload.get("language") or payload.get("user_language")
+    )
 
     existing = rag_app.get_state(config)
     has_checkpoint = bool(existing.values and existing.values.get("messages"))
@@ -188,9 +203,9 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
             "messages": [HumanMessage(content=payload["message"])],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
+            # Always honor latest ChatRequest.language for this turn
+            "user_language": reply_language,
         }
-        if payload.get("language") or payload.get("user_language"):
-            inputs["user_language"] = payload.get("language") or payload.get("user_language")
         # Ensure phase default if somehow missing
         if not existing.values.get("phase"):
             inputs["phase"] = "gather"
@@ -199,7 +214,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
             "messages": _to_messages(conversation_history, payload["message"]),
             "user_profile": profile,
             "user_id": payload.get("user_id"),
-            "user_language": payload.get("language") or payload.get("user_language"),
+            "user_language": reply_language,
             "phase": "gather",
             "candidate_recipes": [],
             "ready_for_rag": False,
@@ -209,6 +224,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         f"--- RAG DEBUG: task_id={payload.get('task_id')} | "
         f"thread_id={thread_id} | "
         f"checkpoint={has_checkpoint} | "
+        f"language={reply_language} | "
         f"history_turns={len(conversation_history)} | "
         f"message={payload.get('message')!r}"
     )
