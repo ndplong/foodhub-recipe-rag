@@ -129,11 +129,11 @@ def run_ingest_inprocess(csv_path: Path) -> None:
 
     warn_gpu_contention()
     os.environ["RECIPES_CSV"] = str(csv_path)
-    from config import RECIPE_COLLECTION_NAME
-    from rag.ing import ingest_collection, ingest_ingredients_from_recipes
+    from config import INGREDIENTS_CSV, RECIPE_COLLECTION_NAME
+    from rag.ing import ingest_collection, ingest_ingredients
 
     ingest_collection(RECIPE_COLLECTION_NAME, csv_path, doc_type="recipe")
-    ingest_ingredients_from_recipes(csv_path)
+    ingest_ingredients(INGREDIENTS_CSV)
 
 
 def run_ingest(csv_path: Path) -> None:

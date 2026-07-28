@@ -13,6 +13,7 @@ from config import (
     INGREDIENT_COLLECTION_NAME,
     INGREDIENT_EMBEDDING_MODEL_NAME,
     EMBEDDING_DEVICE,
+    INGREDIENTS_CSV,
     QDRANT_URL,
     RECIPE_COLLECTION_NAME,
     RECIPES_CSV,
@@ -98,8 +99,42 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
     return docs
 
 
+def load_ingredient_documents(csv_path: Union[str, Path]) -> List[Document]:
+    """Ingestion for the ingredients collection from ingredients.csv."""
+    df = pd.read_csv(csv_path).fillna("")
+    docs = []
+    text_columns = {"Name", "Natural Name"}
+
+    for _, row in df.iterrows():
+        page_content = str(row["Name"])
+        metadata = row.to_dict()
+
+        for col, val in metadata.items():
+            if col == "ID":
+                metadata[col] = int(val)
+            elif col == "dietary_tags":
+                try:
+                    metadata[col] = ast.literal_eval(str(val))
+                except (ValueError, SyntaxError):
+                    metadata[col] = []
+            elif col in text_columns:
+                metadata[col] = str(val)
+            else:
+                try:
+                    metadata[col] = float(val)
+                except (ValueError, TypeError):
+                    metadata[col] = 0.0
+
+        docs.append(Document(page_content=page_content, metadata=metadata))
+
+    return docs
+
+
 def load_ingredients_from_recipes(csv_path: str) -> List[Document]:
-    """Build unique ingredient documents from mapped_ingredients in recipes.csv."""
+    """Build unique ingredient documents from mapped_ingredients in recipes.csv.
+
+    Prefer load_ingredient_documents(ingredients.csv) for full nutrition metadata.
+    """
     df = pd.read_csv(csv_path).fillna("")
     seen: dict[int, str] = {}
 
@@ -141,7 +176,7 @@ def ingest_collection(
             docs = load_new_recipe_documents(csv_path)
             id_key = "RecipeId"
         elif doc_type == "ingredient":
-            docs = load_ingredients_from_recipes(csv_path)
+            docs = load_ingredient_documents(csv_path)
             id_key = "ID"
         else:
             print(
@@ -254,10 +289,10 @@ def ingest_collection(
     print(f"--- SUCCESS: {collection_name} ingestion complete ---")
 
 
-def ingest_ingredients_from_recipes(
-    csv_path: Union[str, Path] = RECIPES_CSV, batch_size: int = 16
+def ingest_ingredients(
+    csv_path: Union[str, Path] = INGREDIENTS_CSV, batch_size: int = 16
 ):
-    """Ingest unique ingredients (from recipes mapped_ingredients) into Qdrant."""
+    """Ingest ingredients.csv (full nutrition + dietary_tags) into Qdrant."""
     ingest_collection(
         INGREDIENT_COLLECTION_NAME,
         filename=csv_path,
@@ -266,6 +301,22 @@ def ingest_ingredients_from_recipes(
     )
 
 
+def ingest_ingredients_from_recipes(
+    csv_path: Union[str, Path] = RECIPES_CSV, batch_size: int = 16
+):
+    """Ingest unique ingredients derived from recipes mapped_ingredients.
+
+    Kept for fallback; prefer ingest_ingredients(INGREDIENTS_CSV).
+    """
+    docs = load_ingredients_from_recipes(csv_path)
+    ingest_collection(
+        INGREDIENT_COLLECTION_NAME,
+        doc_type="ingredient",
+        docs=docs,
+        batch_size=batch_size,
+    )
+
+
 if __name__ == "__main__":
     ingest_collection(RECIPE_COLLECTION_NAME, RECIPES_CSV, doc_type="recipe")
-    ingest_ingredients_from_recipes(RECIPES_CSV)
+    ingest_ingredients(INGREDIENTS_CSV)

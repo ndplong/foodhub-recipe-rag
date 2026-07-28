@@ -14,6 +14,9 @@ def recipe_data_root() -> Path:
 
 DATA_ROOT = Path(os.getenv("DATA_ROOT", str(recipe_data_root())))
 RECIPES_CSV = Path(os.getenv("RECIPES_CSV", str(DATA_ROOT / "recipes.csv")))
+INGREDIENTS_CSV = Path(
+    os.getenv("INGREDIENTS_CSV", str(DATA_ROOT / "ingredients.csv"))
+)
 
 QDRANT_URL = os.getenv("QDRANT_URL", "http://qdrant:6333")
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "Qwen/Qwen3-4B-AWQ")
