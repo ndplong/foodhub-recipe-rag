@@ -12,7 +12,8 @@ ARG TORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu124
 RUN pip install --no-cache-dir torch --index-url ${TORCH_CUDA_INDEX}
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m spacy download en_core_web_sm
 
 COPY main.py rag_service.py config.py pipeline.py ./
 COPY scripts ./scripts

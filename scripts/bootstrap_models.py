@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cache inference models (fastText LID + optional local BGE-M3)."""
+"""Cache inference models (fastText LID + spaCy + optional local BGE-M3)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from config import (  # noqa: E402
     LID_MODEL_PATH,
     LID_MODEL_URL,
 )
+
+SPACY_MODEL = "en_core_web_sm"
 
 
 def ensure_lid_model() -> Path:
@@ -42,6 +44,27 @@ def ensure_lid_model() -> Path:
         raise
     print(f"fastText LID model downloaded ({path.stat().st_size} bytes)")
     return path
+
+
+def ensure_spacy_model(name: str = SPACY_MODEL) -> str:
+    """Download spaCy model if missing (used after deploy / container start)."""
+    import spacy
+
+    try:
+        spacy.load(name)
+        print(f"spaCy model ready: {name}")
+        return name
+    except OSError:
+        pass
+
+    print(f"Downloading spaCy model: {name}")
+    from spacy.cli import download
+
+    download(name)
+    # Confirm load after install
+    spacy.load(name)
+    print(f"spaCy model downloaded: {name}")
+    return name
 
 
 def warm_hf_cache() -> None:
@@ -73,4 +96,5 @@ def warm_hf_cache() -> None:
 
 if __name__ == "__main__":
     ensure_lid_model()
+    ensure_spacy_model()
     warm_hf_cache()

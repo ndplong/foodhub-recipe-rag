@@ -27,7 +27,7 @@ from config import (
     TRANSLATION_NUM_GPU,
     normalize_openai_base_url,
 )
-from scripts.bootstrap_models import ensure_lid_model
+from scripts.bootstrap_models import ensure_lid_model, ensure_spacy_model
 
 from .embeddings import embedding_model
 from .state import TurnDecision
@@ -392,7 +392,7 @@ turn_decision_llm = intent_llm_base.with_structured_output(
     strict=True,
 )
 
-nlp = spacy.load("en_core_web_sm")
+nlp = spacy.load(ensure_spacy_model())
 
 if TRANSLATION_BACKEND == "openai":
     # Mac: same OpenAI-compatible endpoint as chat (with desktop→Mac failover)
@@ -429,9 +429,11 @@ def initialize_models() -> None:
     """Mark runtime models ready after process import/bootstrap."""
     global _models_ready
     ensure_lid_model()
+    ensure_spacy_model()
     _ = (
         embedding_model,
         lang_model,
+        nlp,
         small_llm,
         turn_decision_llm,
         translation_llm,
