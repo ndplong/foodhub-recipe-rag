@@ -863,6 +863,15 @@ def modify_recipe_node(state: SystemState):
             "validation_feedback": "SYSTEM FAILURES:\n- The modification engine encountered an internal error while structuring the change. Try a simpler or more specific request.",
         }
     
+    n_ingredients = len(current_ingredients)
+    valid_modifications = []
+    for mod in mod_result.modifications:
+        if mod.old_ingredient_index is not None and not (0 <= mod.old_ingredient_index < n_ingredients):
+            print(f"--- INDEX GUARD: dropping hallucinated index {mod.old_ingredient_index} ---")
+            continue  # always drop — don't guess at reinterpreting intent
+        valid_modifications.append(mod)
+    mod_result.modifications = valid_modifications
+
     substitution_map = {}
     for mod in mod_result.modifications:
         if mod.action == "substitute" and mod.old_ingredient_index is not None:
