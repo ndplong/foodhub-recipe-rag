@@ -76,7 +76,8 @@ def suggest_recipe(
         for title in past_suggestions:
             not_condition.append(
                 qdrant_models.FieldCondition(
-                    key="Recipe Name", 
+                    # Qdrant JSON path: keys with spaces must be double-quoted
+                    key='"Recipe Name"',
                     match=qdrant_models.MatchValue(value=title)
                 )
             )
