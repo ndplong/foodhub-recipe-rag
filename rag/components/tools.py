@@ -77,7 +77,7 @@ def suggest_recipe(
             not_condition.append(
                 qdrant_models.FieldCondition(
                     # Qdrant JSON path: keys with spaces must be double-quoted
-                    key='"Recipe Name"',
+                    key='"RecipeName"',
                     match=qdrant_models.MatchValue(value=title)
                 )
             )
@@ -152,7 +152,7 @@ def suggest_recipe(
         print("No results found in first stage. Skipping reranking.")
         return []
     
-    print("\n".join([str(res["Recipe Name"]) for res in formatted_results if "Recipe Name" in res]))
+    print("\n".join([str(res["RecipeName"]) for res in formatted_results if "RecipeName" in res]))
 
     return formatted_results
 

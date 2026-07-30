@@ -70,7 +70,7 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
 
         metadata = {
             "RecipeId": int(row["id"]),
-            "Recipe Name": str(row["title"]),
+            "RecipeName": str(row["title"]),
             "estimated_servings": row.get("estimated_servings", 1),
             "visibility": "public",
             "owner_id": None,

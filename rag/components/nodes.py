@@ -122,7 +122,7 @@ def _candidates_display(candidates: list) -> str:
         return "(none)"
     lines = []
     for i, r in enumerate(candidates, start=1):
-        name = r.get("Recipe Name") or r.get("title") or "Untitled"
+        name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
         diets = r.get("dietary_restrictions") or []
         diet_str = f" | diets: {', '.join(diets)}" if diets else ""
@@ -156,7 +156,7 @@ def _resolve_candidate(candidates: list, selected):
     best = None
     best_score = 0.0
     for r in candidates:
-        name = (r.get("Recipe Name") or r.get("title") or "").strip()
+        name = (r.get("RecipeName") or r.get("title") or "").strip()
         if not name:
             continue
         name_l = name.lower()
@@ -199,7 +199,7 @@ def _criteria_notes(state: SystemState, recipes: list) -> str:
             short = []
             for r in recipes:
                 tags = r.get("dietary_restrictions") or []
-                name = r.get("Recipe Name") or "Untitled"
+                name = r.get("RecipeName") or "Untitled"
                 if tag not in tags:
                     short.append(name)
             if short:
@@ -218,7 +218,7 @@ def classify_turn_node(state: SystemState):
     print("--- NODE: CLASSIFYING TURN ---")
     phase = state.get("phase") or "gather"
     candidates = state.get("candidate_recipes") or []
-    has_bound = bool((state.get("current_recipe") or {}).get("Recipe Name")) or bool(
+    has_bound = bool((state.get("current_recipe") or {}).get("RecipeName")) or bool(
         state.get("current_recipe_ingredients")
     )
 
@@ -287,7 +287,7 @@ def companion_response_node(state: SystemState):
     action = state.get("turn_action")
     candidates = state.get("candidate_recipes") or []
     clarifying = state.get("clarifying_question") or ""
-    bound_name = (state.get("current_recipe") or {}).get("Recipe Name")
+    bound_name = (state.get("current_recipe") or {}).get("RecipeName")
     reply_language = reply_language_from_state(state)
 
     if action == "discuss":
@@ -341,7 +341,7 @@ def reorder_candidates_node(state: SystemState):
     if state.get("search_type") != "title" and len(recipes) > 1:
         options_list = []
         for i, r in enumerate(recipes):
-            name = r.get("Recipe Name", "")
+            name = r.get("RecipeName", "")
             raw_ings = r.get("ingredients", [])
             ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
             options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
@@ -397,7 +397,7 @@ def candidate_reply_node(state: SystemState):
 
     lines = []
     for i, r in enumerate(candidates, start=1):
-        name = r.get("Recipe Name") or r.get("title") or "Untitled"
+        name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
         lines.append(f"{i}. [{name}]({rid})")
     candidates_str = "\n".join(lines)
@@ -445,7 +445,7 @@ def bind_selected_recipe_node(state: SystemState):
             "phase": "await_selection" if candidates else "gather",
         }
 
-    print(f"--- BOUND RECIPE: {selected.get('Recipe Name')} ---")
+    print(f"--- BOUND RECIPE: {selected.get('RecipeName')} ---")
     others = [r for r in candidates if r is not selected and r.get("recipe_id") != selected.get("recipe_id")]
     return {
         "current_recipe": selected,
@@ -518,7 +518,7 @@ def retrieve_recipes_node(state: dict):
     updated_past_suggestions = list(past_suggestions)
     seen_titles = set(updated_past_suggestions)
     for recipe in results:
-        title = recipe.get("Recipe Name") or recipe.get("title")
+        title = recipe.get("RecipeName") or recipe.get("title")
         if title and title not in seen_titles:
             updated_past_suggestions.append(title)
             seen_titles.add(title)
@@ -543,7 +543,7 @@ def calculate_nutrition_node(state: SystemState):
 
     recipes = state.get("retrieved_recipes") or []
     bound = state.get("current_recipe") or {}
-    if bound and bound.get("Recipe Name"):
+    if bound and bound.get("RecipeName"):
         recipe = bound
     elif recipes:
         recipe = recipes[0]
@@ -736,7 +736,7 @@ def modify_recipe_node(state: SystemState):
     if not current_ingredients:
         return {"messages": [AIMessage(content="No recipe loaded to modify!")]}
 
-    recipe_name = state.get("current_recipe", {}).get("Recipe Name", "")
+    recipe_name = state.get("current_recipe", {}).get("RecipeName", "")
     requested_diet = state.get("diet")
     latest_user_request = state["messages"][-1].content if state.get("messages") else ""
 
@@ -1100,7 +1100,7 @@ def generate_response_node(state: SystemState):
         current_recipe = state.get("current_recipe")
         if current_recipe:
             recipe_context = SystemMessage(
-                content=f"[Context: The user currently has '{current_recipe.get('Recipe Name')}' loaded.]"
+                content=f"[Context: The user currently has '{current_recipe.get('RecipeName')}' loaded.]"
             )
             chat_history = [recipe_context] + chat_history
         discuss_chain = discuss_prompt | small_llm
@@ -1124,7 +1124,7 @@ def generate_response_node(state: SystemState):
             )
         return {"messages": [AIMessage(content=error_msg)], "phase": "gather"}
 
-    recipe_name = current_recipe.get("Recipe Name", "")
+    recipe_name = current_recipe.get("RecipeName", "")
     raw_directions = current_recipe.get("directions", [])
     instruction_str = "\n".join([f"{i+1}. {step}" for i, step in enumerate(raw_directions)])
 

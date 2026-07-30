@@ -88,7 +88,7 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
 
     Cover these ideas naturally:
     1) Short intro of what you found, then list EACH dish as a markdown link:
-       [Translated Recipe Name](recipe_id)
+       [Translated RecipeName](recipe_id)
        Use the recipe_id values from CANDIDATES below. Do not invent ids.
     2) Tip that they can open/tap a dish to see ingredients and steps.
     3) Invite them to say what they'd like to tweak. If CRITERIA NOTES say some criteria are unmet for some dishes, mention that honestly and invite them to pick a favorite first so you can adjust it — do NOT claim you already modified anything.

@@ -66,7 +66,7 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
 
     qdrant_payload = {
         "RecipeId": recipe_id,
-        "Recipe Name": title,
+        "RecipeName": title,
         "estimated_servings": payload.get("estimated_servings") or 1,
         "ingredients": ingredients,
         "directions": directions,

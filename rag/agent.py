@@ -46,7 +46,7 @@ def route_from_turn(state: SystemState):
     if action in ("gather_more", "discuss", "new_search"):
         return "companion_response"
     if action == "modify":
-        has_bound = bool((state.get("current_recipe") or {}).get("Recipe Name"))
+        has_bound = bool((state.get("current_recipe") or {}).get("RecipeName"))
         has_sel = bool(state.get("selected_name_or_index"))
         candidates = state.get("candidate_recipes") or []
         if has_bound or has_sel or candidates:
@@ -63,7 +63,7 @@ def route_after_bind(state: SystemState):
     mode = state.get("mode")
     action = state.get("turn_action")
     recipe = state.get("current_recipe") or {}
-    if mode == "clarify" or action == "gather_more" or not recipe.get("Recipe Name"):
+    if mode == "clarify" or action == "gather_more" or not recipe.get("RecipeName"):
         return "companion_response"
     # Always extract latest constraints, then nutrition (needed before modify)
     return "extract_constraints_bound"
