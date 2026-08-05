@@ -126,24 +126,25 @@ need_selection_prompt = ChatPromptTemplate.from_messages([
 
 extraction_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a backend constraint extraction engine. Your ONLY job is to analyze the conversation and extract search parameters.
+    You are a backend constraint extraction engine. Your ONLY job is to analyze the conversation and extract search parameters into valid JSON.
     
     CRITICAL RULES:
     1. 'search_query': Extract the core food entity. 
        - IF a named dish: Extract the exact dish name.
-       - IF an ingredient list: Extract the EXACT comma-separated list.
+       - IF an ingredient list OR a modification request (e.g., "add mushrooms"): Extract the core item.
        - Strip away conversational filler (e.g., "how to make", "I want").
        
-    2. 'search_type':
-       - Output 'title' IF the user asks for a specific, named recipe.
-       - Output 'ingredients' IF AND ONLY IF the user provides a list of raw items.
+    2. 'search_type': MUST be exactly "title" or "ingredients". 
+       - If the user asks for a specific, named recipe, output "title".
+       - If the user provides a list of items OR asks to modify an existing recipe (e.g., "add X", "swap Y for Z"), you MUST output "ingredients".
+       - NEVER output any other string.
        
     3. OPTIONAL FILTERS (beverage, diet, excluded_ingredients, macros):
-       - Extract ONLY information that is EXPLICITLY written by the user.
-       - DO NOT infer, assume, or guess. 
-       - MACRO ANCHOR: If the user mentions any numbers related to calories, protein, or carbs (e.g., "under 400 calories", "at least 30g protein", "less than 20g carbs"), you MUST extract them into target_calories, target_protein, or target_carbs. Do not ignore them.
-       - For 'beverage': NEVER output 'Beverage' for desserts, ice cream, cakes, or solid foods. If it is not a liquid drink, you MUST output null.
-       - For 'excluded_ingredients', strictly capture any food the user wants omitted (e.g., "without X", "no Y"). You MUST output a list containing BOTH the singular and plural forms, AND any common synonyms.
+       - Extract ONLY information that is EXPLICITLY written by the user. DO NOT infer, assume, or guess. 
+       - MACRO ANCHOR: If the user mentions any numbers related to calories, protein, or carbs (e.g., "under 400 calories"), you MUST extract them into target_calories, target_protein, or target_carbs. Do not ignore them.
+       - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null. Do NOT output the string "null", "None", or "N/A".
+       - For 'beverage': NEVER output 'Beverage' for solid foods or desserts.
+       - For 'excluded_ingredients': Strictly capture any food the user wants omitted, including both singular and plural forms (e.g., ["onion", "onions"]).
     
     USER PROFILE CONSTRAINTS:
     {user_profile_str}
@@ -450,6 +451,7 @@ modification_reasoning_prompt = ChatPromptTemplate.from_messages([
     RECIPE: {recipe_name}
     USER REQUEST: {user_request}
     REQUESTED DIET: {requested_diet}
+    DETECTED INTENT: {detected_intent}
     
     NUTRITION TARGETS:
     - Calories: Max {target_calories} (Currently: {current_calories})
@@ -462,41 +464,73 @@ modification_reasoning_prompt = ChatPromptTemplate.from_messages([
     DIET RULES FOR {requested_diet}:
     {diet_rules}
     
-    SYSTEM-DETECTED DIET VIOLATORS:
+    SYSTEM-DETECTED DIET VIOLATORS (PARTIAL HINT ONLY — NOT EXHAUSTIVE):
     {system_violators}
 
-    LIKELY TARGETS (Keyword Match):
+    LIKELY TARGETS (Semantic Match):
     {likely_targets_str}
 
     CRITICAL RULES:
-    1. EXHAUSTIVE AUDIT: Inspect EVERY index in the ingredient list.
-    2. NO DIET = NO VIOLATORS: If the REQUESTED DIET is "None", EVERY original ingredient is [COMPLIANT].
-    3. THE PRESERVATION MANDATE: NEVER touch, substitute, or remove a [COMPLIANT] ingredient unless the user targeted it (check LIKELY TARGETS), expressed a strong dislike/allergy for it, or it is mathematically necessary to hit a NUTRITION TARGET. 
-    4. THE ANTI-DELETION RULE: If an ingredient is a [VIOLATOR], you MUST find a SUBSTITUTE. You are strictly FORBIDDEN from using the REMOVE action on a diet violator.
-    5. THE REDUCTION RULE: If the user asks to use "less" of an item or make something "less salty/sweet", you MUST use the REDUCE action on the relevant ingredient. Do NOT use SUBSTITUTE or REMOVE unless explicitly requested. The [New Grams] MUST be mathematically lower than the current weight shown in the ingredient list.
-    6. THE NON-ZERO GRAM RULE: If you are adding or reducing an item, you MUST estimate a realistic culinary weight in grams if the user did not specify one (e.g., a "sprinkle" = 2-5g, a "splash" = 15-30g). NEVER output 0g for an ADD or REDUCE action.
+    1a. EXHAUSTIVE AUDIT: Inspect EVERY index in the ingredient list.
+    1b. NO NAME-BASED ACTIONS OR CLASSIFICATIONS: Words like "fat-free", "sugar-free", "low-fat", "light", "reduced-fat", "skim", or "diet" describe a nutritional state. They say NOTHING about whether the ingredient is animal- or plant-derived.
+    2a. NO DIET = NO VIOLATORS: If the REQUESTED DIET is "None", EVERY original ingredient is [COMPLIANT].
+    2b. THE HINT IS NOT THE ANSWER: Do not treat the SYSTEM-DETECTED DIET VIOLATORS list as complete. You must independently evaluate every ingredient's name against the DIET RULES text.
+    2c. STRICT RULE ADHERENCE: You must evaluate every ingredient STRICTLY against the provided DIET RULES text. Do NOT invent external restrictions or rely on outside knowledge.
+    3a. THE PRESERVATION MANDATE: NEVER generate actions for [COMPLIANT] ingredients UNLESS the user explicitly targeted them for removal, reduction, or swapping. Leave unmentioned compliant ingredients alone.
+    3b. NO UNSOLICITED "HEALTH" UPGRADES: Do not swap perfectly compliant ingredients for 'trendier' or 'healthier' alternatives just to fit a perceived vibe. 
+    3c. ASSUME PURITY: Do not flag naturally compliant items based on potential factory cross-contamination (e.g., oats are naturally gluten-free).
+    3d. NO LAZY PREFIXES OR OXYMORONS: Never invent ingredients by lazily adding diet prefixes to the original name. You MUST suggest a specific, real-world culinary alternative (e.g., instead of "vegan meat", output "tofu").
+    4. FLAVOR DECODING: If the user asks to reduce a flavor (e.g., 'less salty', 'less sweet'), identify the single primary ingredient responsible for that flavor and apply the REDUCE action ONLY to that ingredient. 
+
+    STRATEGY GUIDELINES:
+    1. ALREADY COMPLIANT: If the user requests a dietary change (e.g., "make this vegan") and the recipe is ALREADY compliant, your plan MUST explicitly state: "NO_ACTION_NEEDED: The recipe is already compliant." Do not suggest arbitrary changes.
+    2. REMOVE vs REDUCE: If the user explicitly asks to "remove", "leave out", "take out", or says "no [ingredient]", you must explicitly plan to REMOVE it. Do NOT plan to reduce it. Only plan to REDUCE if they explicitly ask for "less" or "lighter".
+    3. SWAPPING & BASE NOUNS: If the user asks to swap/replace an ingredient, explicitly plan to SUBSTITUTE the original ingredient. When naming the replacement, you MUST strip away all adjectives, brands, and hyphenated diet names. Use the base culinary noun ONLY (e.g., plan to substitute with "flour" instead of "gluten-free flour", or "sausage" instead of "plant-based sausage").
+    
+    COMPOUND WORD OVERRIDE: The "Likely Targets (Semantic Match)" list is generated by an AI embedding model that gets easily confused by compound words (e.g., matching "olive oil" when the user asked for "olives", or matching "brown sugar" when the user asked to remove "sugar"). You must use human logic to override the semantic hint if it is a mismatch. If the requested ingredient is truly not in the recipe, you MUST state that no action is needed.
 
     YOU MUST FOLLOW THIS STRICT 2-STEP FORMAT:
 
     STEP 1: EXHAUSTIVE INGREDIENT AUDIT
-    [0] Ingredient Name -> [COMPLIANT] or [VIOLATOR: reason]
+    For each ingredient: state its base food identity (ignoring fat/sugar/size descriptors), THEN classify.
+    [0] Ingredient Name -> Base identity: <what it fundamentally is> -> [COMPLIANT] or [VIOLATOR: reason]
     ...
 
     STEP 2: MODIFICATION PLAN
-    Translate Step 1 and user requests into actions.
-    - To use less of an existing ingredient: REDUCE [index] 'Name' -> [New Grams] (Must be lower than current weight)
-    - To completely omit something: REMOVE [index] 'Name'
-    - To swap one thing for another: SUBSTITUTE [index] 'Name' -> [Replacement Food Name]
-    - To add a new thing: ADD 'New Food Name' -> [Estimated Grams]
+    Translate Step 1 and user requests into actions. 
+    CRITICAL CHECK 1 (COMPLIANT): If you marked an ingredient [COMPLIANT] in Step 1, it MUST NOT appear in this list EXCEPT if the user specifically asked to use 'less' of it, remove it, or swap it.
+    CRITICAL CHECK 2 (VIOLATORS): If you marked an ingredient [VIOLATOR] in Step 1, you MUST use the SUBSTITUTE action. NEVER use the REMOVE action on a violator, as it will ruin the structural integrity of the dish.
+
+    AVAILABLE ACTIONS & STRICT USE CASES:
     
-    Format (USE EXACTLY THIS SYNTAX, ONE ACTION PER LINE):
-    ACTION [index] 'Name' -> [Target]
+    1. REDUCE [index] 'Name' -> [New Grams]
+        - What it does: Lowers the weight of an existing ingredient.
+        - When to use: ONLY when the user explicitly asks for "less" of something or to tone down a flavor (e.g., "less sugar"). The [New Grams] must be > 0 and lower than current.
+
+    2. REMOVE [index] 'Name'
+        - What it does: Completely deletes an ingredient from the recipe.
+        - When to use: ONLY when the user explicitly asks to completely remove a [COMPLIANT] ingredient (e.g., "no onions"). NEVER use this for [VIOLATORS].
+
+    3. SUBSTITUTE [index] 'Name' -> [Replacement Base Noun]
+        - What it does: Swaps an existing ingredient for a new one.
+        - When to use: MUST be used for ALL [VIOLATORS] AND when the user asks to "swap" or "replace" an ingredient. 
+        - Rule: The Replacement Base Noun MUST NOT contain adjectives like "gluten-free", "vegan", or "diced".
+        
+    4. ADD 'New Base Noun' -> [Grams]
+        - What it does: Introduces a completely new ingredient.
+        - When to use: ONLY when the user explicitly asks to add something new. NEVER use this in combination with REMOVE to perform a substitution.
+
+    EXAMPLES OF CORRECT SYNTAX (ONE ACTION PER LINE):
+    REDUCE [4] 'Salt' -> 2g
+    REMOVE [2] 'Onions'
+    SUBSTITUTE [6] 'dark soya sauce' -> 'tamari'
+    ADD 'parsley' -> 10g
     """),
 ])
 
 batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a professional Culinary AI Ingredient Selector. Below are MULTIPLE pending ingredient decisions for the recipe "{recipe_name}".
+    You are a professional Culinary AI Ingredient Selector evaluating database search results. Below are MULTIPLE pending ingredient decisions for the recipe "{recipe_name}".
 
     TARGET DIET: {requested_diet}
 
@@ -508,6 +542,10 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     - STRICT ESCAPE HATCH: If none of a query's options are a recognizable culinary ingredient a home cook would use, output -1 for that query.
     - Return exactly one integer per query, in the same order as the queries below.
 
+    CULINARY SAFETY GUARD:
+    - If NONE of the provided options make sense as a culinary equivalent (e.g., the user wants "tamari" and the search returns "tamarinds" or "tamales"), you MUST reject the options by setting best_index to -1. Do NOT force a match if it will ruin the dish.
+
+    For EACH selection, also estimate a realistic weight in grams for how much of that ingredient this recipe would actually use, given its role (main component vs. seasoning vs. garnish). Use the category guidance in the schema. Never output 0.
     =========================================
     {batched_queries_str}
     =========================================

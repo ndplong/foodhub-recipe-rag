@@ -191,9 +191,21 @@ class IngredientSelection(BaseModel):
     )
 
 
+class BatchSelectionItem(BaseModel):
+    query_index: int = Field(description="Which pending query (in order) this selection is for.")
+    best_index: int = Field(description="The integer best_index chosen from that query's own options list, or -1 if none are valid.")
+    estimated_grams: float = Field(
+        description=(
+            "A realistic culinary weight in grams for THIS specific ingredient's role in the recipe. "
+            "Base it on category norms: spices/seasonings ~2-5g, fresh herbs ~5-10g, "
+            "aromatics (garlic/ginger) ~5-15g, liquids/sauces ~30-100g, dairy/cheese ~20-60g, "
+            "proteins/mains ~100-150g, vegetables/fruit ~50-100g. Must be > 0."
+        )
+    )
+
 class BatchIngredientSelection(BaseModel):
-    selections: List[int] = Field(
-        description="For each pending ingredient query IN ORDER, the integer best_index chosen from its own options list. Use -1 if none of that query's options are a valid culinary ingredient."
+    selections: List[BatchSelectionItem] = Field(
+        description="One entry per pending query, in order."
     )
 
 

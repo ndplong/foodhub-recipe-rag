@@ -7,6 +7,7 @@ from .models import (
     turn_decision_llm,
     intent_llm_base,
     nlp,
+    embedding_model
 )
 from .state import (
     SystemState,
@@ -14,6 +15,7 @@ from .state import (
     RecipeSelection,
     SingleModification,
     RecipeModifications,
+    BatchSelectionItem,
     BatchIngredientSelection,
     RecipeSteps,
 )
@@ -50,6 +52,8 @@ from .language import (
 )
 import re
 from difflib import SequenceMatcher
+import numpy as np
+import fractions
 
 DIET_RULES_MAP = {
     "Vegan": "- Compliant: Plant-based foods, fruits, vegetables, grains, legumes, nuts, seeds, mushrooms, vegetable oils, water, dry spices.\n- VIOLATIONS: Animal meats, poultry, fish, seafood, dairy (milk, butter, cheese, cream, yogurt), eggs, honey, gelatin, lard.",
@@ -86,35 +90,109 @@ REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cu
 
 SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", "yeast", "spice", "extract"]
 
-def find_likely_target_indices(user_request: str, current_ingredients: list) -> list[int]:
-    """Deterministic keyword pre-match using spaCy lemmatization."""
-    request_lower = user_request.lower()
+def strip_quantity(display_str: str) -> str:
+    """Strips leading numbers, fractions, and common culinary units from the original string."""
+    pattern = r'^[\d\s\/\.\-]+(?:cups?|tbsp|tsp|oz|ounces?|grams?|g|slices?|lbs?|pounds?|pieces?|medium|large|small)?\s+'
+    return re.sub(pattern, '', display_str, flags=re.IGNORECASE).capitalize()
+
+def find_likely_target_indices(user_request: str, current_ingredients: list, threshold: float = 0.65) -> list[int]:
+    """Semantic match using spaCy noun extraction + BGE-M3 embeddings."""
+    if not user_request or not current_ingredients:
+        return []
+
+    # 1. Use spaCy to strip conversational filler and extract ONLY the nouns
+    req_doc = nlp(user_request.lower())
+    extracted_nouns = []
     
-    # 1. Lemmatize the user's request, filtering out noise
-    req_doc = nlp(request_lower)
-    req_lemmas = {
-        token.lemma_ for token in req_doc 
-        if token.is_alpha 
-        and len(token.text) > 2
-        and token.lemma_ not in GENERIC_INGREDIENT_WORDS 
-        and token.lemma_ not in REMOVAL_SIGNAL_WORDS 
-        and token.lemma_ not in REDUCTION_SIGNAL_WORDS
-        and token.text not in GENERIC_INGREDIENT_WORDS
-    }
+    for token in req_doc:
+        # Keep only meaningful nouns, ignoring verbs, stop words, and signal words
+        if token.pos_ in ("NOUN", "PROPN") and token.is_alpha:
+            if token.lemma_ not in GENERIC_INGREDIENT_WORDS and token.lemma_ not in REMOVAL_SIGNAL_WORDS and token.lemma_ not in REDUCTION_SIGNAL_WORDS:
+                extracted_nouns.append(token.text)
+                
+    # If we couldn't isolate a noun, fall back to the raw request
+    clean_target = " ".join(extracted_nouns) if extracted_nouns else user_request.lower()
+
+    # 2. Embed the CLEAN target ingredient
+    req_encoded = embedding_model.encode([clean_target], return_dense=True, return_sparse=False, return_colbert_vecs=False)
+    req_vec = req_encoded['dense_vecs'][0]
+    req_norm = np.linalg.norm(req_vec)
     
+    if req_norm == 0:
+        return []
+
     matches = []
+    
+    # 3. Compare the clean target against each recipe ingredient
     for idx, ing in enumerate(current_ingredients):
-        name = (ing.get("display_string") or ing.get("natural_name") or ing.get("name") or "").lower()
+        name = (ing.get("display_string") or ing.get("natural_name") or ing.get("name") or "").strip()
+        if not name:
+            continue
+            
+        ing_encoded = embedding_model.encode([name], return_dense=True, return_sparse=False, return_colbert_vecs=False)
+        ing_vec = ing_encoded['dense_vecs'][0]
+        ing_norm = np.linalg.norm(ing_vec)
         
-        # 2. Lemmatize the ingredient name from the database
-        ing_doc = nlp(name)
-        ing_lemmas = {token.lemma_ for token in ing_doc if token.is_alpha}
+        if ing_norm == 0:
+            continue
+            
+        # Calculate Cosine Similarity
+        similarity = np.dot(req_vec, ing_vec) / (req_norm * ing_norm)
         
-        # 3. Set Intersection: If any core lemma overlaps, we have a safe match
-        if req_lemmas.intersection(ing_lemmas):
+        # 4. Keep if it passes the semantic threshold
+        if similarity >= threshold:
             matches.append(idx)
             
     return matches
+
+def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
+    """Converts raw grams back into human-readable culinary units."""
+    conversions = metadata.get("unit_conversions", {})
+    
+    # Fallback to grams if we don't have conversion data
+    if not conversions:
+        return f"{name} ({round(grams, 1)}g)"
+        
+    category = conversions.get("category", "")
+    
+    # 1. Produce/Items measured in whole pieces
+    if category in ["produce_small", "piece", "produce_medium", "produce_large"] and "piece" in conversions:
+        count = round(grams / conversions["piece"])
+        if count > 0:
+            return f"{count} {name}"
+            
+    # 2. Liquids and Powders measured in cups
+    if "cup" in conversions:
+        cups = grams / conversions["cup"]
+        if cups >= 0.125: # At least 2 tablespoons (1/8 cup)
+            frac = fractions.Fraction(cups).limit_denominator(8)
+            whole = frac.numerator // frac.denominator
+            rem = frac.numerator % frac.denominator
+            
+            if whole > 0 and rem > 0:
+                amount_str = f"{whole} {rem}/{frac.denominator}"
+            elif rem > 0:
+                amount_str = f"{rem}/{frac.denominator}"
+            else:
+                amount_str = f"{whole}"
+                
+            # Pluralize cup if needed
+            cup_word = "cups" if whole > 1 or (whole == 1 and rem > 0) else "cup"
+            return f"{amount_str} {cup_word} {name}"
+            
+    # 3. Spices measured in teaspoons (less than 3 tsp)
+    if category in ["spice", "herb", "powder"] and "cup" in conversions:
+        tsp_weight = conversions["cup"] / 48 # 48 tsp in a cup
+        tsps = round((grams / tsp_weight) * 4) / 4 # Round to nearest quarter tsp
+        if 0 < tsps < 3: 
+            frac = fractions.Fraction(tsps).limit_denominator(4)
+            whole = frac.numerator // frac.denominator
+            rem = frac.numerator % frac.denominator
+            amount_str = f"{whole} {rem}/{frac.denominator}" if whole > 0 and rem > 0 else (f"{rem}/{frac.denominator}" if rem > 0 else f"{whole}")
+            return f"{amount_str} tsp {name}"
+
+    # Fallback
+    return f"{name} ({round(grams, 1)}g)"
 
 
 def _candidates_display(candidates: list) -> str:
@@ -774,9 +852,10 @@ def modify_recipe_node(state: SystemState):
             for idx, ing in enumerate(current_ingredients):
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
                 name_lower = (ing.get("name") or "").lower()
+                
                 is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
                 if required_tag not in tags and not is_safe_fundamental:
-                    known_violators.append(f"[{idx}] {ing.get('display_string') or ing.get('natural_name') or ing.get('name')}")
+                    known_violators.append(f"[{idx}] {ing.get('natural_name', ing.get('name'))}")
                     violator_indices.add(idx)
 
         violators_str = "\n".join(known_violators) if known_violators else "None explicitly detected by the database."
@@ -788,12 +867,24 @@ def modify_recipe_node(state: SystemState):
         "- No strict standard dietary restrictions specified. Base adjustments purely on the user request."
     )
 
+    request_lower_for_intent = latest_user_request.lower()
+    _wants_reduction = any(w in request_lower_for_intent for w in REDUCTION_SIGNAL_WORDS)
+    _wants_removal = any(w in request_lower_for_intent for w in REMOVAL_SIGNAL_WORDS)
+    if _wants_reduction and not _wants_removal:
+        detected_intent = "REDUCTION"
+    elif _wants_removal and not _wants_reduction:
+        detected_intent = "REMOVAL"
+    else:
+        detected_intent = "AMBIGUOUS — infer from context"
+
+
     try:
         reasoning_chain = modification_reasoning_prompt | intent_llm_base
         reasoning_result = reasoning_chain.invoke({
             "recipe_name": recipe_name,
             "ingredient_list_str": ingredient_list_str,
             "user_request": latest_user_request,
+            "detected_intent": detected_intent,
             "requested_diet": requested_diet,
             "diet_rules": active_diet_rules,
             "system_violators": violators_str,
@@ -881,21 +972,6 @@ def modify_recipe_node(state: SystemState):
                 "new": mod.new_ingredient_query,
             }
 
-    # --- ACTION-CONSISTENCY GUARD: preserve reduction intent ---
-    request_lower = latest_user_request.lower()
-    user_wants_reduction = any(w in request_lower for w in REDUCTION_SIGNAL_WORDS)
-    user_wants_removal = any(w in request_lower for w in REMOVAL_SIGNAL_WORDS)
-
-    if user_wants_reduction and not user_wants_removal:
-        for mod in mod_result.modifications:
-            if mod.action in ("remove", "substitute"):
-                print(f"--- ACTION GUARD: overriding '{mod.action}' -> 'reduce' for index {mod.old_ingredient_index} ---")
-                if mod.action == "substitute":
-                    substitution_map.pop(str(mod.old_ingredient_index), None)
-                    mod.new_ingredient_query = None
-                mod.action = "reduce"
-                mod.estimated_grams = 0
-
     updated_ingredients = []
     applied_mods = []
     removed_raw_phrases = []
@@ -918,7 +994,7 @@ def modify_recipe_node(state: SystemState):
         print(f"--- SAFETY NET: model missed violator '{ing_name}' at index {v_idx}, searching for substitute ---")
 
         sub_results = search_ingredient_substitute.invoke({
-            "query": f"{requested_diet}-compliant alternative to {ing_name}",
+            "query": ing_name,
             "diet": requested_diet,
             "k": 3,
         })
@@ -956,6 +1032,7 @@ def modify_recipe_node(state: SystemState):
                 continue
                 
             elif mod.action == "reduce":
+                mod.new_ingredient_query = None
                 original_weight = ing["weight_grams"]
                 proposed_weight = float(mod.estimated_grams) if mod.estimated_grams > 0 else round(original_weight * 0.5, 1)
                 new_weight = min(proposed_weight, original_weight * 0.95)  # enforce an actual reduction, minimum 5%
@@ -1021,17 +1098,25 @@ def modify_recipe_node(state: SystemState):
         selections = batch_result.selections
 
         while len(selections) < len(pending):
-            selections.append(-1)
+            selections.append(BatchSelectionItem(query_index=len(selections), best_index=-1, estimated_grams=0.0))
 
-        for p, sel_idx in zip(pending, selections):
+        for p, sel_item in zip(pending, selections):
             mod = p["mod"]
             valid_results = p["valid_results"]
+            sel_idx = sel_item.best_index
             if sel_idx == -1 or not (0 <= sel_idx < len(valid_results)):
                 print(f"--- SELECTOR ESCAPE: '{mod.new_ingredient_query}' — batched selector rejected all options. ---")
                 failed_searches.append(mod.new_ingredient_query)
                 continue
 
             new_item = valid_results[sel_idx]
+
+            # --- WEIGHT: use the selection-time estimate (knows the real matched ingredient), ---
+            final_grams = sel_item.estimated_grams
+            if final_grams is None or final_grams <= 0:
+                print(f"--- WEIGHT GUARD: selector returned {final_grams}g for '{mod.new_ingredient_query}', forcing 5g floor ---")
+                final_grams = 5.0
+            mod.estimated_grams = final_grams
 
             if mod.action == "substitute":
                 if mod.old_ingredient_index is not None and 0 <= mod.old_ingredient_index < len(current_ingredients):
@@ -1162,14 +1247,27 @@ def generate_response_node(state: SystemState):
         current_ingredients = state.get("current_recipe_ingredients", [])
         applied_mods = state.get("applied_modifications", [])
         applied_mods_str = "\n".join(applied_mods) if applied_mods else "No structural ingredient changes applied."
+        updated_nutrition = state.get("total_nutrition", {}).get("per_serving", {})
+
+        nutri_lines = []
+        for key, val in updated_nutrition.items():
+            nutri_lines.append(f"- {key}: {round(val, 2)}")
+        full_nutrition_context = "\n".join(nutri_lines)
 
         updated_db_ingredients_list = []
         for ing in current_ingredients:
-            if ing.get("is_new_ingredient") or ing.get("manually_reduced"):
-                name = ing.get("natural_name", ing.get("name"))
-                updated_db_ingredients_list.append(f"- {name} ({ing['weight_grams']}g)")
+            if ing.get("is_new_ingredient"):
+                name = ing.get('natural_name', ing.get('name'))
+                meta = ing.get('base_metadata', {}) 
+                formatted_string = format_culinary_amount(name, ing['weight_grams'], meta)
+                updated_db_ingredients_list.append(f"- {formatted_string}")
+            elif ing.get("manually_reduced"):
+                original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
+                clean_display = strip_quantity(original_display)
+                formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
+                updated_db_ingredients_list.append(f"- {formatted_new_amount} (Reduced)")
             else:
-                display = ing.get("display_string", ing.get("natural_name", ing.get("name")))
+                display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
         final_user_ingredients = "\n".join(updated_db_ingredients_list)
 
@@ -1408,57 +1506,37 @@ def validate_recipe_node(state: SystemState):
     failed_searches = state.get("failed_searches", [])
     if failed_searches:
         missing_items = ", ".join(failed_searches)
-        deterministic_errors.append(f"The database lacks ingredients for: [{missing_items}]. Try broader search terms.")
+        deterministic_errors.append(f"I couldn't find good matches in my pantry for: {missing_items}.")
 
-    # 2. Check Macro Tolerances (15%)
+   # 2. Check Macro Tolerances
     tolerance = 0.15
     if target_cal:
         curr_cal = nutri.get("Calories (kcal)", 0)
         if curr_cal > target_cal * (1 + tolerance):
-            deterministic_errors.append(f"Calories ({curr_cal}) exceeded maximum target ({target_cal}).")
+            deterministic_errors.append(f"I couldn't get the calories low enough (it's currently at {curr_cal} kcal).")
             
     if target_pro:
         curr_pro = nutri.get("Protein (g)", 0)
-        if curr_pro < target_pro * (1 - tolerance):
-            deterministic_errors.append(f"Protein ({curr_pro}g) is below minimum target ({target_pro}g).")
+        if curr_pro < target_pro * (1 - tolerance): 
+            deterministic_errors.append(f"I couldn't get the protein high enough (it's currently at {curr_pro}g).")
 
     if target_carbs:
         curr_carbs = nutri.get("Carbohydrates (g)", 0)
         if curr_carbs > target_carbs * (1 + tolerance):
-            deterministic_errors.append(f"Carbohydrates ({curr_carbs}g) exceeded target ({target_carbs}g).")
+            deterministic_errors.append(f"I couldn't get the carbs low enough (it's currently at {curr_carbs}g).")
 
-    # 3. Check Dietary Tags
+    # 3. Dietary & Target checks
     if active_diet and active_diet != "None":
         required_tag = DIET_TAG_MAP.get(active_diet)
         if required_tag:
             for ing in current_ingredients:
                 tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                name_lower = (ing.get("name") or "").lower()
-                is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
-                if required_tag not in tags and not is_safe_fundamental:
-                    deterministic_errors.append(f"'{ing.get('name')}' violates the {active_diet} diet.")
+                if required_tag not in tags and "Water" not in ing.get("name"):
+                    deterministic_errors.append(f"I couldn't successfully replace the '{ing.get('name')}' to make it {active_diet}.")
 
-    # 4. Check that a named removal/reduction target was actually acted on.
-    latest_user_request = state["messages"][-1].content if state.get("messages") else ""
-    request_lower = latest_user_request.lower()
-    user_wants_removal = any(word in request_lower for word in REMOVAL_SIGNAL_WORDS)
-    user_wants_reduction = any(word in request_lower for word in REDUCTION_SIGNAL_WORDS)
-
-    if user_wants_removal or user_wants_reduction:
-        for idx in find_likely_target_indices(latest_user_request, current_ingredients):
-            ing = current_ingredients[idx]
-            ing_name = ing.get("display_string") or ing.get("natural_name") or ing.get("name")
-            if user_wants_removal:
-                deterministic_errors.append(
-                    f"The user asked to remove '{ing_name}' but it is still in the recipe."
-                )
-            elif user_wants_reduction and not ing.get("manually_reduced"):
-                deterministic_errors.append(
-                    f"The user asked to reduce '{ing_name}' but its amount was not changed."
-                )
-
+    # Format the final string so the LLM knows how to apologize gracefully
     if deterministic_errors:
-        combined_feedback = "SYSTEM FAILURES:\n- " + "\n- ".join(deterministic_errors)
+        combined_feedback = "Politely apologize to the user and explain that you couldn't fulfill their request. Reasons: " + " ".join(deterministic_errors)
         print(f"--- VALIDATION STATUS: FAIL ---")
         print(f"--- FEEDBACK: {combined_feedback} ---")
         return {

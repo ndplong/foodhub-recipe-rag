@@ -369,8 +369,8 @@ def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = Non
         requests.append(
             qdrant_models.QueryRequest(
                 prefetch=[
-                    qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, filter=query_filter, score_threshold=0.30),
-                    qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, filter=query_filter, score_threshold=0.10),
+                    qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, filter=query_filter),
+                    qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, filter=query_filter),
                 ],
                 query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
                 limit=k,
