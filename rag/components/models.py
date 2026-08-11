@@ -170,6 +170,18 @@ def prefer_primary_llm(*, force: bool = False) -> dict[str, str]:
 
     return llm_status()
 
+def _suppress_thinking_fallback(messages: list) -> list:
+    """vllm-metal ignores chat_template_kwargs.enable_thinking on guided requests;
+    force /no_think in-band on the last human turn when running on Mac fallback."""
+    if _active_source != "fallback" or not messages:
+        return messages
+    from langchain_core.messages import HumanMessage
+
+    last = messages[-1]
+    if isinstance(last, HumanMessage) and isinstance(last.content, str):
+        patched = HumanMessage(content=f"{last.content}\n/no_think")
+        return messages[:-1] + [patched]
+    return messages
 
 def _is_transport_error(exc: BaseException) -> bool:
     if isinstance(
@@ -291,6 +303,9 @@ class FailoverStructured(Runnable):
         return RuntimeError(f"Structured output failed for {schema_name}: {exc}")
 
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        print(f"---> DEBUG input type={type(input)!r} input={input!r}", flush=True)
+        if isinstance(input, list):
+            input = _suppress_thinking_fallback(input)
         try:
             return self._bound().invoke(input, config=config, **kwargs)
         except Exception as exc:
@@ -305,6 +320,9 @@ class FailoverStructured(Runnable):
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
     ) -> Any:
+        print(f"---> DEBUG input type={type(input)!r} input={input!r}", flush=True)
+        if isinstance(input, list):
+            input = _suppress_thinking_fallback(input)
         try:
             return await self._bound().ainvoke(input, config=config, **kwargs)
         except Exception as exc:
@@ -339,6 +357,8 @@ class FailoverChatModel(Runnable):
         return FailoverStructured(self, schema, **kwargs)
 
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        if isinstance(input, list):
+            input = _suppress_thinking_fallback(input)
         try:
             return self._llm.invoke(input, config=config, **kwargs)
         except Exception as exc:
@@ -350,6 +370,8 @@ class FailoverChatModel(Runnable):
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
     ) -> Any:
+        if isinstance(input, list):
+            input = _suppress_thinking_fallback(input)
         try:
             return await self._llm.ainvoke(input, config=config, **kwargs)
         except Exception as exc:
