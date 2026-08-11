@@ -45,6 +45,7 @@ _CHAT_TEMPLATE_KWARGS = {"enable_thinking": ENABLE_THINKING}
 _OPENAI_EXTRA_BODY = {
     "chat_template_kwargs": _CHAT_TEMPLATE_KWARGS,
     "enable_thinking": ENABLE_THINKING,
+    "guided_decoding_backend": "xgrammar",
 }
 
 

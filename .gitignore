@@ -11,3 +11,5 @@ lid.176.ftz
 *.partial
 .venv-embed-mac/
 .run/
+test/*
+.gitignore
