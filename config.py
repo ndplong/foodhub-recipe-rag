@@ -17,6 +17,8 @@ RECIPES_CSV = Path(os.getenv("RECIPES_CSV", str(DATA_ROOT / "recipes.csv")))
 INGREDIENTS_CSV = Path(
     os.getenv("INGREDIENTS_CSV", str(DATA_ROOT / "ingredients.csv"))
 )
+ID_MAP_FILE = Path(os.getenv("ID_MAP_FILE", str(DATA_ROOT / "ner_to_id_cache.json")))
+REGISTRY_FILE = Path(os.getenv("REGISTRY_FILE", str(DATA_ROOT / "unit_cache.json")))
 
 QDRANT_URL = os.getenv("QDRANT_URL", "http://qdrant:6333")
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "Qwen/Qwen3-4B-AWQ")
