@@ -8,7 +8,6 @@ from .models import (
 )
 from config import INGREDIENT_COLLECTION_NAME, RECIPE_COLLECTION_NAME
 from .state import STRICT_DIETS
-from rag.recipe_sync import visibility_filter
 
 def parse_quantity(quantity_str: str) -> float:
     """Converts recipe strings like '1 1/2' or '1/4' into floats."""
@@ -28,7 +27,6 @@ def suggest_recipe(
     diet: Optional[STRICT_DIETS] = None,
     excluded_ingredients: Optional[List[str]] = None,
     past_suggestions: Optional[List[str]] = None,
-    user_id: Optional[int] = None,
     k: int = 10
 ):
     """
@@ -76,20 +74,15 @@ def suggest_recipe(
         for title in past_suggestions:
             not_condition.append(
                 qdrant_models.FieldCondition(
-                    # Qdrant JSON path: keys with spaces must be double-quoted
-                    key='"RecipeName"',
+                    key="RecipeName", 
                     match=qdrant_models.MatchValue(value=title)
                 )
             )
 
-    vis_filter = visibility_filter(user_id)
-    if must_conditions or not_condition:
-        qdrant_filter = qdrant_models.Filter(
-            must=[vis_filter, *must_conditions] if must_conditions else [vis_filter],
-            must_not=not_condition if not_condition else None,
-        )
-    else:
-        qdrant_filter = vis_filter
+    qdrant_filter = qdrant_models.Filter(
+        must=must_conditions if must_conditions else None,
+        must_not=not_condition if not_condition else None
+    )
     
     search_params = qdrant_models.SearchParams(
         hnsw_ef=256,
@@ -142,7 +135,6 @@ def suggest_recipe(
         p = point.payload
         formatted_results.append({
             **p,
-            "recipe_id": str(point.id),
             "servings": p.get("estimated_servings", 1),
             "content": p.get("page_content", ""),
             "relevance_score": point.score
@@ -313,8 +305,8 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         prefetch=[
-            qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2, score_threshold=0.30),
-            qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2, score_threshold=0.10),
+            qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2),
+            qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2),
         ],
         query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
         query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
@@ -333,7 +325,12 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
     return formatted_results
 
 @tool
-def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = None, k: int = 7):
+def search_ingredient_hybrid_batch(
+    queries: List[str],
+    diet: Optional[str] = None,
+    k: int = 7,
+    exclude_ids: Optional[List[Optional[int]]] = None,
+):
     """
     Batched version of search_ingredient_hybrid. Accepts multiple ingredient queries at once,
     encodes them in a single embedding call, and issues one Qdrant round-trip for all of them
@@ -346,15 +343,18 @@ def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = Non
 
     print(f"--- TOOL CALLED: search_ingredient_hybrid_batch | {len(queries)} queries ---")
 
-    must_conditions = []
+    if exclude_ids is not None and len(exclude_ids) != len(queries):
+        print("--- WARNING: exclude_ids length mismatch, ignoring exclusions for this call ---")
+        exclude_ids = None
+
+    must_conditions_base = []
     if diet and diet != "None":
-        must_conditions.append(
+        must_conditions_base.append(
             qdrant_models.FieldCondition(
                 key="dietary_tags",
                 match=qdrant_models.MatchValue(value=diet)
             )
         )
-    query_filter = qdrant_models.Filter(must=must_conditions) if must_conditions else None
 
     encoded = embedding_model.encode(queries, return_dense=True, return_sparse=True, return_colbert_vecs=False)
 
@@ -366,6 +366,22 @@ def search_ingredient_hybrid_batch(queries: List[str], diet: Optional[str] = Non
             indices=[int(idx) for idx in sparse_weights.keys()],
             values=[float(val) for val in sparse_weights.values()]
         )
+
+        must_not_conditions = []
+        exclude_id = exclude_ids[i] if exclude_ids else None
+        if exclude_id is not None:
+            must_not_conditions.append(
+                qdrant_models.FieldCondition(
+                    key="ID",
+                    match=qdrant_models.MatchValue(value=exclude_id)
+                )
+            )
+
+        query_filter = qdrant_models.Filter(
+            must=must_conditions_base if must_conditions_base else None,
+            must_not=must_not_conditions if must_not_conditions else None,
+        )
+
         requests.append(
             qdrant_models.QueryRequest(
                 prefetch=[

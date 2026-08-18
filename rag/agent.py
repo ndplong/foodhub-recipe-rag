@@ -11,6 +11,9 @@ from rag.components.nodes import (
     scale_servings_node,
     scale_macros_node,
     modify_recipe_node,
+    propose_modifications_node,
+    modification_options_reply_node,
+    apply_modification_node,
     generate_response_node,
     summarize_memory_node,
     translate_to_english_node,
@@ -34,7 +37,10 @@ workflow.add_node("bind_recipe", bind_selected_recipe_node)
 workflow.add_node("nutrition_engine", calculate_nutrition_node)
 workflow.add_node("scale_servings", scale_servings_node)
 workflow.add_node("scale_macros", scale_macros_node)
-workflow.add_node("modification_engine", modify_recipe_node)
+workflow.add_node("propose_modifications", propose_modifications_node)
+workflow.add_node("modification_options_reply", modification_options_reply_node)
+workflow.add_node("apply_modification", apply_modification_node)
+# workflow.add_node("modification_engine", modify_recipe_node)
 workflow.add_node("validate_recipe", validate_recipe_node)
 workflow.add_node("response_generator", generate_response_node)
 workflow.add_node("user_translation", translate_to_user_lang_node)
@@ -56,6 +62,8 @@ def route_from_turn(state: SystemState):
         return "bind_recipe"
     if action == "run_basic_rag":
         return "extract_constraints"
+    if action == "select_modification":
+        return "apply_modification"
     return "companion_response"
 
 
@@ -72,18 +80,15 @@ def route_after_bind(state: SystemState):
 def route_after_bound_extract(state: SystemState):
     """After binding a recipe and extracting constraints."""
     if state.get("mode") == "modify" and state.get("current_recipe_ingredients"):
-        return "modification_engine"
+        return "propose_modifications"
     return "nutrition_engine"
 
 
 def route_after_servings(state: SystemState):
     if not state.get("current_recipe"):
         return "scale_macros"
-
-    # Companion rule: never auto-modify on detail / selection path
     if state.get("mode") == "modify":
-        return "modification_engine"
-
+        return "propose_modifications"
     print("--- ROUTER: detail/select path — skip auto-modify, scale macros ---")
     return "scale_macros"
 
@@ -93,6 +98,23 @@ def route_after_macros(state: SystemState):
         return "validate_recipe"
     return "response_generator"
 
+def route_after_apply(state: SystemState):
+    """
+    If pending_modification_options is still populated, it means the user's
+    selection was ambiguous — route back through the options-reply node
+    (not conversation_summarizer directly) so it's a real, traceable graph step.
+    """
+    if state.get("pending_modification_options"):
+        return "modification_options_reply"
+    return "scale_macros"
+
+def route_after_propose(state: SystemState):
+    if state.get("propose_failed"):
+        return "failed"
+    options = state.get("pending_modification_options") or []
+    if len(options) == 1:
+        return "apply_modification"
+    return "modification_options_reply"
 
 # --- GRAPH EDGES ---
 
@@ -105,6 +127,7 @@ workflow.add_conditional_edges(
         "companion_response": "companion_response",
         "extract_constraints": "extract_constraints",
         "bind_recipe": "bind_recipe",
+        "apply_modification": "apply_modification",
     },
 )
 
@@ -133,7 +156,7 @@ workflow.add_conditional_edges(
     "extract_constraints_bound",
     route_after_bound_extract,
     {
-        "modification_engine": "modification_engine",
+        "propose_modifications": "propose_modifications",
         "nutrition_engine": "nutrition_engine",
     },
 )
@@ -144,12 +167,12 @@ workflow.add_conditional_edges(
     "scale_servings",
     route_after_servings,
     {
-        "modification_engine": "modification_engine",
+        "propose_modifications": "propose_modifications",
         "scale_macros": "scale_macros",
     },
 )
 
-workflow.add_edge("modification_engine", "scale_macros")
+# workflow.add_edge("modification_engine", "scale_macros")
 
 workflow.add_conditional_edges(
     "scale_macros",
@@ -157,6 +180,27 @@ workflow.add_conditional_edges(
     {
         "validate_recipe": "validate_recipe",
         "response_generator": "response_generator",
+    },
+)
+
+workflow.add_conditional_edges(
+    "propose_modifications",
+    route_after_propose,
+    {
+        "apply_modification": "apply_modification",
+        "modification_options_reply": "modification_options_reply",
+        "failed": "response_generator",
+    },
+)
+
+workflow.add_edge("modification_options_reply", "conversation_summarizer")
+
+workflow.add_conditional_edges(
+    "apply_modification",
+    route_after_apply,
+    {
+        "modification_options_reply": "modification_options_reply",
+        "scale_macros": "scale_macros",
     },
 )
 

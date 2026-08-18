@@ -22,8 +22,19 @@ TurnActionLiteral = Literal[
     "modify",
     "discuss",
     "new_search",
+    "select_modification",
 ]
 
+# Subset the LLM is actually allowed to choose from — "select_modification" is a
+# deterministic-only transition set by classify_turn_node's code path, never by the model.
+LLMTurnActionLiteral = Literal[
+    "gather_more",
+    "run_basic_rag",
+    "select_recipe",
+    "modify",
+    "discuss",
+    "new_search",
+]
 
 class SystemState(MessagesState):
     user_language: Optional[str]
@@ -59,12 +70,17 @@ class SystemState(MessagesState):
     pending_criteria_notes: Optional[str]
     turn_action: Optional[str]
     selected_name_or_index: Optional[str]
-
+    pending_modification_options: Optional[List[dict]]
+    modification_context: Optional[Dict[str, Any]]
+    propose_failed: Optional[bool]
+    proposed_modification_options: Optional[List[dict]] # For testing
+    dropped_modification_options: Optional[List[dict]] # For testing
+    resolved_modification_diet: Optional[str]  # For testing
 
 class TurnDecision(BaseModel):
     """Companion turn classifier — decides the next phase action."""
 
-    action: TurnActionLiteral = Field(
+    action: LLMTurnActionLiteral = Field(
         description=(
             "gather_more: still collecting info before search. "
             "run_basic_rag: enough info to search for recipe candidates. "
@@ -95,10 +111,6 @@ class TurnDecision(BaseModel):
         ),
     )
 
-
-
-
-
 class RecipeConstraints(BaseModel):
     search_query: str = Field(
         description="The core food entity. IF a named dish: extract the exact dish name. IF an ingredient list: extract the EXACT comma-separated list of ingredients. Do NOT summarize into generic terms."
@@ -118,7 +130,13 @@ class RecipeConstraints(BaseModel):
     )
     diet: Optional[STRICT_DIETS] = Field(
         default=None,
-        description="Must be EXACTLY one of the allowed strict diets if explicitly demanded by the user. NO INFERENCE. Otherwise, null.",
+        description=(
+            "Must be EXACTLY one of the allowed strict diets, and ONLY if the user explicitly names a diet "
+            "or dietary restriction (e.g. 'make it vegan', 'gluten free version', 'I'm dairy free'). "
+            "NEVER infer a diet from the ingredient being discussed — a request to reduce, remove, or swap a "
+            "dairy/meat/gluten ingredient (e.g. 'less mayonnaise', 'reduce the milk', 'remove the bacon') is "
+            "NOT a diet request unless the user separately states the diet. Otherwise, null."
+        ),
     )
     excluded_ingredients: List[str] = Field(
         default_factory=list,
@@ -145,12 +163,10 @@ class RecipeConstraints(BaseModel):
         description="The number of people the user wants to feed or the desired serving size. Otherwise null.",
     )
 
-
 class RecipeSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most appropriate recipe from the retrieved list."
     )
-
 
 class SingleModification(BaseModel):
     action: Literal["add", "remove", "substitute", "reduce"] = Field(
@@ -178,18 +194,46 @@ class SingleModification(BaseModel):
         description="Calculate the required weight of the NEW ingredient. Do NOT just copy the old weight blindly. (e.g., If replacing 100g of sugar with liquid stevia, the new weight should be much lower. If replacing 50g of fresh herbs with dried herbs, divide by 3). For 'remove', put 0."
     )
 
+class ModificationStrategy(BaseModel):
+    label: str = Field(
+        description="Short name for this approach (max ~6 words), e.g. 'Swap butter for olive oil' or 'Remove butter entirely'."
+    )
+    rationale: str = Field(
+        description="One short sentence explaining why this approach fits the user's request, diet, and macro targets."
+    )
+    modifications: List[SingleModification] = Field(
+        description="The concrete ingredient-level changes for this approach."
+    )
+
+class ModificationStrategyOptions(BaseModel):
+    options: List[ModificationStrategy] = Field(
+        description=(
+            "1-3 approaches to fulfill the user's modification request. Return EXACTLY 1 option when the "
+            "request has only one sensible interpretation — a plain removal, a plain reduction, or a "
+            "fully-specified substitute (e.g. 'swap butter for olive oil'). Return 2-3 DISTINCT options "
+            "only when there's a genuine fork in approach (e.g. a diet conversion or macro target can "
+            "often be hit multiple structurally different ways). When you do return more than one, they "
+            "must differ meaningfully in action, not just in which replacement ingredient is picked."
+        )
+    )
+
+class ModificationCoherenceCheck(BaseModel):
+    is_coherent: bool = Field(
+        description="True if this approach is culinarily sensible and does not conflict with the diet or macro targets."
+    )
+    issue: Optional[str] = Field(
+        default=None, description="If not coherent, a short explanation of the problem. Null if coherent."
+    )
 
 class RecipeModifications(BaseModel):
     modifications: List[SingleModification] = Field(
         description="A list of all ingredient modifications requested by the user or required to hit macro targets."
     )
 
-
 class IngredientSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most logical ingredient for a cooking recipe. Pick raw/whole ingredients over processed ones if applicable."
     )
-
 
 class BatchSelectionItem(BaseModel):
     query_index: int = Field(description="Which pending query (in order) this selection is for.")
@@ -207,8 +251,6 @@ class BatchIngredientSelection(BaseModel):
     selections: List[BatchSelectionItem] = Field(
         description="One entry per pending query, in order."
     )
-
-
 class RecipeSteps(BaseModel):
     acknowledgment: str = Field(
         description="A friendly, empathetic opening paragraph explaining WHAT was changed and explicitly acknowledging WHY (e.g., mentioning the user's allergy, diet, or macro goal). Do not use bullet points."

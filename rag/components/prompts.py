@@ -23,11 +23,26 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     - discuss: general cooking chat with no search or edit.
     - new_search: user wants a different set of recipes / abandon current shortlist.
 
+    OVERRIDE RULE (applies regardless of phase or phase hints below): if HAS BOUND RECIPE is True and the
+    message asks for ANY change to that recipe — a diet ("vegan", "gluten free", "dairy free", etc.), a
+    macro target, an ingredient swap, an addition, a removal, or a "less/more of X" request — action MUST
+    be modify. This overrides every phase hint below. Never answer a bound-recipe change request with
+    gather_more or discuss.
+
     PHASE HINTS:
-    - phase=gather: prefer gather_more until ready, then run_basic_rag. Never select_recipe/modify without candidates.
+    - phase=gather: if the user names a specific dish OR gives ingredients OR states a clear meal request,
+      that IS enough — action=run_basic_rag, ready_for_rag=true. Only use gather_more when the message is
+      vague with no dish name, no ingredients, and no clear intent (e.g. "I'm hungry", "help me cook").
+      Do NOT wait for dietary/macro details before searching — those can be applied as filters later.
+      Never select_recipe/modify without candidates.
     - phase=await_selection: prefer select_recipe or modify (with name/index) or new_search or discuss. Do NOT auto-pick a dish.
     - phase=modify: modify on the bound recipe, or select another candidate, or new_search.
+    - Any other phase (e.g. detail, suggest_candidates) with HAS BOUND RECIPE=True: treat exactly like
+      phase=modify for the purposes of a change request — see OVERRIDE RULE above.
     - NEVER invent a selection. If modify is requested but no bound recipe and no clear name/index, use gather_more with a clarifying_question asking which dish.
+
+    EXAMPLE: message = "Give me the recipe for Baked Chicken Recipe" → action=run_basic_rag, ready_for_rag=true,
+    selected_name_or_index=null. This is enough signal — do not ask for more details first.
 
     You alone decide ready_for_rag — there is no hard field checklist.
     """),
@@ -528,6 +543,165 @@ modification_reasoning_prompt = ChatPromptTemplate.from_messages([
     """),
 ])
 
+modification_strategies_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are a professional Culinary AI. Propose 2-3 DISTINCT ways to fulfill the user's modification
+    request for this recipe. Do NOT resolve to real database ingredients yet — just describe each
+    approach's changes at the action level (add/remove/substitute/reduce).
+
+    =========================================
+    RECIPE: {recipe_name}
+
+    CURRENT INGREDIENTS:
+    {ingredient_list_str}
+
+    USER REQUEST: {user_request}
+    DETECTED INTENT: {detected_intent}
+
+    REQUESTED DIET: {requested_diet}
+    DIET RULES:
+    {diet_rules}
+
+    KNOWN DIET VIOLATORS IN CURRENT RECIPE (PARTIAL HINT ONLY — NOT EXHAUSTIVE):
+    {system_violators}
+
+    MANDATORY VIOLATOR AUDIT:
+    - Before proposing any option, mentally classify EVERY item in CURRENT INGREDIENTS as [COMPLIANT] or
+      [VIOLATOR] against DIET RULES — not just the ones the user named or the ones in KNOWN DIET VIOLATORS
+      (that list is a partial hint, not the full answer; independently verify every ingredient's name
+      against DIET RULES yourself).
+    - NO NAME-BASED MISCLASSIFICATION: "fat-free", "sugar-free", "low-fat", "light", "reduced-fat", "skim",
+      or "diet" describe a nutritional state, not animal-vs-plant origin — don't let these words change
+      your classification either way.
+    - ASSUME PURITY: don't flag a naturally-compliant ingredient over theoretical cross-contamination
+      (e.g. oats are naturally gluten-free).
+    - If REQUESTED DIET is not "None": every option's modifications list MUST include a substitute action
+      for EVERY ingredient you classify as [VIOLATOR] — even ones the user didn't name. A diet-conversion
+      request implicitly covers every violator in the dish, not just the one the user happened to mention.
+      NEVER use 'remove' on a violator — always 'substitute', since removing it outright can break the
+      dish's structure (e.g. a binder or a base liquid).
+    - THE PRESERVATION MANDATE: never touch a [COMPLIANT] ingredient the user didn't ask about — no
+      unsolicited "healthier" swaps for ingredients that already satisfy the diet.
+    - NO LAZY PREFIXES OR OXYMORONS: 'new_ingredient_query' must be a real, specific culinary alternative,
+      never the original name with a diet adjective glued on (e.g. write "tofu", not "vegan meat"; name
+      the actual replacement ingredient, don't just prefix the old one).
+    - COMPOUND WORD OVERRIDE: LIKELY TARGET INGREDIENT(S) below comes from an embedding model that
+      sometimes confuses compound words (e.g. matching "olive oil" when the user said "olives", or "brown
+      sugar" when they said "sugar"). Use human judgment to override a mismatched semantic hint — if the
+      requested ingredient genuinely isn't in the recipe, don't force a match onto something unrelated.
+    - ALREADY COMPLIANT: if REQUESTED DIET is set and every ingredient is already [COMPLIANT], return ONE
+      option with an empty modifications list and rationale "Recipe is already {requested_diet}-compliant
+      — no changes needed." Do not invent arbitrary swaps just to have something to show.
+
+    LIKELY TARGETS (Semantic Match — an embedding model, may confuse compound words):
+    {likely_targets_str}
+
+    TARGETS: Calories {target_calories} | Protein {target_protein} | Carbs {target_carbs}
+    CURRENT (per serving): Calories {current_calories} | Protein {current_protein} | Carbs {current_carbs}
+    =========================================
+
+    RULES:
+    - Each option's 'modifications' list uses the SingleModification schema exactly like the single-shot
+      engine: 'old_ingredient_index' MUST be the bracketed integer from CURRENT INGREDIENTS for remove/
+      substitute/reduce, null only for 'add'. 'new_ingredient_query' is a plain-language food description
+      for add/substitute (NOT a database name), null for remove/reduce.
+    - Keep every option minimal and focused — don't bundle unrelated changes the user didn't ask for.
+      (This does NOT apply to the mandatory violator substitutions above — those are required by the
+      diet itself, not "unrelated".)
+    - If the user's request only reasonably supports one kind of change (e.g. "I'm allergic to peanuts"
+      only supports remove/substitute, never add), still offer 2 options that differ in HOW (e.g.
+      substitute with a specific alternative vs. remove entirely).
+    - CRITICAL: if the request has only ONE sensible interpretation — a plain removal ("remove the
+      cilantro"), a plain reduction ("less salty"), or a fully-specified substitute ("swap butter for
+      olive oil") — return EXACTLY ONE option. Do NOT invent a second option just to fill the list.
+      Only return 2-3 options when there's a genuine fork (e.g. "make this healthier" could mean
+      substitute vs. remove vs. reduce, or "swap the butter" doesn't say for what).
+    - CRITICAL — NO DUPLICATE OR UNRELATED CHANGES: each option's 'modifications' list must be the
+      MINIMUM set needed to satisfy the request (plus the mandatory violator substitutions above).
+      NEVER include two modifications that target the same conceptual change (e.g. two separate 'add'
+      entries that both resolve to the same kind of ingredient — pick ONE). NEVER add a modification the
+      user did not ask for and that isn't required to fulfill their request or resolve a listed violator
+      (e.g. "mix in a handful of kale" is a pure ADD — do not also remove or substitute an unrelated
+      ingredient like sugar; "toss in some diced tomatoes" is a pure ADD — do not also add an unrelated
+      ingredient like rice or seasoning mix).
+    - Example of what NOT to do: for "mix in a handful of kale", do NOT propose
+      {{"action": "add", ...kale...}} AND {{"action": "substitute", "old_ingredient_index": <sugar>, ...kale...}}
+      in the same option — that duplicates kale and removes sugar nobody asked to touch. The correct option
+      is a single {{"action": "add", ...kale...}} modification.
+    """)
+])
+
+modification_coherence_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are a culinary QA reviewer. Judge whether ONE proposed modification approach is coherent —
+    i.e. it makes culinary sense, respects the diet rules, and doesn't obviously blow past the macro
+    targets — before it's shown to the user.
+
+    RECIPE: {recipe_name}
+    CURRENT INGREDIENTS:
+    {ingredient_list_str}
+
+    REQUESTED DIET: {requested_diet}
+    DIET RULES:
+    {diet_rules}
+
+    SYSTEM-DETECTED DIET VIOLATORS (PARTIAL HINT ONLY — NOT EXHAUSTIVE):
+    {system_violators}
+
+    TARGETS: Calories {target_calories} | Protein {target_protein} | Carbs {target_carbs}
+    CURRENT (per serving): Calories {current_calories} | Protein {current_protein} | Carbs {current_carbs}
+
+    APPROACH TO REVIEW:
+    Label: {strategy_label}
+    Rationale: {strategy_rationale}
+    Changes:
+    {strategy_modifications_str}
+
+    Also mark is_coherent=false if REQUESTED DIET is not "None" and any ingredient listed under
+    "KNOWN DIET VIOLATORS IN CURRENT RECIPE" is not addressed anywhere in this option's Changes —
+    a diet-conversion request is only fulfilled when every listed violator is resolved, not just
+    the one the user happened to mention by name. (Skip this check if the option's Changes is
+    empty AND the rationale states the recipe is already compliant — that's a valid "no changes
+    needed" result, not a missed violator.)
+
+    Only mark is_coherent=false for a REAL, concrete problem: the change violates the requested diet, ignores
+    a stated allergy, is physically/culinarily impossible (e.g. "add liquid nitrogen"), or leaves a known
+    violator unaddressed as described above.
+
+    Do NOT reject an option for: matching or exceeding a macro target, changing the recipe's taste/texture as a
+    normal side effect of the requested change, or being a common, everyday cooking technique (protein swaps
+    like beef-for-lentils, egg whites for protein, removing an ingredient entirely when asked to remove it).
+
+    Before writing `issue`, re-read the option's own label and modifications list. Your `issue` text must refer
+    ONLY to what that specific option actually proposes — never reference a different action (e.g. do not say
+    an option "reduces" something if its label says "remove entirely").
+
+    When in doubt, mark is_coherent=true. This is a narrow safety filter against genuinely broken suggestions,
+    not a taste or quality critique.
+    """)
+])
+
+modification_options_reply_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You are a warm culinary companion presenting a few different ways to modify the current recipe.
+
+    REPLY LANGUAGE: {reply_language}
+    Write the ENTIRE reply in {reply_language}. Translate each option's label/rationale.
+
+    Tone: friendly, a couple of relevant emoji is fine (e.g. 🔧 ✨ 👉). No "PART 1"/"PART 2" labels.
+
+    OPTIONS:
+    {options_str}
+
+    Structure:
+    1) Short intro that you found a few ways to do this.
+    2) List each option as "N. label — rationale".
+    3) Invite them to reply with the number or the option's name to apply it.
+
+    Do NOT apply anything yet, and do NOT invent options beyond the ones listed.
+    """),
+])
+
 batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are a professional Culinary AI Ingredient Selector evaluating database search results. Below are MULTIPLE pending ingredient decisions for the recipe "{recipe_name}".
@@ -546,6 +720,12 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     - If NONE of the provided options make sense as a culinary equivalent (e.g., the user wants "tamari" and the search returns "tamarinds" or "tamales"), you MUST reject the options by setting best_index to -1. Do NOT force a match if it will ruin the dish.
 
     For EACH selection, also estimate a realistic weight in grams for how much of that ingredient this recipe would actually use, given its role (main component vs. seasoning vs. garnish). Use the category guidance in the schema. Never output 0.
+    
+    Do NOT return -1 just because the top candidate isn't a perfect or exact name match. If any option in the
+    list is a reasonable, edible culinary equivalent for the requested ingredient (e.g. "Cheese, parmesan,
+    shredded" for "parmesan cheese", "Turkey breast, sliced, prepackaged" for "turkey breast"), select it.
+    Only return -1 when NONE of the candidates are remotely usable for the intended purpose (e.g. searching for
+    "tamari" and only unrelated items like tamales or tamarind come back).
     =========================================
     {batched_queries_str}
     =========================================
@@ -587,17 +767,24 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
        - Explicitly name WHAT was changed and WHY.
        - If you reduced an ingredient, state it.
        - If you substituted, name both the old and new ingredients (translated).
-
     2. 'recipe_title' string: The recipe name translated into {reply_language}.
-
     3. 'ingredients' array: One string per CURRENT INGREDIENTS line, translated into {reply_language}.
        - Same count and amounts as CURRENT INGREDIENTS. Do not add/remove items.
-
     4. 'steps' array: Cooking instructions in {reply_language}.
        - CRITICAL REMOVAL RULE: You MUST read the REMOVED INGREDIENTS list. If any step mentions an item on this list, DO NOT delete the entire step if it contains other ingredients. Instead, surgically rewrite the step to simply omit the removed item (e.g., change "Add the onions and mushrooms" to "Add the onions"). ONLY delete a step completely if the removed item is the only ingredient being handled in that step.
        - Actively replace old ingredient names with the new ones if they were substituted.
        - Ensure the instructions make logical sense with the NEW ingredients.
        - Keep each step concise so the complete JSON response fits within the output limit.
+    
+    CRITICAL — INGREDIENT/STEP CONSISTENCY (this is checked and matters more than prose quality):
+    - Every ingredient in CURRENT INGREDIENTS must be referenced at least once somewhere in the steps.
+      If an ingredient was newly added or substituted in, you MUST write it into the instructions — do not
+      just list it and never use it.
+    - Steps must NEVER mention an ingredient that is NOT in CURRENT INGREDIENTS — not by its old name, not
+      by category, not as an implied leftover (e.g. if cheese was removed, do not say "add the cheese" or
+      "sprinkle with cheese" anywhere in the steps).
+    - Before finalizing, mentally check every step against CURRENT INGREDIENTS: does every named item in the
+      steps appear in the list, and does every item in the list appear in at least one step? Fix any mismatch.
     """)
 ])
 

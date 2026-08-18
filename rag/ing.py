@@ -184,12 +184,24 @@ def load_ingredient_documents(csv_path: str) -> List[Document]:
                 except (ValueError, TypeError):
                     metadata[col] = 0.0
 
+        # Normalize "Natural Name" -> "NaturalName" and place it directly after "Name",
+        # regardless of where it originally sat in the CSV column order.
+        natural_name_val = metadata.pop("Natural Name", None)
+        if natural_name_val is not None:
+            reordered = {}
+            for key, value in metadata.items():
+                reordered[key] = value
+                if key == "Name":
+                    reordered["NaturalName"] = natural_name_val
+            if "NaturalName" not in reordered:
+                reordered["NaturalName"] = natural_name_val
+            metadata = reordered
+
+        # --- 2. NATIVE MAPPING ---
         ing_id = metadata.get("ID")
         
-        # Find the original clean NER string that maps to this USDA ID
         clean_key = id_to_ner.get(ing_id, "")
         
-        # Use your exact pipeline function to safely merge properties and fallbacks!
         unit_conversions = resolve_props(clean_key, ing_id, registry)
 
         # 3. ATTACH TO PAYLOAD
