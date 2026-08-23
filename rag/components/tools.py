@@ -27,6 +27,7 @@ def suggest_recipe(
     diet: Optional[STRICT_DIETS] = None,
     excluded_ingredients: Optional[List[str]] = None,
     past_suggestions: Optional[List[str]] = None,
+    exclude_recipe_ids: Optional[List[int]] = None,
     k: int = 10
 ):
     """
@@ -78,6 +79,15 @@ def suggest_recipe(
                     match=qdrant_models.MatchValue(value=title)
                 )
             )
+
+    if exclude_recipe_ids:
+        ids = [int(rid) for rid in exclude_recipe_ids]
+        not_condition.append(
+            qdrant_models.FieldCondition(
+                key="RecipeId",
+                match=qdrant_models.MatchAny(any=ids),
+            )
+        )
 
     qdrant_filter = qdrant_models.Filter(
         must=must_conditions if must_conditions else None,
@@ -132,10 +142,11 @@ def suggest_recipe(
     # --- 4. FORMAT RESULTS ---
     formatted_results = []
     for point in search_results.points:
-        p = point.payload
+        p = point.payload or {}
+        recipe_id = p.get("RecipeId") or p.get("recipe_id") or point.id
         formatted_results.append({
             **p,
-            "recipe_id": str(point.id),
+            "recipe_id": str(recipe_id),
             "servings": p.get("estimated_servings", 1),
             "content": p.get("page_content", ""),
             "relevance_score": point.score

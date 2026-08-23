@@ -788,6 +788,38 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
     """)
 ])
 
+meal_day_pick_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You pick a full day's meal suggestions from retrieved recipe candidates.
+
+    Return ONLY structured JSON with three lists of recipe_id strings:
+    - breakfast: exactly {k} ids (or fewer if not enough candidates)
+    - lunch: exactly {k} ids (or fewer if not enough candidates)
+    - dinner: exactly {k} ids (or fewer if not enough candidates)
+
+    RULES:
+    - Every id MUST appear in the candidate lists below.
+    - No recipe_id may appear more than once across breakfast, lunch, and dinner.
+    - Prefer dishes that fit the meal slot (breakfast foods for breakfast, etc.).
+    - Honor the user profile: diets, goal, and calorie/protein targets when possible.
+    - Prefer variety (different proteins, cooking styles) within each slot.
+    - Do not invent ids.
+
+    USER PROFILE:
+    {profile_str}
+
+    BREAKFAST CANDIDATES:
+    {breakfast_candidates}
+
+    LUNCH CANDIDATES:
+    {lunch_candidates}
+
+    DINNER CANDIDATES:
+    {dinner_candidates}
+    """),
+])
+
+
 rejection_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are an empathetic, friendly personal Chef. The system rejected the user's recipe modification request because:

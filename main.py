@@ -18,6 +18,7 @@ from rag.components.models import (
     models_ready,
     prefer_primary_llm,
 )
+from rag.meal_suggest import suggest_day
 from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
 from rag_service import run_chat, run_welcome
 
@@ -109,6 +110,24 @@ class RecipeUpsertResponse(BaseModel):
     recipe_id: int
 
 
+class MealDaySuggestRequest(BaseModel):
+    dietary_restrictions: list[str] = []
+    primary_goal: Optional[str] = None
+    calorie_target: Optional[int] = None
+    protein_target: Optional[int] = None
+    language: Optional[str] = None
+    exclude_recipe_ids: list[int] = []
+    exclude_recipe_names: list[str] = []
+    k: int = Field(default=5, ge=1, le=10)
+    user_id: Optional[int] = None
+
+
+class MealDaySuggestResponse(BaseModel):
+    breakfast: list[RecipeItem] = []
+    lunch: list[RecipeItem] = []
+    dinner: list[RecipeItem] = []
+
+
 @app.get("/health")
 def health():
     if not models_ready():
@@ -180,6 +199,26 @@ def chat(body: ChatRequest):
         raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
 
     return ChatResponse(**result)
+
+
+@app.post("/v1/meals/suggest-day", response_model=MealDaySuggestResponse)
+def meals_suggest_day(body: MealDaySuggestRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    prefer_primary_llm()
+    payload = body.model_dump()
+    logger.info(
+        "--- MEAL SUGGEST-DAY PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        result = suggest_day(payload)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Meal suggest-day failed: {exc}"
+        ) from exc
+    return MealDaySuggestResponse(**result)
 
 
 @app.post("/v1/recipes/upsert", response_model=RecipeUpsertResponse)

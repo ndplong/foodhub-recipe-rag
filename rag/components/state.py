@@ -77,6 +77,14 @@ class SystemState(MessagesState):
     dropped_modification_options: Optional[List[dict]] # For testing
     resolved_modification_diet: Optional[str]  # For testing
 
+class DayMealPicks(BaseModel):
+    """LLM pick of unique recipe ids for a day's three main meals."""
+
+    breakfast: List[str] = Field(default_factory=list)
+    lunch: List[str] = Field(default_factory=list)
+    dinner: List[str] = Field(default_factory=list)
+
+
 class TurnDecision(BaseModel):
     """Companion turn classifier — decides the next phase action."""
 
