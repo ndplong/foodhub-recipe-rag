@@ -85,6 +85,47 @@ class DayMealPicks(BaseModel):
     dinner: List[str] = Field(default_factory=list)
 
 
+ShoppingAisleKey = Literal[
+    "produce",
+    "meat",
+    "seafood",
+    "dairy",
+    "bakery",
+    "pantry",
+    "spices",
+    "frozen",
+    "other",
+]
+
+
+class ShoppingListSource(BaseModel):
+    recipe_id: int
+    recipe_title: str = ""
+    servings: float = 1
+    line: str = ""
+
+
+class ShoppingListGroupedItem(BaseModel):
+    key: str = ""
+    name: str
+    quantity_text: str = ""
+    aisle_key: ShoppingAisleKey = "other"
+    aisle: str = ""
+    sources: List[ShoppingListSource] = Field(default_factory=list)
+
+
+class ShoppingListAisleGroup(BaseModel):
+    aisle_key: ShoppingAisleKey = "other"
+    aisle: str = ""
+    items: List[ShoppingListGroupedItem] = Field(default_factory=list)
+
+
+class ShoppingListGroups(BaseModel):
+    """LLM merge of recipe ingredient lines into aisle-grouped grocery items."""
+
+    groups: List[ShoppingListAisleGroup] = Field(default_factory=list)
+
+
 class TurnDecision(BaseModel):
     """Companion turn classifier — decides the next phase action."""
 

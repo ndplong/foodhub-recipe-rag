@@ -820,6 +820,37 @@ meal_day_pick_prompt = ChatPromptTemplate.from_messages([
 ])
 
 
+shopping_list_group_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You turn planned recipe ingredients into a grocery shopping list.
+
+    REPLY LANGUAGE: {language}
+    Write name, quantity_text, and aisle labels in that language.
+
+    Return structured JSON with groups of merged ingredients:
+    - aisle_key: one of produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other
+    - aisle: localized aisle name for the shopper
+    - items:
+      - key: stable lowercase slug; the same ingredient always uses the same key
+      - name: ingredient name only (no leading amount)
+      - quantity_text: combined amount to buy (e.g. "3", "500 g"). Empty if unknown.
+      - sources: every original input line that was merged into this item
+        - recipe_id, recipe_title, servings (planned servings), line (original text)
+
+    RULES:
+    - Merge the same ingredient across recipes even when wording differs (1 onion + 2 onions).
+    - Scale amounts when planned_servings differs from estimated_servings and the line has a parseable quantity.
+    - Do not invent ingredients that are not in the input.
+    - Every input line must appear in some item's sources.
+    - Sort groups in store order: produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other.
+    - Sort items within a group alphabetically by name.
+
+    RECIPES:
+    {recipes_str}
+    """),
+])
+
+
 rejection_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are an empathetic, friendly personal Chef. The system rejected the user's recipe modification request because:

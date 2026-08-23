@@ -20,6 +20,7 @@ from rag.components.models import (
 )
 from rag.meal_suggest import suggest_day
 from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
+from rag.shopping_list import group_shopping_list
 from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,43 @@ class MealDaySuggestResponse(BaseModel):
     dinner: list[RecipeItem] = []
 
 
+class ShoppingListRecipeInput(BaseModel):
+    recipe_id: int
+    title: str
+    planned_servings: float = 1
+    estimated_servings: Optional[int] = None
+    ingredients: list[str] = []
+
+
+class ShoppingListGroupRequest(BaseModel):
+    language: Optional[str] = None
+    recipes: list[ShoppingListRecipeInput] = []
+
+
+class ShoppingListSourceOut(BaseModel):
+    recipe_id: int
+    recipe_title: str = ""
+    servings: float = 1
+    line: str = ""
+
+
+class ShoppingListItemOut(BaseModel):
+    key: str
+    name: str
+    quantity_text: str = ""
+    sources: list[ShoppingListSourceOut] = []
+
+
+class ShoppingListGroupOut(BaseModel):
+    aisle_key: str
+    aisle: str = ""
+    items: list[ShoppingListItemOut] = []
+
+
+class ShoppingListGroupResponse(BaseModel):
+    groups: list[ShoppingListGroupOut] = []
+
+
 @app.get("/health")
 def health():
     if not models_ready():
@@ -219,6 +257,26 @@ def meals_suggest_day(body: MealDaySuggestRequest):
             status_code=500, detail=f"Meal suggest-day failed: {exc}"
         ) from exc
     return MealDaySuggestResponse(**result)
+
+
+@app.post("/v1/meals/group-shopping-list", response_model=ShoppingListGroupResponse)
+def meals_group_shopping_list(body: ShoppingListGroupRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    prefer_primary_llm()
+    payload = body.model_dump()
+    logger.info(
+        "--- SHOPPING LIST GROUP PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        result = group_shopping_list(payload)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Shopping-list grouping failed: {exc}"
+        ) from exc
+    return ShoppingListGroupResponse(**result)
 
 
 @app.post("/v1/recipes/upsert", response_model=RecipeUpsertResponse)
