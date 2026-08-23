@@ -20,7 +20,7 @@ from rag.components.models import (
 )
 from rag.meal_suggest import suggest_day
 from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
-from rag.shopping_list import group_shopping_list
+from rag.shopping_list import assign_aisles, group_shopping_list
 from rag_service import run_chat, run_welcome
 
 logger = logging.getLogger(__name__)
@@ -135,6 +135,7 @@ class ShoppingListRecipeInput(BaseModel):
     planned_servings: float = 1
     estimated_servings: Optional[int] = None
     ingredients: list[str] = []
+    aisle_keys: list[str] = []
 
 
 class ShoppingListGroupRequest(BaseModel):
@@ -164,6 +165,14 @@ class ShoppingListGroupOut(BaseModel):
 
 class ShoppingListGroupResponse(BaseModel):
     groups: list[ShoppingListGroupOut] = []
+
+
+class AssignAislesRequest(BaseModel):
+    ingredients: list[str] = []
+
+
+class AssignAislesResponse(BaseModel):
+    aisle_keys: list[str] = []
 
 
 @app.get("/health")
@@ -277,6 +286,26 @@ def meals_group_shopping_list(body: ShoppingListGroupRequest):
             status_code=500, detail=f"Shopping-list grouping failed: {exc}"
         ) from exc
     return ShoppingListGroupResponse(**result)
+
+
+@app.post("/v1/recipes/assign-aisles", response_model=AssignAislesResponse)
+def recipes_assign_aisles(body: AssignAislesRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    prefer_primary_llm()
+    payload = body.model_dump()
+    logger.info(
+        "--- ASSIGN AISLES PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        result = assign_aisles(payload)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Assigning aisle keys failed: {exc}"
+        ) from exc
+    return AssignAislesResponse(**result)
 
 
 @app.post("/v1/recipes/upsert", response_model=RecipeUpsertResponse)

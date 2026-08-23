@@ -820,39 +820,42 @@ meal_day_pick_prompt = ChatPromptTemplate.from_messages([
 ])
 
 
-shopping_list_map_prompt = ChatPromptTemplate.from_messages([
+assign_aisles_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You MAP each recipe ingredient line onto a grocery item. You do not output a shopping list yet.
+    Assign each recipe ingredient line to one supermarket aisle_key.
 
-    REPLY LANGUAGE for "name": {language}
+    Return aisle_keys: a list of EXACTLY {count} strings, in the same order as the numbered lines.
 
-    For EVERY input index you MUST return one object:
-    - index: copy the input index exactly
-    - key: short canonical grocery id, singular English slug (egg, butter, milk, chicken-breast, baking-soda)
-      The SAME food MUST reuse the SAME key across recipes even if wording differs
-      (2 eggs, 4 eggs, 1 egg, large eggs → key "egg")
-      (1/3 cup butter, 1/4 cup butter or margarine → key "butter")
-    - name: shopper-facing ingredient name ONLY, no quantity (eggs, butter, baking soda)
-    - aisle_key: one of produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other
-      eggs/milk/butter/cheese/yogurt → dairy
-      chicken/beef/pork/bacon → meat
-      fish/shrimp → seafood
-      onion/tomato/lettuce/fruit/herb bunches → produce
-      flour/sugar/oil/rice/pasta/canned → pantry
-      salt/pepper/baking soda/vanilla/spice → spices
-      bread/tortilla → bakery
-      frozen goods → frozen
-    - amount: numeric quantity to BUY from THIS line, already scaled
-      If planned_servings differs from estimated_servings, scale the line amount by planned/estimated.
-      "2 eggs" → amount 2. "1/3 cup" → amount 0.33. "1/2 teaspoon" → amount 0.5.
-    - unit: short unit for amount (count, g, ml, cup, tsp, tbsp, clove, bunch, can). Use "count" for eggs, breasts, items.
+    Each value MUST be one of: produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other
 
-    RULES:
-    - Map every index. Do not skip lines. Do not invent indexes.
-    - Never put the quantity inside name.
-    - Prefer merging synonyms onto one key (scallion/green onion, cilantro/coriander leaf).
+    Pick the aisle a shopper would walk to for that line. If you are not sure, use other.
+    Do not skip, reorder, or add lines.
 
-    INPUT LINES:
+    LINES:
+    {lines_str}
+    """),
+])
+
+
+aisle_merge_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    These grocery lines are already in the same supermarket aisle.
+    Decide which lines are the SAME product to buy, and combine those lines.
+
+    REPLY LANGUAGE for name and quantity_text: {language}
+
+    For each resulting grocery item return:
+    - name: shopper-facing product name only, with no quantity
+    - quantity_text: the total amount to buy after combining, already scaled
+    - source_indexes: the input indexes that belong to this item
+
+    Scale each line by planned_servings / estimated_servings when both are present and estimated_servings > 0.
+
+    Combine only when a shopper would pick up one product.
+    Do not combine different products.
+    Every input index must appear in exactly one item. Do not invent indexes.
+
+    LINES:
     {lines_str}
     """),
 ])
