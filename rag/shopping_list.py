@@ -135,13 +135,30 @@ def _passthrough_item(row: dict[str, Any]) -> dict[str, Any]:
 def _format_merge_lines(lines: list[dict[str, Any]]) -> str:
     blocks = []
     for row in lines:
-        extra = f"planned {row['planned_servings']} servings"
+        extra = f"from recipe_id={row['recipe_id']}, planned {row['planned_servings']} servings"
         if row.get("estimated_servings"):
             extra += f", recipe yields {row['estimated_servings']}"
-        blocks.append(
-            f"[{row['index']}] {row['recipe_title']} ({extra}) | {row['line']}"
-        )
+        blocks.append(f"[{row['index']}] {row['line']}  ({extra})")
     return "\n".join(blocks)
+
+
+_MAX_UNIQUE_LINES_PER_ITEM = 3
+
+
+def _merge_accepted(indexes: list[int], by_index: dict[int, dict[str, Any]], name: str) -> bool:
+    """Drop LLM groups that dumped a whole recipe/aisle into one row."""
+    if not indexes:
+        return False
+    unique_lines = {by_index[index]["line"].casefold() for index in indexes}
+    if len(unique_lines) > _MAX_UNIQUE_LINES_PER_ITEM:
+        return False
+    titles = {by_index[index]["recipe_title"].casefold() for index in indexes}
+    lowered = name.casefold()
+    if lowered in titles:
+        return False
+    if "serving" in lowered:
+        return False
+    return True
 
 
 def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, Any]]:
@@ -175,11 +192,13 @@ def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, A
                 continue
             if index in allowed and index not in used:
                 indexes.append(index)
-                used.add(index)
         if not indexes:
             continue
-        sources = [_source(by_index[index]) for index in indexes]
         name = _clean_text(item.name) or by_index[indexes[0]]["line"]
+        if not _merge_accepted(indexes, by_index, name):
+            continue
+        used.update(indexes)
+        sources = [_source(by_index[index]) for index in indexes]
         items.append(
             {
                 "key": f"{by_index[indexes[0]]['aisle_key']}-{indexes[0]}",

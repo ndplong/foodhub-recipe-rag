@@ -840,19 +840,21 @@ assign_aisles_prompt = ChatPromptTemplate.from_messages([
 aisle_merge_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     These grocery lines are already in the same supermarket aisle.
-    Decide which lines are the SAME product to buy, and combine those lines.
+    Output shopping-list rows. Default is one output item per input line.
 
     REPLY LANGUAGE for name and quantity_text: {language}
 
-    For each resulting grocery item return:
-    - name: shopper-facing product name only, with no quantity
-    - quantity_text: the total amount to buy after combining, already scaled
-    - source_indexes: the input indexes that belong to this item
+    For each item return:
+    - name: the product to buy only (no quantity, no recipe title, no "servings")
+    - quantity_text: total amount to buy after combining, already scaled; empty if unsure
+    - source_indexes: the input indexes in this item
 
-    Scale each line by planned_servings / estimated_servings when both are present and estimated_servings > 0.
+    Merge lines ONLY when they are the same product (two paprika lines, or egg + eggs).
+    Do not merge different products that share an aisle.
+    Do not merge lines just because they come from the same recipe.
+    Do not use a recipe name as the item name.
 
-    Combine only when a shopper would pick up one product.
-    Do not combine different products.
+    Scale amounts by planned_servings / estimated_servings when both are present and estimated_servings > 0.
     Every input index must appear in exactly one item. Do not invent indexes.
 
     LINES:
