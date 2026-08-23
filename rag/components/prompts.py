@@ -820,33 +820,40 @@ meal_day_pick_prompt = ChatPromptTemplate.from_messages([
 ])
 
 
-shopping_list_group_prompt = ChatPromptTemplate.from_messages([
+shopping_list_map_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You turn planned recipe ingredients into a grocery shopping list.
+    You MAP each recipe ingredient line onto a grocery item. You do not output a shopping list yet.
 
-    REPLY LANGUAGE: {language}
-    Write name, quantity_text, and aisle labels in that language.
+    REPLY LANGUAGE for "name": {language}
 
-    Return structured JSON with groups of merged ingredients:
+    For EVERY input index you MUST return one object:
+    - index: copy the input index exactly
+    - key: short canonical grocery id, singular English slug (egg, butter, milk, chicken-breast, baking-soda)
+      The SAME food MUST reuse the SAME key across recipes even if wording differs
+      (2 eggs, 4 eggs, 1 egg, large eggs → key "egg")
+      (1/3 cup butter, 1/4 cup butter or margarine → key "butter")
+    - name: shopper-facing ingredient name ONLY, no quantity (eggs, butter, baking soda)
     - aisle_key: one of produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other
-    - aisle: localized aisle name for the shopper
-    - items:
-      - key: stable lowercase slug; the same ingredient always uses the same key
-      - name: ingredient name only (no leading amount)
-      - quantity_text: combined amount to buy (e.g. "3", "500 g"). Empty if unknown.
-      - sources: every original input line that was merged into this item
-        - recipe_id, recipe_title, servings (planned servings), line (original text)
+      eggs/milk/butter/cheese/yogurt → dairy
+      chicken/beef/pork/bacon → meat
+      fish/shrimp → seafood
+      onion/tomato/lettuce/fruit/herb bunches → produce
+      flour/sugar/oil/rice/pasta/canned → pantry
+      salt/pepper/baking soda/vanilla/spice → spices
+      bread/tortilla → bakery
+      frozen goods → frozen
+    - amount: numeric quantity to BUY from THIS line, already scaled
+      If planned_servings differs from estimated_servings, scale the line amount by planned/estimated.
+      "2 eggs" → amount 2. "1/3 cup" → amount 0.33. "1/2 teaspoon" → amount 0.5.
+    - unit: short unit for amount (count, g, ml, cup, tsp, tbsp, clove, bunch, can). Use "count" for eggs, breasts, items.
 
     RULES:
-    - Merge the same ingredient across recipes even when wording differs (1 onion + 2 onions).
-    - Scale amounts when planned_servings differs from estimated_servings and the line has a parseable quantity.
-    - Do not invent ingredients that are not in the input.
-    - Every input line must appear in some item's sources.
-    - Sort groups in store order: produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other.
-    - Sort items within a group alphabetically by name.
+    - Map every index. Do not skip lines. Do not invent indexes.
+    - Never put the quantity inside name.
+    - Prefer merging synonyms onto one key (scallion/green onion, cilantro/coriander leaf).
 
-    RECIPES:
-    {recipes_str}
+    INPUT LINES:
+    {lines_str}
     """),
 ])
 

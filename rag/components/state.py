@@ -1,5 +1,5 @@
 from typing import List, Optional, Literal, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from langgraph.graph.message import MessagesState
 
 STRICT_DIETS = Literal[
@@ -96,6 +96,51 @@ ShoppingAisleKey = Literal[
     "frozen",
     "other",
 ]
+
+
+class MappedShoppingLine(BaseModel):
+    """LLM map of one original recipe ingredient line onto a grocery item."""
+
+    index: int
+    key: str
+    name: str
+    aisle_key: str = "other"
+    amount: float = 0
+    unit: str = ""
+
+    @field_validator("index", mode="before")
+    @classmethod
+    def coerce_index(cls, value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def coerce_amount(cls, value: Any) -> float:
+        if value is None or value == "":
+            return 0.0
+        if isinstance(value, (int, float)):
+            return max(float(value), 0.0)
+        text = str(value).strip().replace(",", ".")
+        try:
+            return max(float(text), 0.0)
+        except ValueError:
+            pass
+        if "/" in text:
+            left, _, right = text.partition("/")
+            try:
+                return max(float(left.strip()) / float(right.strip()), 0.0)
+            except ValueError:
+                return 0.0
+        return 0.0
+
+
+class ShoppingListMapping(BaseModel):
+    """One mapped row per input ingredient line, then code groups by key."""
+
+    items: List[MappedShoppingLine] = Field(default_factory=list)
 
 
 class ShoppingListSource(BaseModel):
