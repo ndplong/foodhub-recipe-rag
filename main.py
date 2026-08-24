@@ -47,6 +47,7 @@ class ChatRequest(BaseModel):
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
+    selected_option_index: Optional[int] = None
     user_id: Optional[int] = None
     language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
 
@@ -76,6 +77,7 @@ class ChatResponse(BaseModel):
     reply: str
     phase: str = "gather"
     recipes: list[RecipeItem] = []
+    options: Optional[list[dict]] = None
 
 
 class WelcomeResponse(BaseModel):
