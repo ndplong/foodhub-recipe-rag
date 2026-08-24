@@ -204,6 +204,9 @@ def load_ingredient_documents(csv_path: str) -> List[Document]:
         
         unit_conversions = resolve_props(clean_key, ing_id, registry)
 
+        cached_props = registry.get(clean_key) or registry.get(str(ing_id)) or {}
+        unit_conversions["category"] = cached_props.get("category", "produce_medium")
+        
         # 3. ATTACH TO PAYLOAD
         metadata["unit_conversions"] = unit_conversions
 
