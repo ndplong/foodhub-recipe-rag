@@ -88,8 +88,13 @@ REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cu
 SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", "yeast", "spice", "extract"]
 
 def strip_quantity(display_str: str) -> str:
-    """Strips leading numbers, fractions, and common culinary units from the original string."""
-    pattern = r'^[\d\s\/\.\-]+(?:cups?|tbsp|tsp|oz|ounces?|grams?|g|slices?|lbs?|pounds?|pieces?|medium|large|small)?\s+'
+    """Strips leading numbers, fractions, common culinary units, and any leading
+    parenthetical size descriptor (e.g. '(16 ounce)') from the original string."""
+    pattern = (
+        r'^[\d\s\/\.\-]+'
+        r'(?:\([^)]*\)\s*)?'
+        r'(?:cups?|tbsp|tsp|oz|ounces?|grams?|g|slices?|lbs?|pounds?|pieces?|package|packages?|can|cans?|medium|large|small)?\s+'
+    )
     return re.sub(pattern, '', display_str, flags=re.IGNORECASE).capitalize()
 
 def _shorten_for_prompt(name: str) -> str:
