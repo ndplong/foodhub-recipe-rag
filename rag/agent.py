@@ -10,14 +10,11 @@ from rag.components.nodes import (
     calculate_nutrition_node,
     scale_servings_node,
     scale_macros_node,
-    modify_recipe_node,
     propose_modifications_node,
     modification_options_reply_node,
     apply_modification_node,
     generate_response_node,
     summarize_memory_node,
-    translate_to_english_node,
-    translate_to_user_lang_node,
     validate_recipe_node,
 )
 from rag.components.state import SystemState
@@ -26,7 +23,6 @@ from langgraph.checkpoint.memory import MemorySaver
 workflow = StateGraph(SystemState)
 memory = MemorySaver()
 
-workflow.add_node("eng_translation", translate_to_english_node)
 workflow.add_node("classify_turn", classify_turn_node)
 workflow.add_node("companion_response", companion_response_node)
 workflow.add_node("extract_constraints", extract_constraints_node)
@@ -40,10 +36,8 @@ workflow.add_node("scale_macros", scale_macros_node)
 workflow.add_node("propose_modifications", propose_modifications_node)
 workflow.add_node("modification_options_reply", modification_options_reply_node)
 workflow.add_node("apply_modification", apply_modification_node)
-# workflow.add_node("modification_engine", modify_recipe_node)
 workflow.add_node("validate_recipe", validate_recipe_node)
 workflow.add_node("response_generator", generate_response_node)
-workflow.add_node("user_translation", translate_to_user_lang_node)
 workflow.add_node("conversation_summarizer", summarize_memory_node)
 
 
@@ -73,7 +67,11 @@ def route_after_bind(state: SystemState):
     recipe = state.get("current_recipe") or {}
     if mode == "clarify" or action == "gather_more" or not recipe.get("RecipeName"):
         return "companion_response"
-    # Always extract latest constraints, then nutrition (needed before modify)
+
+    latest_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
+    if action == "select_recipe" and latest_text.isdigit():
+        return "nutrition_engine_direct"
+
     return "extract_constraints_bound"
 
 
@@ -146,6 +144,7 @@ workflow.add_conditional_edges(
     {
         "companion_response": "companion_response",
         "extract_constraints_bound": "extract_constraints_bound",
+        "nutrition_engine_direct": "nutrition_engine",
     },
 )
 

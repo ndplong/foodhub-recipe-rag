@@ -198,8 +198,28 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     existing = rag_app.get_state(config)
     has_checkpoint = bool(existing.values and existing.values.get("messages"))
 
-    if has_checkpoint:
+    selected_option_index = payload.get("selected_option_index")
+
+    if selected_option_index is not None:
+        pending_options = (existing.values or {}).get("pending_modification_options") or []
+        if not (1 <= int(selected_option_index) <= len(pending_options)):
+            # Out of range / stale selection — don't touch the graph at all.
+            return {
+                "task_id": payload["task_id"],
+                "reply": "That option isn't available anymore — here are the current choices again.",
+                "phase": "await_modification_selection",
+                "recipes": _recipes_for_response(existing.values or {}),
+                "options": pending_options or None,
+            }
         inputs: dict[str, Any] = {
+            "turn_action": "select_modification",
+            "selected_name_or_index": str(selected_option_index),
+            "user_profile": profile,
+            "user_id": payload.get("user_id"),
+            "user_language": reply_language,
+        }
+    elif has_checkpoint:
+        inputs = {
             "messages": [HumanMessage(content=payload["message"])],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
@@ -226,6 +246,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         f"checkpoint={has_checkpoint} | "
         f"language={reply_language} | "
         f"history_turns={len(conversation_history)} | "
+        f"selected_option_index={selected_option_index!r} | "
         f"message={payload.get('message')!r}"
     )
 
@@ -237,4 +258,5 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         "reply": _last_ai_text(state),
         "phase": state.get("phase") or "gather",
         "recipes": _recipes_for_response(state),
+        "options": state.get("pending_modification_options") or None,
     }

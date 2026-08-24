@@ -50,6 +50,7 @@ class SystemState(MessagesState):
     target_calories: Optional[int]
     target_protein: Optional[int]
     target_carbs: Optional[int]
+    target_fat: Optional[int]
     target_servings: Optional[int]
     clarifying_question: Optional[str]
     retrieved_recipes: List[dict]
@@ -183,6 +184,10 @@ class RecipeConstraints(BaseModel):
     target_carbs: Optional[int] = Field(
         default=None,
         description="Target maximum carbs in grams if requested. Otherwise null.",
+    )
+    target_fat: Optional[int] = Field(
+        default=None,
+        description="Target maximum fat in grams if requested. Otherwise null.",
     )
     target_servings: Optional[int] = Field(
         default=None,

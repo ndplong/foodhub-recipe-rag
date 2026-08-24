@@ -10,21 +10,16 @@ from typing import Any, Optional
 
 import httpx
 from langchain_core.runnables import Runnable
-from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from qdrant_client import QdrantClient
 
 from config import (
     ENABLE_THINKING,
-    OLLAMA_BASE_URL,
     QDRANT_URL,
     SMALL_LLM_BASE_URL,
     INTENT_LLM_MAX_TOKENS,
     SMALL_LLM_MAX_TOKENS,
     SMALL_LLM_MODEL_NAME,
-    TRANSLATION_BACKEND,
-    TRANSLATION_MODEL,
-    TRANSLATION_NUM_GPU,
     normalize_openai_base_url,
 )
 from scripts.bootstrap_models import ensure_lid_model, ensure_spacy_model
@@ -395,24 +390,6 @@ turn_decision_llm = intent_llm_base.with_structured_output(
 
 nlp = spacy.load(ensure_spacy_model())
 
-if TRANSLATION_BACKEND == "openai":
-    # Mac: same OpenAI-compatible endpoint as chat (with desktop→Mac failover)
-    translation_llm = _chat_openai(
-        temperature=0.7,
-        max_tokens=1024,
-        seed=42,
-    )
-else:
-    translation_llm = ChatOllama(
-        base_url=OLLAMA_BASE_URL,
-        model=TRANSLATION_MODEL or "demonbyron/HY-MT1.5-1.8B",
-        top_k=20,
-        top_p=0.6,
-        repeat_penalty=1.05,
-        temperature=0.7,
-        num_gpu=TRANSLATION_NUM_GPU,
-    )
-
 lang_model = fasttext.load_model(str(ensure_lid_model()))
 
 
@@ -437,7 +414,6 @@ def initialize_models() -> None:
         nlp,
         small_llm,
         turn_decision_llm,
-        translation_llm,
         qdrant_client,
     )
     _models_ready = True
