@@ -87,6 +87,25 @@ REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cu
 
 SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", "yeast", "spice", "extract"]
 
+# Preferred display unit per category, checked in order. Falls through to
+# the next unit if grams/that-unit rounds to something too small (<0.1).
+CATEGORY_UNIT_PREFERENCE = {
+    "grain": ["package", "box", "cup"],
+    "liquid": ["cup", "bottle", "container"],
+    "powder": ["cup", "container"],
+    "spice": ["cup"],
+    "herb": ["cup"],
+    "produce_small": ["piece"],
+    "produce_medium": ["piece"],
+    "produce_large": ["piece"],
+    "piece": ["piece"],
+}
+
+_CULINARY_FRACTIONS = [
+    (0, "0"), (1/8, "1/8"), (1/4, "1/4"), (1/3, "1/3"), (3/8, "3/8"),
+    (1/2, "1/2"), (5/8, "5/8"), (2/3, "2/3"), (3/4, "3/4"), (7/8, "7/8"), (1, "1"),
+]
+
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
     parenthetical size descriptor (e.g. '(16 ounce)') from the original string."""
@@ -156,46 +175,62 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
 
     return matches
 
+def _snap_to_culinary_fraction(value: float):
+    """Snap a fractional amount to the nearest common culinary fraction (halves,
+    thirds, quarters, eighths) instead of an arbitrary denominator like 6/7."""
+    whole = int(value)
+    remainder = value - whole
+    _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - remainder))
+    if frac_str == "1":
+        whole += 1
+        frac_str = "0"
+    return whole, frac_str
+
+def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: str, name: str) -> str:
+    whole, frac_str = _snap_to_culinary_fraction(value)
+    if frac_str == "0":
+        amount_str = f"{whole}"
+    elif whole > 0:
+        amount_str = f"{whole} {frac_str}"
+    else:
+        amount_str = frac_str
+    word = unit_word_plural if (whole > 1 or (whole == 1 and frac_str != "0")) else unit_word
+    return f"{amount_str} {word} {name}"
+
 def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
     """Converts raw grams back into human-readable culinary units."""
     conversions = metadata.get("unit_conversions", {})
-    
-    # Fallback to grams if we don't have conversion data
     if not conversions:
         return f"{name} ({round(grams, 1)}g)"
-        
+
     category = conversions.get("category", "")
-    
-    # 1. Produce/Items measured in whole pieces
+
+    # 1. Whole-piece items
     if category in ["produce_small", "piece", "produce_medium", "produce_large"] and "piece" in conversions:
         count = round(grams / conversions["piece"])
         if count > 0:
             return f"{count} {name}"
-            
-    # 2. Liquids and Powders measured in cups
-    if "cup" in conversions:
-        cups = grams / conversions["cup"]
-        if cups >= 0.125: # At least 2 tablespoons (1/8 cup)
-            frac = fractions.Fraction(cups).limit_denominator(8)
-            whole = frac.numerator // frac.denominator
-            rem = frac.numerator % frac.denominator
-            
-            if whole > 0 and rem > 0:
-                amount_str = f"{whole} {rem}/{frac.denominator}"
-            elif rem > 0:
-                amount_str = f"{rem}/{frac.denominator}"
-            else:
-                amount_str = f"{whole}"
-                
-            # Pluralize cup if needed
-            cup_word = "cups" if whole > 1 or (whole == 1 and rem > 0) else "cup"
-            return f"{amount_str} {cup_word} {name}"
-            
-    # 3. Spices measured in teaspoons (less than 3 tsp)
+
+    # 2. Category-aware unit preference — try each preferred unit in order,
+    #    skip to the next if the resulting count would be too small to state sensibly.
+    for unit in CATEGORY_UNIT_PREFERENCE.get(category, []):
+        if unit not in conversions:
+            continue
+        amount = grams / conversions[unit]
+        if amount < 0.1:
+            continue
+        if unit == "cup":
+            if amount < 0.125:
+                continue
+            return _format_fractional_amount(amount, "cup", "cups", name)
+        # package/box/can/bottle/container: whole-ish counts, snap the same way
+        return _format_fractional_amount(amount, unit, f"{unit}s", name)
+
+    # 3. Spices measured in teaspoons (unchanged — quarters are already sensible)
     if category in ["spice", "herb", "powder"] and "cup" in conversions:
-        tsp_weight = conversions["cup"] / 48 # 48 tsp in a cup
-        tsps = round((grams / tsp_weight) * 4) / 4 # Round to nearest quarter tsp
-        if 0 < tsps < 3: 
+        tsp_weight = conversions["cup"] / 48
+        tsps = round((grams / tsp_weight) * 4) / 4
+        if 0 < tsps < 3:
             frac = fractions.Fraction(tsps).limit_denominator(4)
             whole = frac.numerator // frac.denominator
             rem = frac.numerator % frac.denominator
