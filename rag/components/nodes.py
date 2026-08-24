@@ -1014,7 +1014,7 @@ def propose_modifications_node(state: SystemState):
     }
 
     try:
-        strategies_chain = modification_strategies_prompt | intent_llm_base.with_structured_output(
+        strategies_chain = modification_strategies_prompt | small_llm.with_structured_output(
             ModificationStrategyOptions, method="json_schema", strict=True
         )
         strategies_result = strategies_chain.invoke(common_vars)
