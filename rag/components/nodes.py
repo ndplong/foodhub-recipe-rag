@@ -341,15 +341,17 @@ def classify_turn_node(state: SystemState):
         # at the bottom of this function wipes the stale options.
 
     if phase == "await_selection" and candidates and not has_bound:
-        resolved_candidate = _resolve_candidate(candidates, latest_text)
-        if resolved_candidate is not None:
-            return {
-                "turn_action": "select_recipe",
-                "mode": "detail",
-                "selected_name_or_index": latest_text,
-                "ready_for_rag": True,
-                "clarifying_question": None,
-            }
+        raw = latest_text.strip()
+        if len(raw.split()) <= 5:
+            resolved_candidate = _resolve_candidate(candidates, raw)
+            if resolved_candidate is not None:
+                return {
+                    "turn_action": "select_recipe",
+                    "mode": "detail",
+                    "selected_name_or_index": latest_text,
+                    "ready_for_rag": True,
+                    "clarifying_question": None,
+                }
 
     chain = turn_decision_prompt | turn_decision_llm
     result = chain.invoke({
