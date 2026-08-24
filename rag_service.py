@@ -248,11 +248,17 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         f"history_turns={len(conversation_history)} | "
         f"selected_option_index={selected_option_index!r} | "
         f"message={payload.get('message')!r}"
-        f"options={state.get("pending_modification_options")}"
     )
 
     rag_app.invoke(inputs, config=config)
     state = rag_app.get_state(config).values or {}
+
+    options = state.get("pending_modification_options") or []
+    print(
+        f"--- RAG OUTPUT DEBUG: phase={state.get('phase')} | "
+        f"options_count={len(options)} | "
+        f"options_data={options}"
+    )
 
     return {
         "task_id": payload["task_id"],
