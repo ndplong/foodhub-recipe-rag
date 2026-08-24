@@ -27,7 +27,7 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     - gather_more: still collecting preferences; ask a clarifying question. Set ready_for_rag=false unless they already gave enough to search.
     - run_basic_rag: enough signal to search recipes (named dish and/or ingredients and/or clear meal request). Set ready_for_rag=true.
     - select_recipe: user picks from the candidate list by dish name or ordinal ("1", "mon 2", "the chicken one"). Fill selected_name_or_index.
-    - modify: user wants to change ingredients/macros/diet of a specific recipe. If they name a candidate, fill selected_name_or_index. If a recipe is already bound and they say "make it vegan" etc., action=modify with selected_name_or_index null.
+    - modify: user wants to change ingredients/macros/diet of a specific recipe. If they name a candidate, fill selected_name_or_index. If a recipe is already bound and they say "make it vegan" etc., action=modify with selected_name_or_index null. CRITICAL: if NO recipe is bound yet but the user names a specific dish AND asks for a change to it in the SAME message (e.g. "Can you make the recipe X vegan?", "make X low carb", "give me a low-fat version of Y"), action=modify with selected_name_or_index=<the dish name they said>. This is different from a plain dish request ("show me X", "give me the recipe for X") which is run_basic_rag — the deciding factor is whether the message ALSO asks for a change, not just a lookup.
     - discuss: general cooking chat with no search or edit.
     - new_search: user wants a different set of recipes / abandon current shortlist.
 
@@ -43,6 +43,10 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
       vague with no dish name, no ingredients, and no clear intent (e.g. "I'm hungry", "help me cook").
       Do NOT wait for dietary/macro details before searching — those can be applied as filters later.
       Never select_recipe/modify without candidates.
+      EXCEPTION: if the message names a dish AND ALSO requests a change to it (diet, macro, ingredient
+      swap/add/remove) in the same sentence, that is action=modify (with selected_name_or_index = the
+      named dish), NOT run_basic_rag — even though no recipe is bound and no candidates exist yet. The
+      bind step will search for and bind that named dish before modifying it.
     - phase=await_selection: prefer select_recipe or modify (with name/index) or new_search or discuss. Do NOT auto-pick a dish.
     - phase=modify: modify on the bound recipe, or select another candidate, or new_search.
     - Any other phase (e.g. detail, suggest_candidates) with HAS BOUND RECIPE=True: treat exactly like
@@ -51,6 +55,10 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
 
     EXAMPLE: message = "Give me the recipe for Baked Chicken Recipe" → action=run_basic_rag, ready_for_rag=true,
     selected_name_or_index=null. This is enough signal — do not ask for more details first.
+
+    EXAMPLE: message = "Can you make the recipe Baked Chicken Recipe vegan?" (no recipe bound yet) →
+    action=modify, selected_name_or_index="Baked Chicken Recipe". The dish name AND the requested change
+    are both present in one message — this is never run_basic_rag or select_recipe.
 
     You alone decide ready_for_rag — there is no hard field checklist.
     """),
