@@ -86,7 +86,7 @@ def _map_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "recipe_id": recipe_id,
-        "title": recipe.get("Recipe Name") or recipe.get("title") or "Untitled recipe",
+        "title": recipe.get("RecipeName") or recipe.get("title") or "Untitled recipe",
         "ingredients": recipe.get("ingredients") or [],
         "directions": recipe.get("directions") or [],
         "ner": recipe.get("ner") or [],
@@ -104,7 +104,7 @@ def _recipes_for_response(state: dict[str, Any]) -> list[dict[str, Any]]:
     if phase in ("await_selection", "suggest_candidates") and candidates:
         return [_map_recipe(r) for r in candidates if isinstance(r, dict)]
 
-    if current and (current.get("Recipe Name") or current.get("title")):
+    if current and (current.get("RecipeName") or current.get("title")):
         return [_map_recipe(current)]
 
     if candidates:
