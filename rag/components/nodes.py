@@ -91,13 +91,18 @@ SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", 
 # the next unit if grams/that-unit rounds to something too small (<0.1).
 CATEGORY_UNIT_PREFERENCE = {
     "grain": ["package", "box", "cup"],
+    "noodle": ["box", "package"],
     "liquid": ["cup", "bottle", "container"],
-    "powder": ["cup", "container"],
+    "oil": ["bottle", "cup"],
     "spice": ["cup"],
     "herb": ["cup"],
+    "wrapper": ["package"],
+    "powder": ["cup", "container"],
     "produce_small": ["piece"],
     "produce_medium": ["piece"],
     "produce_large": ["piece"],
+    "meat": ["piece", "package"], 
+    "sauce_condiment": ["bottle", "container", "cup"],
     "piece": ["piece"],
 }
 
@@ -205,14 +210,14 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
 
     category = conversions.get("category", "")
 
-    # 1. Whole-piece items
-    if category in ["produce_small", "piece", "produce_medium", "produce_large"] and "piece" in conversions:
+    # 1. Whole-piece items (Added 'meat' here for things like chicken breasts/sausage links)
+    produce_categories = ["produce_small", "piece", "produce_medium", "produce_large", "meat"]
+    if category in produce_categories and "piece" in conversions:
         count = round(grams / conversions["piece"])
         if count > 0:
             return f"{count} {name}"
 
-    # 2. Category-aware unit preference — try each preferred unit in order,
-    #    skip to the next if the resulting count would be too small to state sensibly.
+    # 2. Category-aware unit preference (Uses the dictionary to find the best fit)
     for unit in CATEGORY_UNIT_PREFERENCE.get(category, []):
         if unit not in conversions:
             continue
@@ -220,13 +225,14 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         if amount < 0.1:
             continue
         if unit == "cup":
-            if amount < 0.125:
+            if amount < 0.125: # Don't use cups for less than 2 tablespoons
                 continue
             return _format_fractional_amount(amount, "cup", "cups", name)
-        # package/box/can/bottle/container: whole-ish counts, snap the same way
+        
+        # package/box/can/bottle/container
         return _format_fractional_amount(amount, unit, f"{unit}s", name)
 
-    # 3. Spices measured in teaspoons (unchanged — quarters are already sensible)
+    # 3. Spices measured in teaspoons (unchanged)
     if category in ["spice", "herb", "powder"] and "cup" in conversions:
         tsp_weight = conversions["cup"] / 48
         tsps = round((grams / tsp_weight) * 4) / 4
@@ -237,8 +243,9 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
             amount_str = f"{whole} {rem}/{frac.denominator}" if whole > 0 and rem > 0 else (f"{rem}/{frac.denominator}" if rem > 0 else f"{whole}")
             return f"{amount_str} tsp {name}"
 
-    # Fallback
-    return f"{name} ({round(grams, 1)}g)"
+    # 4. Clean Grams Fallback
+    display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
+    return f"{name} ({display_grams}g)"
 
 def _find_stale_references(steps: list[str], removed_raw_phrases: list[str], current_names: list[str]) -> list[str]:
     """Deterministically flag steps that still mention an ingredient that was removed/substituted out."""
