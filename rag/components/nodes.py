@@ -91,7 +91,7 @@ SAFE_WORDS = ["water", "ice", "salt", "pepper", "baking soda", "baking powder", 
 # the next unit if grams/that-unit rounds to something too small (<0.1).
 CATEGORY_UNIT_PREFERENCE = {
     "grain": ["package", "box", "cup"],
-    "noodle": ["box", "package"],
+    "noodle": ["package", "box"],
     "liquid": ["cup", "bottle", "container"],
     "oil": ["bottle", "cup"],
     "spice": ["cup"],
@@ -206,20 +206,30 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
     """Converts raw grams back into human-readable culinary units."""
     conversions = metadata.get("unit_conversions", {})
     if not conversions:
-        return f"{name} ({round(grams, 1)}g)"
+        display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
+        return f"{name} ({display_grams}g)"
 
     category = conversions.get("category", "")
+    lower_name = name.lower()
 
-    # 1. Whole-piece items (Added 'meat' here for things like chicken breasts/sausage links)
-    produce_categories = ["produce_small", "piece", "produce_medium", "produce_large", "meat"]
-    if category in produce_categories and "piece" in conversions:
+    # --- SAFETY OVERRIDE: Prevent liquid/broth misclassification ---
+    if any(kw in lower_name for kw in ["broth", "water", "milk", "juice", "stock"]):
+        category = "liquid"
+    elif any(kw in lower_name for kw in ["sauce", "oil", "vinegar", "syrup"]):
+        category = "sauce_condiment"
+
+    # 1. Whole-piece items (Strictly check if category is actually a piece type)
+    piece_categories = ["produce_small", "piece", "produce_medium", "produce_large", "meat"]
+    if category in piece_categories and "piece" in conversions:
         count = round(grams / conversions["piece"])
         if count > 0:
             return f"{count} {name}"
 
-    # 2. Category-aware unit preference (Uses the dictionary to find the best fit)
-    for unit in CATEGORY_UNIT_PREFERENCE.get(category, []):
-        if unit not in conversions:
+    # 2. Category-aware unit preference (Restricted to what the category actually allows)
+    allowed_units = CATEGORY_UNIT_PREFERENCE.get(category, ["cup", "package"])
+    
+    for unit in allowed_units:
+        if unit not in conversions or not conversions[unit]:
             continue
         amount = grams / conversions[unit]
         if amount < 0.1:
@@ -229,19 +239,42 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
                 continue
             return _format_fractional_amount(amount, "cup", "cups", name)
         
-        # package/box/can/bottle/container
+        # Prevent double-printing package/box if it's already in the name string
+        if unit in lower_name:
+            return _format_fractional_amount(amount, "", "", name)
+            
         return _format_fractional_amount(amount, unit, f"{unit}s", name)
 
-    # 3. Spices measured in teaspoons (unchanged)
+    # 3. Spices, herbs, powders measured in tsp / tbsp (Upgraded for tablespoons)
     if category in ["spice", "herb", "powder"] and "cup" in conversions:
         tsp_weight = conversions["cup"] / 48
-        tsps = round((grams / tsp_weight) * 4) / 4
-        if 0 < tsps < 3:
-            frac = fractions.Fraction(tsps).limit_denominator(4)
-            whole = frac.numerator // frac.denominator
-            rem = frac.numerator % frac.denominator
-            amount_str = f"{whole} {rem}/{frac.denominator}" if whole > 0 and rem > 0 else (f"{rem}/{frac.denominator}" if rem > 0 else f"{whole}")
-            return f"{amount_str} tsp {name}"
+        total_tsps = round((grams / tsp_weight) * 4) / 4
+        
+        if 0 < total_tsps < 12: # Up to 4 tablespoons (12 tsp)
+            # If 3 teaspoons or more, cleanly convert to tablespoons
+            if total_tsps >= 3 and total_tsps % 3 == 0:
+                tbsps = int(total_tsps / 3)
+                tbsp_word = "tablespoon" if tbsps == 1 else "tablespoons"
+                return f"{tbsps} {tbsp_word} {name}"
+            
+            # Format using your culinary fraction snapper for teaspoons
+            whole = int(total_tsps)
+            rem = total_tsps - whole
+            _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - rem))
+            
+            if frac_str == "1":
+                whole += 1
+                frac_str = "0"
+                
+            if frac_str == "0":
+                amount_str = f"{whole}"
+            elif whole > 0:
+                amount_str = f"{whole} {frac_str}"
+            else:
+                amount_str = frac_str
+                
+            tsp_word = "tsp" if whole > 1 or (whole == 1 and frac_str != "0") else "tsp"
+            return f"{amount_str} {tsp_word} {name}"
 
     # 4. Clean Grams Fallback
     display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
