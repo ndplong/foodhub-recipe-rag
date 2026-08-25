@@ -202,6 +202,7 @@ def _retrieve_slot(
     exclude_recipe_ids: list[int],
     exclude_recipe_names: list[str],
     k: int,
+    user_id: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     query = _build_slot_query(slot, extra_query)
     retrieve_k = max(k * 4, 20)
@@ -209,6 +210,7 @@ def _retrieve_slot(
         "search_query": query,
         "search_type": "title",
         "k": retrieve_k,
+        "user_id": user_id,
     }
     if exclude_recipe_names:
         args["past_suggestions"] = exclude_recipe_names
@@ -307,6 +309,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
             exclude_ids,
             exclude_names,
             k,
+            user_id=payload.get("user_id"),
         )
 
     picks = _pick_ids(payload, by_slot, k)

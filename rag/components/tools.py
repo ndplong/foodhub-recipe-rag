@@ -8,6 +8,7 @@ from .models import (
 )
 from config import INGREDIENT_COLLECTION_NAME, RECIPE_COLLECTION_NAME
 from .state import STRICT_DIETS
+from rag.recipe_sync import visibility_filter
 
 def parse_quantity(quantity_str: str) -> float:
     """Converts recipe strings like '1 1/2' or '1/4' into floats."""
@@ -28,6 +29,7 @@ def suggest_recipe(
     excluded_ingredients: Optional[List[str]] = None,
     past_suggestions: Optional[List[str]] = None,
     exclude_recipe_ids: Optional[List[int]] = None,
+    user_id: Optional[int] = None,
     k: int = 10
 ):
     """
@@ -89,10 +91,14 @@ def suggest_recipe(
             )
         )
 
-    qdrant_filter = qdrant_models.Filter(
-        must=must_conditions if must_conditions else None,
-        must_not=not_condition if not_condition else None
-    )
+    vis_filter = visibility_filter(user_id)
+    if must_conditions or not_condition:
+        qdrant_filter = qdrant_models.Filter(
+            must=[vis_filter, *must_conditions] if must_conditions else [vis_filter],
+            must_not=not_condition if not_condition else None,
+        )
+    else:
+        qdrant_filter = vis_filter
     
     search_params = qdrant_models.SearchParams(
         hnsw_ef=256,
