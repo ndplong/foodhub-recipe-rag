@@ -111,6 +111,14 @@ _CULINARY_FRACTIONS = [
     (1/2, "1/2"), (5/8, "5/8"), (2/3, "2/3"), (3/4, "3/4"), (7/8, "7/8"), (1, "1"),
 ]
 
+_FINE_FRACTIONS = [
+    (0, "0"), (1/4, "1/4"), (1/2, "1/2"), (3/4, "3/4"), (1, "1"),
+]
+
+_BULK_FRACTIONS = [
+    (0, "0"), (1/4, "1/4"), (1/3, "1/3"), (1/2, "1/2"), (2/3, "2/3"), (3/4, "3/4"), (1, "1"),
+]
+
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
     parenthetical size descriptor (e.g. '(16 ounce)') from the original string."""
@@ -180,27 +188,44 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
 
     return matches
 
-def _snap_to_culinary_fraction(value: float):
-    """Snap a fractional amount to the nearest common culinary fraction (halves,
-    thirds, quarters, eighths) instead of an arbitrary denominator like 6/7."""
+def _snap_to_culinary_fraction(value: float, allow_fine: bool = False):
+    """Snaps to common fractions without being overly rigid or generating weird 1/8ths."""
+    # Round slightly to eliminate floating point noise (e.g., 2.0000000001 -> 2.0)
+    value = round(value, 3)
+    
     whole = int(value)
-    remainder = value - whole
-    _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - remainder))
+    remainder = round(value - whole, 3)
+    
+    # If it's a whole number or very close to it, drop the fraction entirely
+    if remainder < 0.05:
+        return whole, "0"
+    if remainder > 0.95:
+        return whole + 1, "0"
+
+    fractions_list = _FINE_FRACTIONS if allow_fine else _BULK_FRACTIONS
+    _, frac_str = min(fractions_list, key=lambda pair: abs(pair[0] - remainder))
+    
     if frac_str == "1":
         whole += 1
         frac_str = "0"
+        
     return whole, frac_str
 
-def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: str, name: str) -> str:
-    whole, frac_str = _snap_to_culinary_fraction(value)
+def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: str, name: str, allow_fine: bool = False) -> str:
+    whole, frac_str = _snap_to_culinary_fraction(value, allow_fine=allow_fine)
     if frac_str == "0":
         amount_str = f"{whole}"
     elif whole > 0:
         amount_str = f"{whole} {frac_str}"
     else:
         amount_str = frac_str
+    
+    # Handle empty unit words (like when the unit is already embedded in the ingredient name)
+    if not unit_word:
+        return f"{amount_str} {name}".replace("  ", " ").strip()
+        
     word = unit_word_plural if (whole > 1 or (whole == 1 and frac_str != "0")) else unit_word
-    return f"{amount_str} {word} {name}"
+    return f"{amount_str} {word} {name}".replace("  ", " ").strip()
 
 def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
     """Converts raw grams back into human-readable culinary units."""
@@ -237,7 +262,9 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         if unit == "cup":
             if amount < 0.125: # Don't use cups for less than 2 tablespoons
                 continue
-            return _format_fractional_amount(amount, "cup", "cups", name)
+            # For multi-cup liquids, restrict to clean quarters/halves
+            allow_fine = amount < 1.0 
+            return _format_fractional_amount(amount, "cup", "cups", name, allow_fine=allow_fine)
         
         # Prevent double-printing package/box if it's already in the name string
         if unit in lower_name:
