@@ -228,14 +228,18 @@ def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: st
     return f"{amount_str} {word} {name}".replace("  ", " ").strip()
 
 def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
-    """Converts raw grams back into human-readable culinary units."""
+    """Converts raw grams back into human-readable culinary units safely."""
     conversions = metadata.get("unit_conversions", {})
+    
+    # 1. Clean awkward descriptive clutter from the name (Cosmetic Fix)
+    cleaned_name = re.sub(r'^(dry|raw|fresh|cooked|frozen)\s+', '', name, flags=re.IGNORECASE).strip()
+
     if not conversions:
         display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
-        return f"{name} ({display_grams}g)"
+        return f"{cleaned_name} ({display_grams}g)"
 
     category = conversions.get("category", "")
-    lower_name = name.lower()
+    lower_name = cleaned_name.lower()
 
     # --- SAFETY OVERRIDE: Prevent liquid/broth misclassification ---
     if any(kw in lower_name for kw in ["broth", "water", "milk", "juice", "stock"]):
@@ -243,14 +247,14 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
     elif any(kw in lower_name for kw in ["sauce", "oil", "vinegar", "syrup"]):
         category = "sauce_condiment"
 
-    # 1. Whole-piece items (Strictly check if category is actually a piece type)
+    # 2. Whole-piece items (Strictly check if category is actually a piece type)
     piece_categories = ["produce_small", "piece", "produce_medium", "produce_large", "meat"]
     if category in piece_categories and "piece" in conversions:
         count = round(grams / conversions["piece"])
         if count > 0:
-            return f"{count} {name}"
+            return f"{count} {cleaned_name}"
 
-    # 2. Category-aware unit preference (Restricted to what the category actually allows)
+    # 3. Category-aware unit preference
     allowed_units = CATEGORY_UNIT_PREFERENCE.get(category, ["cup", "package"])
     
     for unit in allowed_units:
@@ -264,25 +268,25 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
                 continue
             # For multi-cup liquids, restrict to clean quarters/halves
             allow_fine = amount < 1.0 
-            return _format_fractional_amount(amount, "cup", "cups", name, allow_fine=allow_fine)
+            return _format_fractional_amount(amount, "cup", "cups", cleaned_name, allow_fine=allow_fine)
         
-        # Prevent double-printing package/box if it's already in the name string
+        # Fix the unit wiping bug! Remove the unit from the name, keep the unit word for formatting.
         if unit in lower_name:
-            return _format_fractional_amount(amount, "", "", name)
+            cleaned_name = re.sub(rf'\b{unit}\b', '', cleaned_name, flags=re.IGNORECASE).strip()
+            cleaned_name = re.sub(r'\s+', ' ', cleaned_name)
             
-        return _format_fractional_amount(amount, unit, f"{unit}s", name)
+        return _format_fractional_amount(amount, unit, f"{unit}s", cleaned_name)
 
-    # 3. Spices, herbs, powders measured in tsp / tbsp (Upgraded for tablespoons)
+    # 4. Spices, herbs, powders measured in tsp / tbsp
     if category in ["spice", "herb", "powder"] and "cup" in conversions:
         tsp_weight = conversions["cup"] / 48
         total_tsps = round((grams / tsp_weight) * 4) / 4
         
         if 0 < total_tsps < 12: # Up to 4 tablespoons (12 tsp)
-            # If 3 teaspoons or more, cleanly convert to tablespoons
             if total_tsps >= 3 and total_tsps % 3 == 0:
                 tbsps = int(total_tsps / 3)
                 tbsp_word = "tablespoon" if tbsps == 1 else "tablespoons"
-                return f"{tbsps} {tbsp_word} {name}"
+                return f"{tbsps} {tbsp_word} {cleaned_name}"
             
             # Format using your culinary fraction snapper for teaspoons
             whole = int(total_tsps)
@@ -301,11 +305,11 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
                 amount_str = frac_str
                 
             tsp_word = "tsp" if whole > 1 or (whole == 1 and frac_str != "0") else "tsp"
-            return f"{amount_str} {tsp_word} {name}"
+            return f"{amount_str} {tsp_word} {cleaned_name}"
 
-    # 4. Clean Grams Fallback
+    # 5. Clean Grams Fallback
     display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
-    return f"{name} ({display_grams}g)"
+    return f"{cleaned_name} ({display_grams}g)"
 
 def _find_stale_references(steps: list[str], removed_raw_phrases: list[str], current_names: list[str]) -> list[str]:
     """Deterministically flag steps that still mention an ingredient that was removed/substituted out."""
