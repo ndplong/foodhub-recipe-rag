@@ -93,7 +93,7 @@ CATEGORY_UNIT_PREFERENCE = {
     "grain": ["package", "box", "cup"],
     "noodle": ["package", "box"],
     "liquid": ["cup", "bottle", "container"],
-    "oil": ["bottle", "cup"],
+    "oil": ["cup", "bottle"],
     "spice": ["cup"],
     "herb": ["cup"],
     "wrapper": ["package"],
@@ -102,7 +102,7 @@ CATEGORY_UNIT_PREFERENCE = {
     "produce_medium": ["piece"],
     "produce_large": ["piece"],
     "meat": ["piece", "package"], 
-    "sauce_condiment": ["bottle", "container", "cup"],
+    "sauce_condiment": ["cup", "bottle", "container"],
     "piece": ["piece"],
 }
 
