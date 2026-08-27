@@ -33,7 +33,13 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    if not any([args.ingest, args.ingest_recipes, args.ingest_ingredients]):
+    if not any(
+        [
+            args.ingest,
+            args.ingest_recipes,
+            args.ingest_ingredients,
+        ]
+    ):
         parser.print_help()
         print("\nExample: python pipeline.py --ingest")
         return

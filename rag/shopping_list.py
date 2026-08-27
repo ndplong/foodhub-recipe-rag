@@ -1,90 +1,43 @@
-"""Assign recipe aisles once; shopping-list LLM only merges same-aisle lines."""
+"""Group shopping lists by USDA aisle; LLM only merges same-aisle lines."""
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
-
-from rag.components.models import small_llm
-from rag.components.prompts import aisle_merge_prompt, assign_aisles_prompt
-from rag.components.state import AisleMergeResult, RecipeAisleAssignment
 
 logger = logging.getLogger(__name__)
 
-AISLE_KEYS = (
-    "produce",
-    "meat",
-    "seafood",
-    "dairy",
-    "bakery",
-    "pantry",
-    "spices",
-    "frozen",
-    "other",
-)
-
-_AISLE_LABELS = {
-    "en": {
-        "produce": "Produce",
-        "meat": "Meat",
-        "seafood": "Seafood",
-        "dairy": "Dairy & eggs",
-        "bakery": "Bakery",
-        "pantry": "Pantry",
-        "spices": "Spices",
-        "frozen": "Frozen",
-        "other": "Other",
-    },
-    "vi": {
-        "produce": "Rau củ",
-        "meat": "Thịt",
-        "seafood": "Hải sản",
-        "dairy": "Sữa & trứng",
-        "bakery": "Bánh mì",
-        "pantry": "Đồ khô",
-        "spices": "Gia vị",
-        "frozen": "Đông lạnh",
-        "other": "Khác",
-    },
-}
-
-
-def _locale_key(language: str) -> str:
-    return "vi" if str(language).lower().startswith("vi") else "en"
-
-
-def _aisle_label(aisle_key: str, language: str) -> str:
-    table = _AISLE_LABELS[_locale_key(language)]
-    key = aisle_key if aisle_key in AISLE_KEYS else "other"
-    return table.get(key, table["other"])
-
-
-def _coerce_aisle(value: Any) -> str:
-    raw = str(value or "").strip().casefold()
-    return raw if raw in AISLE_KEYS else "other"
-
-
-def _align_aisle_keys(count: int, keys: list | None) -> list[str]:
-    aligned = [_coerce_aisle(key) for key in (keys or [])]
-    if len(aligned) < count:
-        aligned.extend(["other"] * (count - len(aligned)))
-    return aligned[:count]
+DEFAULT_AISLE = "Other"
+_SLUG_NOISE = re.compile(r"[^a-z0-9]+")
+_MAX_UNIQUE_LINES_PER_ITEM = 3
 
 
 def _clean_text(value: Any) -> str:
     return " ".join(str(value or "").split())
 
 
-def assign_aisles(payload: dict[str, Any]) -> dict[str, Any]:
-    lines = [_clean_text(line) for line in (payload.get("ingredients") or []) if _clean_text(line)]
-    if not lines:
-        return {"aisle_keys": []}
-    numbered = "\n".join(f"[{index}] {line}" for index, line in enumerate(lines))
-    chain = assign_aisles_prompt | small_llm.with_structured_output(RecipeAisleAssignment)
-    result: RecipeAisleAssignment = chain.invoke(
-        {"lines_str": numbered, "count": len(lines)}
-    )
-    return {"aisle_keys": _align_aisle_keys(len(lines), result.aisle_keys)}
+def _coerce_aisle(value: Any) -> str:
+    raw = str(value or "").strip()
+    return raw or DEFAULT_AISLE
+
+
+def _aisle_slug(aisle: str) -> str:
+    slug = _SLUG_NOISE.sub("-", _coerce_aisle(aisle).casefold()).strip("-")
+    return slug or "other"
+
+
+def _align_aisles(count: int, keys: list | None) -> list[str]:
+    aligned = [_coerce_aisle(key) for key in (keys or [])]
+    if len(aligned) < count:
+        aligned.extend([DEFAULT_AISLE] * (count - len(aligned)))
+    return aligned[:count]
+
+
+def _recipe_aisles(recipe: dict[str, Any], count: int) -> list[str]:
+    # FoodHub_API sends USDA foodCategory names in `aisles`.
+    # Older clients sent supermarket keys in `aisle_keys`.
+    return _align_aisles(count, recipe.get("aisles") or recipe.get("aisle_keys"))
 
 
 def _index_lines(recipes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -98,8 +51,8 @@ def _index_lines(recipes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         planned = float(recipe.get("planned_servings") or 1)
         estimated = recipe.get("estimated_servings")
         lines = [_clean_text(line) for line in (recipe.get("ingredients") or []) if _clean_text(line)]
-        keys = _align_aisle_keys(len(lines), recipe.get("aisle_keys"))
-        for line, aisle_key in zip(lines, keys):
+        aisles = _recipe_aisles(recipe, len(lines))
+        for line, aisle in zip(lines, aisles):
             indexed.append(
                 {
                     "index": len(indexed),
@@ -108,7 +61,8 @@ def _index_lines(recipes: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "planned_servings": planned,
                     "estimated_servings": estimated,
                     "line": line,
-                    "aisle_key": aisle_key,
+                    "aisle": aisle,
+                    "aisle_key": _aisle_slug(aisle),
                 }
             )
     return indexed
@@ -142,9 +96,6 @@ def _format_merge_lines(lines: list[dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
-_MAX_UNIQUE_LINES_PER_ITEM = 3
-
-
 def _merge_accepted(indexes: list[int], by_index: dict[int, dict[str, Any]], name: str) -> bool:
     """Drop LLM groups that dumped a whole recipe/aisle into one row."""
     if not indexes:
@@ -170,6 +121,10 @@ def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, A
     by_index = {int(row["index"]): row for row in lines}
     allowed = set(by_index)
     try:
+        from rag.components.models import small_llm
+        from rag.components.prompts import aisle_merge_prompt
+        from rag.components.state import AisleMergeResult
+
         chain = aisle_merge_prompt | small_llm.with_structured_output(AisleMergeResult)
         result: AisleMergeResult = chain.invoke(
             {
@@ -221,19 +176,19 @@ def group_shopping_list(payload: dict[str, Any]) -> dict[str, Any]:
     if not indexed:
         return {"groups": []}
 
-    buckets: dict[str, list[dict[str, Any]]] = {key: [] for key in AISLE_KEYS}
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    labels: dict[str, str] = {}
     for row in indexed:
-        buckets[row["aisle_key"]].append(row)
+        key = row["aisle_key"]
+        buckets.setdefault(key, []).append(row)
+        labels.setdefault(key, row["aisle"])
 
     groups = []
-    for aisle_key in AISLE_KEYS:
-        lines = buckets[aisle_key]
-        if not lines:
-            continue
+    for aisle_key, lines in buckets.items():
         groups.append(
             {
                 "aisle_key": aisle_key,
-                "aisle": _aisle_label(aisle_key, language),
+                "aisle": labels[aisle_key],
                 "items": _merge_aisle(lines, language),
             }
         )

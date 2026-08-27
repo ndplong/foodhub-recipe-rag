@@ -18,7 +18,6 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY main.py rag_service.py config.py pipeline.py ./
 COPY scripts ./scripts
 COPY rag ./rag
-COPY data_preprocess ./data_preprocess
 
 RUN chmod +x /app/scripts/entrypoint.sh
 

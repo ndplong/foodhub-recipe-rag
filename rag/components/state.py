@@ -86,12 +86,6 @@ class DayMealPicks(BaseModel):
     dinner: List[str] = Field(default_factory=list)
 
 
-class RecipeAisleAssignment(BaseModel):
-    """One aisle_key per ingredient line, same order as the input list."""
-
-    aisle_keys: List[str] = Field(default_factory=list)
-
-
 class AisleMergeItem(BaseModel):
     name: str
     quantity_text: str = ""

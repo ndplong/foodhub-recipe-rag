@@ -64,6 +64,8 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
         values=[float(v) for v in sparse_weights.values()],
     )
 
+    mapped = list(payload.get("mapped_ingredients") or [])
+
     qdrant_payload = {
         "RecipeId": recipe_id,
         "RecipeName": title,
@@ -72,7 +74,7 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
         "directions": directions,
         "ner": list(payload.get("ner") or []),
         "dietary_restrictions": list(payload.get("dietary_restrictions") or []),
-        "mapped_ingredients": list(payload.get("mapped_ingredients") or []),
+        "mapped_ingredients": mapped,
         "visibility": visibility,
         "owner_id": owner_id,
         "page_content": page_content,

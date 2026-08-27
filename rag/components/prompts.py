@@ -756,23 +756,6 @@ meal_day_pick_prompt = ChatPromptTemplate.from_messages([
 ])
 
 
-assign_aisles_prompt = ChatPromptTemplate.from_messages([
-    ("system", """
-    Assign each recipe ingredient line to one supermarket aisle_key.
-
-    Return aisle_keys: a list of EXACTLY {count} strings, in the same order as the numbered lines.
-
-    Each value MUST be one of: produce, meat, seafood, dairy, bakery, pantry, spices, frozen, other
-
-    Pick the aisle a shopper would walk to for that line. If you are not sure, use other.
-    Do not skip, reorder, or add lines.
-
-    LINES:
-    {lines_str}
-    """),
-])
-
-
 aisle_merge_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     These grocery lines are already in the same supermarket aisle.
