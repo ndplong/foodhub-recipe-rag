@@ -58,6 +58,8 @@ def test_align_keeps_dataset_ner_for_chicken_stock():
 def test_align_falls_back_to_cleaned_raw_without_ner():
     pairs = align_ingredients(RECIPE_7401_LINES, [])
     assert pairs[0][1] == "chicken stock"
+    assert pairs[4][1] == "lime leaves"
+    assert pairs[7][1] == "white fish"
 
 
 def test_textrag_category_drop_counts_liquids_as_solid():
@@ -96,28 +98,28 @@ def test_recipe_7401_matches_csv():
     ]
 
 
-def test_qdrant_fills_cache_miss(monkeypatch):
+def test_recipe_7401_without_ner_sends_cache_keys():
     catalog = load_catalog_index()
-    paprika = next(
-        row for row in catalog.rows if "paprika" in (row.name or "").lower()
+    _lines, ner, mapped, _servings = map_ingredient_lines(
+        lines=RECIPE_7401_LINES,
+        catalog=catalog,
     )
-    assert "smoked paprika" not in load_id_map()
+    assert ner[4] == "lime leaves"
+    assert ner[7] == "white fish"
+    assert mapped[4]["mapped_id"] == 168155
+    assert mapped[7]["mapped_id"] == 173711
 
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_ids",
-        lambda queries: {str(q).lower(): paprika.id for q in queries},
-    )
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_id",
-        lambda query: paprika.id,
-    )
 
-    _lines, _ner, mapped, _servings = map_ingredient_lines(
+def test_smoked_paprika_aligns_to_paprika_cache():
+    catalog = load_catalog_index()
+    paprika_id = load_id_map()["paprika"]
+    _lines, ner, mapped, _servings = map_ingredient_lines(
         lines=["1 tablespoon smoked paprika"],
         ner=["smoked paprika"],
         catalog=catalog,
     )
-    assert mapped[0]["mapped_id"] == paprika.id
+    assert ner[0] == "paprika"
+    assert mapped[0]["mapped_id"] == paprika_id
 
 
 def test_qdrant_miss_skips_fuzzy(monkeypatch):

@@ -125,6 +125,10 @@ NOISE_WORDS = [
 NOISE_PATTERN = re.compile(r"\b(" + "|".join(NOISE_WORDS) + r")\b", flags=re.IGNORECASE)
 
 TOOL_KEYWORDS = ["mixer", "bowl", "pan", "scraper", "oven", "attachment", "skillet", "foil"]
+_TOOL_NER_PATTERN = re.compile(
+    r"\b(" + "|".join(re.escape(word) for word in TOOL_KEYWORDS) + r")\b",
+    flags=re.IGNORECASE,
+)
 
 _GARBAGE_NER = {"a", "an", "the", "hi", "no", "yes", "and", "or", "with", "for", "some", "few", "any", "favorite"}
 
@@ -325,13 +329,65 @@ def _is_garbage_ner(ner_str: str, raw_str: str) -> bool:
         return True
     if any(char in ner_str for char in ["$", "=", "+", "@", "#", "(", ")", '"']):
         return True
-    if any(tool in ner_str for tool in TOOL_KEYWORDS):
+    if _TOOL_NER_PATTERN.search(ner_str):
         return True
     if not any(word in raw_str for word in ner_str.split()):
         return True
     if ner_str.endswith(":"):
         return True
     return False
+
+
+_TRAILING_CUT_WORDS = {
+    "fillet",
+    "fillets",
+    "cube",
+    "cubes",
+    "slice",
+    "slices",
+    "strip",
+    "strips",
+    "chunk",
+    "chunks",
+    "ring",
+    "rings",
+    "wedge",
+    "wedges",
+    "cutlet",
+    "cutlets",
+    "steak",
+    "steaks",
+}
+
+
+def cache_aligned_key(key: str) -> str:
+    """Map a raw/NER phrase onto a cache key by dropping modifiers, not the food.
+
+    `kaffir lime leaves` → `lime leaves`, `white fish fillets` → `white fish`.
+    Do not turn `chicken wing` into `chicken`.
+    """
+    id_map = load_id_map()
+    key = str(key or "").lower().strip()
+    if not key:
+        return key
+    if key in id_map:
+        return key
+    tokens = [token for token in re.split(r"[^a-z0-9]+", key) if token]
+    if not tokens:
+        return key
+
+    trimmed = list(tokens)
+    while len(trimmed) > 1 and trimmed[-1] in _TRAILING_CUT_WORDS:
+        trimmed.pop()
+        candidate = " ".join(trimmed)
+        if candidate in id_map:
+            return candidate
+
+    for start in range(len(trimmed)):
+        candidate = " ".join(trimmed[start:])
+        if candidate in id_map:
+            return candidate
+    return key
 
 
 def align_ingredients(raws: list[str], ners: list[str] | None) -> list[tuple[str, str]]:
@@ -342,6 +398,7 @@ def align_ingredients(raws: list[str], ners: list[str] | None) -> list[tuple[str
         ner_str = str(ner).strip().lower()
         if _is_garbage_ner(ner_str, raw_str):
             ner_str = clean_search_text(raw)
+        ner_str = cache_aligned_key(ner_str)
         pairs.append((str(raw), ner_str))
     return pairs
 
