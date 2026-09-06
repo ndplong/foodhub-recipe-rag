@@ -32,7 +32,7 @@ def lookup_ingredient_ids(queries: Iterable[str]) -> dict[str, int]:
     try:
         from rag.ingredient_lookup import lookup_ingredient_hits
 
-        hits = lookup_ingredient_hits(unique, k=1)
+        hits = lookup_ingredient_hits(unique)
     except Exception:
         return found
 

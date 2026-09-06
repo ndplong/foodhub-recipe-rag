@@ -32,8 +32,8 @@ from rag.aisle import aisle_for_mapped_id
 from rag.ingredient_qdrant import (
     lookup_ingredient_id,
     lookup_ingredient_ids,
-    qdrant_queried,
 )
+from rag.ingredient_tokens import name_covers_query
 from rag.ingredient_units import (
     CATEGORY_DEFAULTS,
     CATEGORY_MAX_PER_SERVING,
@@ -520,14 +520,14 @@ def match_ingredient(
     qdrant_id = lookup_ingredient_id(key)
     if qdrant_id:
         row = _lookup_by_id(qdrant_id, catalog)
-        if row is not None:
+        if row is not None and name_covers_query(
+            key, row.name, row.natural_name or ""
+        ):
             return row
 
     exact = _exact_from_catalog(catalog, key)
     if exact is not None:
         return exact
-    if qdrant_queried(key):
-        return None
     return _fuzzy_from_catalog(catalog, key)
 
 

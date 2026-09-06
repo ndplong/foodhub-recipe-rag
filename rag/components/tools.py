@@ -434,7 +434,18 @@ def search_ingredient_hybrid_batch(
 
 def calculate_nutrition(payload: dict, grams: float) -> dict:
     multiplier = grams / 100.0
-    ignore = {"ID", "Name", "mapped_id"}
+    ignore = {
+        "ID",
+        "Name",
+        "mapped_id",
+        "NaturalName",
+        "dietary_tags",
+        "unit_conversions",
+        "page_content",
+        "category",
+        "RecipeId",
+        "RecipeName",
+    }
     result = {}
     for k, v in payload.items():
         if k in ignore:

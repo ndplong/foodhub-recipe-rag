@@ -134,10 +134,6 @@ def test_qdrant_miss_skips_fuzzy(monkeypatch):
         "rag.ingredient_mapper.lookup_ingredient_id",
         lambda query: None,
     )
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.qdrant_queried",
-        lambda query: True,
-    )
 
     try:
         map_ingredient_lines(
@@ -148,4 +144,31 @@ def test_qdrant_miss_skips_fuzzy(monkeypatch):
     except HTTPException as exc:
         assert exc.status_code == 400
         return
-    raise AssertionError("Qdrant miss should not fuzzy-map roasting pan")
+    raise AssertionError("roasting pan should not map to a food")
+
+
+def test_qdrant_frog_legs_is_rejected_for_chicken_wing(monkeypatch):
+    catalog = load_catalog_index()
+    frog = catalog.by_id[168148]
+    assert "frog" in frog.name.lower()
+    assert "chicken wing" not in load_id_map()
+
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_ids",
+        lambda queries: {str(q).lower(): frog.id for q in queries},
+    )
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_id",
+        lambda query: frog.id,
+    )
+
+    _lines, ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 chicken wing", "250 gram rice"],
+        catalog=catalog,
+    )
+    assert ner[0] == "chicken wing"
+    assert mapped[0]["mapped_id"] != frog.id
+    assert "wing" in mapped[0]["mapped_name"].lower()
+    assert "chicken" in mapped[0]["mapped_name"].lower()
+    assert mapped[1]["mapped_id"] == 168875
+    assert mapped[1]["total_grams"] == 250.0
