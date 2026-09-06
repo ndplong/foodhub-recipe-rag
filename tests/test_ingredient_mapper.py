@@ -1,0 +1,151 @@
+"""Mapper should reproduce TextRAG recipes.csv (NER key + clamps)."""
+
+from __future__ import annotations
+
+import csv
+import json
+
+from rag.ingredient_mapper import (
+    align_ingredients,
+    apply_adaptive_clamps,
+    load_catalog_index,
+    load_id_map,
+    map_ingredient_lines,
+    recipe_data_root,
+)
+
+RECIPE_7401_LINES = [
+    "1 cup chicken stock or 1 cup fish stock",
+    "2 cups coconut milk",
+    "1 tablespoon fish sauce",
+    "1 tablespoon sugar",
+    "4 kaffir lime leaves",
+    "1 stalk lemongrass",
+    "1 small red chile",
+    "4 white fish fillets",
+    "1 tablespoon lime juice",
+]
+
+RECIPE_7401_NER = [
+    "chicken",
+    "coconut milk",
+    "fish sauce",
+    "sugar",
+    "lime leaves",
+    "stalk lemongrass",
+    "red chile",
+    "white fish",
+    "lime juice",
+]
+
+
+def _csv_recipe(recipe_id: str) -> dict:
+    path = recipe_data_root() / "recipes.csv"
+    csv.field_size_limit(10**7)
+    with path.open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if str(row.get("id")) == recipe_id:
+                return row
+    raise AssertionError(f"recipe {recipe_id} not in recipes.csv")
+
+
+def test_align_keeps_dataset_ner_for_chicken_stock():
+    pairs = align_ingredients(RECIPE_7401_LINES, RECIPE_7401_NER)
+    assert [ner for _, ner in pairs] == RECIPE_7401_NER
+    assert pairs[0][1] == "chicken"
+
+
+def test_align_falls_back_to_cleaned_raw_without_ner():
+    pairs = align_ingredients(RECIPE_7401_LINES, [])
+    assert pairs[0][1] == "chicken stock"
+
+
+def test_textrag_category_drop_counts_liquids_as_solid():
+    items = [
+        {"mapped_id": 1, "mapped_name": "broth", "total_grams": 240, "category": "produce_medium"},
+        {"mapped_id": 2, "mapped_name": "milk", "total_grams": 480, "category": "produce_medium"},
+        {"mapped_id": 3, "mapped_name": "fish", "total_grams": 80, "category": "produce_medium"},
+    ]
+    mapped, servings = apply_adaptive_clamps(items)
+    assert servings == 2
+    assert mapped[0]["total_grams"] == 240.0
+    assert mapped[0]["grams_per_serving"] == 120.0
+
+
+def test_recipe_7401_matches_csv():
+    row = _csv_recipe("7401")
+    expected = json.loads(row["mapped_ingredients"])
+    catalog = load_catalog_index()
+    id_map = load_id_map()
+    for key in RECIPE_7401_NER:
+        assert key in id_map, f"missing cache entry for {key!r}"
+
+    _lines, ner, mapped, servings = map_ingredient_lines(
+        lines=RECIPE_7401_LINES,
+        ner=RECIPE_7401_NER,
+        catalog=catalog,
+    )
+
+    assert ner == RECIPE_7401_NER
+    assert servings == int(row["estimated_servings"])
+    assert [item["mapped_id"] for item in mapped] == [item["mapped_id"] for item in expected]
+    assert [item["mapped_name"] for item in mapped] == [item["mapped_name"] for item in expected]
+    assert [item["total_grams"] for item in mapped] == [item["total_grams"] for item in expected]
+    assert [item["grams_per_serving"] for item in mapped] == [
+        item["grams_per_serving"] for item in expected
+    ]
+
+
+def test_qdrant_fills_cache_miss(monkeypatch):
+    catalog = load_catalog_index()
+    paprika = next(
+        row for row in catalog.rows if "paprika" in (row.name or "").lower()
+    )
+    assert "smoked paprika" not in load_id_map()
+
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_ids",
+        lambda queries: {str(q).lower(): paprika.id for q in queries},
+    )
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_id",
+        lambda query: paprika.id,
+    )
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 tablespoon smoked paprika"],
+        ner=["smoked paprika"],
+        catalog=catalog,
+    )
+    assert mapped[0]["mapped_id"] == paprika.id
+
+
+def test_qdrant_miss_skips_fuzzy(monkeypatch):
+    from fastapi import HTTPException
+
+    catalog = load_catalog_index()
+    assert "roasting pan" not in load_id_map()
+
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_ids",
+        lambda queries: {},
+    )
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.lookup_ingredient_id",
+        lambda query: None,
+    )
+    monkeypatch.setattr(
+        "rag.ingredient_mapper.qdrant_queried",
+        lambda query: True,
+    )
+
+    try:
+        map_ingredient_lines(
+            lines=["1 roasting pan"],
+            ner=["roasting pan"],
+            catalog=catalog,
+        )
+    except HTTPException as exc:
+        assert exc.status_code == 400
+        return
+    raise AssertionError("Qdrant miss should not fuzzy-map roasting pan")

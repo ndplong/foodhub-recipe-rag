@@ -40,15 +40,28 @@ def _build_page_content(title: str, ingredients: list, directions: list) -> str:
 
 
 def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
-    """Embed and upsert a single recipe point. Point id = recipe_id."""
+    """Map ingredients if needed, then embed and upsert. Point id = recipe_id."""
+    from rag.ingredient_mapper import map_ingredient_lines
+
     recipe_id = int(payload["recipe_id"])
     title = str(payload.get("title") or "Untitled")
-    ingredients = list(payload.get("ingredients") or [])
+    ingredients = [str(line).strip() for line in (payload.get("ingredients") or []) if str(line).strip()]
     directions = list(payload.get("directions") or [])
     visibility = str(payload.get("visibility") or "public")
     owner_id = payload.get("owner_id")
     if owner_id is not None:
         owner_id = int(owner_id)
+
+    ner = [str(item) for item in (payload.get("ner") or [])]
+    servings = payload.get("estimated_servings")
+    mapped = list(payload.get("mapped_ingredients") or [])
+    remap = bool(payload.get("remap"))
+    if remap or not mapped:
+        ingredients, ner, mapped, servings = map_ingredient_lines(
+            ingredients,
+            estimated_servings=servings,
+            ner=ner or None,
+        )
 
     page_content = _build_page_content(title, ingredients, directions)
     encoded = embedding_model.encode(
@@ -64,15 +77,13 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
         values=[float(v) for v in sparse_weights.values()],
     )
 
-    mapped = list(payload.get("mapped_ingredients") or [])
-
     qdrant_payload = {
         "RecipeId": recipe_id,
         "RecipeName": title,
-        "estimated_servings": payload.get("estimated_servings") or 1,
+        "estimated_servings": servings or 1,
         "ingredients": ingredients,
         "directions": directions,
-        "ner": list(payload.get("ner") or []),
+        "ner": ner,
         "dietary_restrictions": list(payload.get("dietary_restrictions") or []),
         "mapped_ingredients": mapped,
         "visibility": visibility,
@@ -92,7 +103,14 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
             )
         ],
     )
-    return {"ok": True, "recipe_id": recipe_id}
+    return {
+        "ok": True,
+        "recipe_id": recipe_id,
+        "ingredients": ingredients,
+        "ner": ner,
+        "estimated_servings": servings,
+        "mapped_ingredients": mapped,
+    }
 
 
 def delete_recipe_document(recipe_id: int) -> dict[str, Any]:

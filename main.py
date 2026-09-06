@@ -112,11 +112,16 @@ class RecipeUpsertRequest(BaseModel):
     dietary_restrictions: list[str] = []
     owner_id: Optional[int] = None
     visibility: Literal["private", "public"] = "private"
+    remap: bool = False
 
 
 class RecipeUpsertResponse(BaseModel):
     ok: bool = True
     recipe_id: int
+    ingredients: list[str] = []
+    ner: list[str] = []
+    estimated_servings: Optional[int] = None
+    mapped_ingredients: list[MappedIngredientPayload] = []
 
 
 class MealDaySuggestRequest(BaseModel):
@@ -174,6 +179,22 @@ class ShoppingListGroupOut(BaseModel):
 
 class ShoppingListGroupResponse(BaseModel):
     groups: list[ShoppingListGroupOut] = []
+
+
+class IngredientLookupRequest(BaseModel):
+    queries: list[str] = Field(min_length=1)
+    k: int = Field(default=1, ge=1, le=8)
+
+
+class IngredientLookupHit(BaseModel):
+    query: str
+    mapped_id: Optional[int] = None
+    mapped_name: str = ""
+    score: Optional[float] = None
+
+
+class IngredientLookupResponse(BaseModel):
+    results: list[IngredientLookupHit] = []
 
 
 @app.get("/health")
@@ -291,10 +312,13 @@ def meals_group_shopping_list(body: ShoppingListGroupRequest):
 
 @app.post("/v1/recipes/upsert", response_model=RecipeUpsertResponse)
 def upsert_recipe(body: RecipeUpsertRequest):
+    """Map ingredient lines if needed, then upsert the recipe point in Qdrant."""
     if not models_ready():
         raise HTTPException(status_code=503, detail="Models are not ready")
     try:
         result = upsert_recipe_document(body.model_dump())
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Recipe upsert failed: {exc}") from exc
     return RecipeUpsertResponse(**result)
@@ -309,3 +333,19 @@ def delete_recipe(recipe_id: int):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Recipe delete failed: {exc}") from exc
     return RecipeUpsertResponse(ok=True, recipe_id=recipe_id)
+
+
+@app.post("/v1/ingredients/lookup", response_model=IngredientLookupResponse)
+def lookup_ingredients(body: IngredientLookupRequest):
+    """Map free-text ingredient names to USDA ids via Qdrant hybrid search."""
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+    from rag.ingredient_lookup import lookup_ingredient_hits
+
+    try:
+        hits = lookup_ingredient_hits(body.queries, k=body.k)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Ingredient lookup failed: {exc}"
+        ) from exc
+    return IngredientLookupResponse(results=[IngredientLookupHit(**hit) for hit in hits])
