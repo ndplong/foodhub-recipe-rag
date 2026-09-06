@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
+import threading
+from typing import Any
 
 import httpx
 import numpy as np
@@ -18,6 +19,8 @@ EMBEDDING_BASE_URL = os.getenv(
     "EMBEDDING_BASE_URL", "http://host.docker.internal:8005"
 ).rstrip("/")
 EMBEDDING_HTTP_TIMEOUT = float(os.getenv("EMBEDDING_HTTP_TIMEOUT", "120"))
+EMBEDDING_MAX_CONCURRENT = max(1, int(os.getenv("EMBEDDING_MAX_CONCURRENT", "1")))
+_encode_gate = threading.Semaphore(EMBEDDING_MAX_CONCURRENT)
 
 
 class HttpBgeM3Client:
@@ -78,7 +81,11 @@ def get_embedding_model():
 
     if EMBEDDING_BACKEND in {"http", "remote", "mac"}:
         logger.info("Embedding backend=http url=%s", EMBEDDING_BASE_URL)
-        print(f"---> Embedding via HTTP {EMBEDDING_BASE_URL} (native Mac MPS)", flush=True)
+        print(
+            f"---> Embedding via HTTP {EMBEDDING_BASE_URL} "
+            f"(max_concurrent={EMBEDDING_MAX_CONCURRENT})",
+            flush=True,
+        )
         _embedding_model = HttpBgeM3Client(EMBEDDING_BASE_URL)
         return _embedding_model
 
@@ -92,7 +99,8 @@ def get_embedding_model():
         device,
     )
     print(
-        f"---> Embedding local {INGREDIENT_EMBEDDING_MODEL_NAME} on {device}",
+        f"---> Embedding local {INGREDIENT_EMBEDDING_MODEL_NAME} on {device} "
+        f"(max_concurrent={EMBEDDING_MAX_CONCURRENT})",
         flush=True,
     )
     _embedding_model = BGEM3FlagModel(
@@ -107,7 +115,8 @@ class _LazyEmbeddingProxy:
     """Module-level proxy so `from models import embedding_model` stays valid."""
 
     def encode(self, *args: Any, **kwargs: Any) -> Any:
-        return get_embedding_model().encode(*args, **kwargs)
+        with _encode_gate:
+            return get_embedding_model().encode(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(get_embedding_model(), name)
