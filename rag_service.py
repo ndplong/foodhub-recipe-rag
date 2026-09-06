@@ -4,6 +4,12 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from rag.components.context import (
+    apply_graph_state,
+    dicts_to_messages,
+    messages_to_dicts,
+    snapshot_graph_state,
+)
 from rag.components.prompts import welcome_prompt
 from rag.components.models import small_llm
 from rag.components.language import normalize_language_code, reply_language_name
@@ -14,22 +20,6 @@ def _thread_id(payload: dict[str, Any]) -> str:
     if not thread_id:
         raise ValueError("session_id is required")
     return str(thread_id)
-
-
-def _to_lc(history: list) -> list:
-    messages = []
-    for item in history:
-        if isinstance(item, dict):
-            role = item.get("role")
-            content = str(item.get("content") or "")
-        else:
-            role = getattr(item, "role", None)
-            content = str(getattr(item, "content", "") or "")
-        if role == "user":
-            messages.append(HumanMessage(content=content))
-        else:
-            messages.append(AIMessage(content=content))
-    return messages
 
 
 def _build_user_profile(payload: dict[str, Any]) -> dict[str, Any]:
@@ -127,15 +117,56 @@ def _last_ai_text(state: dict[str, Any]) -> str:
         content = getattr(msg, "content", None)
         if content and getattr(msg, "type", None) == "ai":
             return content
-        # AIMessage fallback
         if msg.__class__.__name__ == "AIMessage" and content:
             return content
     return ""
 
 
-def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
+def _context_payload(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "summarized_messages": messages_to_dicts(state.get("messages") or []),
+        "graph_state": snapshot_graph_state(state),
+    }
+
+
+def _hydrate_chat_inputs(payload: dict[str, Any]) -> dict[str, Any]:
+    profile = _build_user_profile(payload)
+    reply_language = normalize_language_code(
+        payload.get("language") or payload.get("user_language")
+    )
+    user_text = str(payload.get("message") or "")
+    selected_option_index = payload.get("selected_option_index")
+    history = dicts_to_messages(payload.get("conversation_history") or [])
+    inputs = apply_graph_state(payload.get("graph_state") or {})
+    inputs.update(
+        {
+            "user_profile": profile,
+            "user_id": payload.get("user_id"),
+            "user_language": reply_language,
+        }
+    )
+
+    if selected_option_index is not None:
+        inputs["messages"] = history + [
+            HumanMessage(content=str(selected_option_index))
+        ]
+        inputs["selected_name_or_index"] = str(selected_option_index)
+    else:
+        extra = [HumanMessage(content=user_text)] if user_text else []
+        inputs["messages"] = history + extra
+
+    if not inputs.get("phase"):
+        inputs["phase"] = "gather"
+    return inputs
+
+
+def _invoke_stateless(inputs: dict[str, Any]) -> dict[str, Any]:
     from rag.agent import app as rag_app
 
+    return rag_app.invoke(inputs) or {}
+
+
+def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     thread_id = _thread_id(payload)
     profile = _build_user_profile(payload)
     known = _known_info(payload)
@@ -159,28 +190,18 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         "reply_language": reply_language_name(reply_language),
     }).content.strip()
 
-    config = {"configurable": {"thread_id": thread_id}}
-    rag_app.update_state(
-        config,
+    state = apply_graph_state({})
+    state.update(
         {
             "messages": [AIMessage(content=reply)],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
             "user_language": reply_language,
             "phase": "gather",
-            "candidate_recipes": [],
-            "retrieved_recipes": [],
-            "ready_for_rag": False,
             "mode": "clarify",
-            "current_recipe": {},
-            "current_recipe_ingredients": [],
-            "total_nutrition": {},
-        },
+        }
     )
-
-    print(
-        f"--- WELCOME: session_id={thread_id} | language={reply_language} ---"
-    )
+    print(f"--- WELCOME: session_id={thread_id} | language={reply_language} ---")
 
     return {
         "session_id": thread_id,
@@ -188,77 +209,45 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         "phase": "gather",
         "known_info": known,
         "recipes": [],
+        **_context_payload(state),
     }
 
 
 def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
-    from rag.agent import app as rag_app
-
     thread_id = _thread_id(payload)
-    history = payload.get("conversation_history") or []
-    config = {"configurable": {"thread_id": thread_id}}
-    profile = _build_user_profile(payload)
-    reply_language = normalize_language_code(
-        payload.get("language") or payload.get("user_language")
-    )
     user_text = str(payload.get("message") or "")
-
-    existing = rag_app.get_state(config)
-    has_checkpoint = bool(existing.values and existing.values.get("messages"))
-
     selected_option_index = payload.get("selected_option_index")
+    graph_state = payload.get("graph_state") or {}
+    pending_options = graph_state.get("pending_modification_options") or []
 
     if selected_option_index is not None:
-        pending_options = (existing.values or {}).get("pending_modification_options") or []
         if not (1 <= int(selected_option_index) <= len(pending_options)):
-            # Out of range / stale selection — don't touch the graph at all.
+            stale = apply_graph_state(graph_state)
+            stale["phase"] = "await_modification_selection"
+            stale["messages"] = dicts_to_messages(
+                payload.get("conversation_history") or []
+            )
             return {
                 "session_id": thread_id,
                 "reply": "That option isn't available anymore — here are the current choices again.",
                 "phase": "await_modification_selection",
-                "recipes": _recipes_for_response(existing.values or {}),
+                "recipes": _recipes_for_response(stale),
                 "options": pending_options or None,
+                **_context_payload(stale),
             }
-        inputs: dict[str, Any] = {
-            "turn_action": "select_modification",
-            "selected_name_or_index": str(selected_option_index),
-            "user_profile": profile,
-            "user_id": payload.get("user_id"),
-            "user_language": reply_language,
-        }
-    elif has_checkpoint:
-        inputs = {
-            "messages": [HumanMessage(content=user_text)],
-            "user_profile": profile,
-            "user_id": payload.get("user_id"),
-            "user_language": reply_language,
-        }
-        if not existing.values.get("phase"):
-            inputs["phase"] = "gather"
-    else:
-        inputs = {
-            "messages": _to_lc(history) + [HumanMessage(content=user_text)],
-            "user_profile": profile,
-            "user_id": payload.get("user_id"),
-            "user_language": reply_language,
-            "phase": "gather",
-            "candidate_recipes": [],
-            "ready_for_rag": False,
-        }
 
+    inputs = _hydrate_chat_inputs(payload)
     print(
         f"--- RAG DEBUG: session_id={thread_id} | "
-        f"checkpoint={has_checkpoint} | "
-        f"language={reply_language} | "
-        f"history_turns={len(history)} | "
+        f"stateless=1 | "
+        f"language={inputs.get('user_language')} | "
+        f"history_turns={len(payload.get('conversation_history') or [])} | "
         f"selected_option_index={selected_option_index!r} | "
         f"message={user_text!r}"
     )
 
-    rag_app.invoke(inputs, config=config)
-    state = rag_app.get_state(config).values or {}
+    state = _invoke_stateless(inputs)
     reply = _last_ai_text(state)
-
     options = state.get("pending_modification_options") or []
     print(
         f"--- RAG OUTPUT DEBUG: phase={state.get('phase')} | "
@@ -272,4 +261,5 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         "phase": state.get("phase") or "gather",
         "recipes": _recipes_for_response(state),
         "options": state.get("pending_modification_options") or None,
+        **_context_payload(state),
     }

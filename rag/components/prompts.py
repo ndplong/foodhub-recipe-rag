@@ -446,7 +446,9 @@ long_summarization_prompt = ChatPromptTemplate.from_messages([
 
 short_summarization_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a memory manager for a culinary AI assistant. Compress the conversation below into a concise summary that preserves ALL important context.
+    You are a memory manager for a culinary AI assistant. Compress the conversation below into a concise rolling summary that preserves ALL important context.
+
+    If the text already contains a "Summary of previous conversation" block, treat it as the starting memory and MERGE it with newer turns. Do not drop facts from that existing summary unless later turns explicitly contradict them.
 
     MUST PRESERVE:
     - The recipe(s) that were discussed or loaded (name, key ingredients, servings)

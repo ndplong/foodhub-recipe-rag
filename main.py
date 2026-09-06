@@ -36,14 +36,15 @@ app = FastAPI(title="FoodHub Text RAG", lifespan=lifespan)
 
 
 class ChatMessage(BaseModel):
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "system"]
     content: str
 
 
 class ChatRequest(BaseModel):
     session_id: str
-    message: str
+    message: str = ""
     conversation_history: list[ChatMessage] = []
+    graph_state: dict = Field(default_factory=dict)
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
@@ -78,6 +79,8 @@ class ChatResponse(BaseModel):
     phase: str = "gather"
     recipes: list[RecipeItem] = []
     options: Optional[list[dict]] = None
+    summarized_messages: list[ChatMessage] = []
+    graph_state: dict = Field(default_factory=dict)
 
 
 class WelcomeResponse(BaseModel):
@@ -86,6 +89,8 @@ class WelcomeResponse(BaseModel):
     phase: str = "gather"
     known_info: dict = {}
     recipes: list[RecipeItem] = []
+    summarized_messages: list[ChatMessage] = []
+    graph_state: dict = Field(default_factory=dict)
 
 
 class MappedIngredientPayload(BaseModel):

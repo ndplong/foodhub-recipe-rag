@@ -1,4 +1,4 @@
-from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
+from langchain_core.messages import SystemMessage, AIMessage, HumanMessage
 from .models import (
     small_llm,
     qdrant_client,
@@ -37,7 +37,6 @@ from .prompts import (
     modification_strategies_prompt,
     modification_coherence_prompt,
     modification_options_reply_prompt,
-    short_summarization_prompt,
     batch_ingredient_selection_prompt,
     modification_steps_prompt,
     rejection_prompt,
@@ -47,6 +46,7 @@ from .language import (
     is_vietnamese,
     reply_language_from_state,
 )
+from .context import reducer_replace, retry_on_context_overflow, summarize_messages
 import re
 from difflib import SequenceMatcher
 import numpy as np
@@ -424,6 +424,7 @@ def _criteria_notes(state: SystemState, recipes: list) -> str:
     return "\n".join(notes)
 
 
+@retry_on_context_overflow
 def classify_turn_node(state: SystemState):
     print("--- NODE: CLASSIFYING TURN ---")
     phase = state.get("phase") or "gather"
@@ -529,6 +530,7 @@ def classify_turn_node(state: SystemState):
     return updates
 
 
+@retry_on_context_overflow
 def companion_response_node(state: SystemState):
     """gather_more / discuss / need-selection replies without RAG."""
     print("--- NODE: COMPANION RESPONSE ---")
@@ -622,6 +624,7 @@ def reorder_candidates_node(state: SystemState):
     }
 
 
+@retry_on_context_overflow
 def candidate_reply_node(state: SystemState):
     print("--- NODE: CANDIDATE REPLY ---")
     candidates = state.get("candidate_recipes") or state.get("retrieved_recipes") or []
@@ -706,6 +709,7 @@ def bind_selected_recipe_node(state: SystemState):
     }
 
 
+@retry_on_context_overflow
 def extract_constraints_node(state: SystemState):
     print("--- NODE: EXTRACTING CONSTRAINTS ---")
     
@@ -1096,6 +1100,7 @@ def _resolve_modification_choice(options: list, selected):
             best_score, best = score, opt
     return best if best_score >= 0.5 else None
 
+@retry_on_context_overflow
 def propose_modifications_node(state: SystemState):
     print("--- NODE: PROPOSING MODIFICATION STRATEGIES ---")
     
@@ -1220,6 +1225,7 @@ def propose_modifications_node(state: SystemState):
     }
 
 
+@retry_on_context_overflow
 def modification_options_reply_node(state: SystemState):
     print("--- NODE: MODIFICATION OPTIONS REPLY ---")
     options = state.get("pending_modification_options") or []
@@ -1235,6 +1241,7 @@ def modification_options_reply_node(state: SystemState):
     return {"messages": [response], "phase": "await_modification_selection"}
 
 
+@retry_on_context_overflow
 def apply_modification_node(state: SystemState):
     print("--- NODE: APPLYING SELECTED MODIFICATION ---")
     options = state.get("pending_modification_options") or []
@@ -1473,6 +1480,7 @@ def apply_modification_node(state: SystemState):
         "resolved_modification_diet": f"{ctx['requested_diet']} (via {ctx['diet_source']})",
     }
 
+@retry_on_context_overflow
 def generate_response_node(state: SystemState):
     """Generate LLM's respond based on current mode"""
 
@@ -1685,34 +1693,11 @@ def generate_response_node(state: SystemState):
 
 def summarize_memory_node(state: SystemState):
     print("--- NODE: SUMMARIZING MEMORY ---")
-    messages = state["messages"]
-
-    # Only count actual conversation turns
-    conversational = [m for m in messages if isinstance(m, (HumanMessage, AIMessage))]
-    print(f"--- SUMMARIZER: total={len(messages)}, conversational={len(conversational)} ---")
-
-    if len(conversational) <= 6:
+    summarized = summarize_messages(state.get("messages") or [])
+    if not summarized:
         return {}
-
-    # Compress only conversational messages, keep the last exchange intact
-    conv_to_compress = conversational[:-2]
-    if not conv_to_compress:
-        return {}
-
-    history_text_full = "\n".join([f"{m.type}: {m.content}" for m in conv_to_compress])
-
-    compression_chain = short_summarization_prompt | small_llm
-    compressed = compression_chain.invoke({"history_text": history_text_full})
-
-    summary_message = SystemMessage(
-        content=f"Summary of previous conversation:\n{compressed.content}"
-    )
-
-    delete_commands = [RemoveMessage(id=m.id) for m in conv_to_compress]
-
-    return {
-        "messages": delete_commands + [summary_message]
-    }
+    print(f"--- SUMMARIZER: kept {len(summarized)} messages ---")
+    return {"messages": reducer_replace(summarized)}
 
 def validate_recipe_node(state: SystemState):
     print("--- NODE: VALIDATING RECIPE (DETERMINISTIC ONLY) ---")

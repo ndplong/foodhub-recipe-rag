@@ -18,10 +18,8 @@ from rag.components.nodes import (
     validate_recipe_node,
 )
 from rag.components.state import SystemState
-from langgraph.checkpoint.memory import MemorySaver
 
 workflow = StateGraph(SystemState)
-memory = MemorySaver()
 
 workflow.add_node("classify_turn", classify_turn_node)
 workflow.add_node("companion_response", companion_response_node)
@@ -207,4 +205,4 @@ workflow.add_edge("validate_recipe", "response_generator")
 workflow.add_edge("response_generator", "conversation_summarizer")
 workflow.add_edge("conversation_summarizer", END)
 
-app = workflow.compile(checkpointer=memory)
+app = workflow.compile()
