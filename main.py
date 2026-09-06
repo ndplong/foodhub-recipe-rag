@@ -41,7 +41,7 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    task_id: str
+    session_id: str
     message: str
     conversation_history: list[ChatMessage] = []
     dietary_restrictions: list[str] = []
@@ -53,7 +53,7 @@ class ChatRequest(BaseModel):
 
 
 class WelcomeRequest(BaseModel):
-    task_id: str
+    session_id: str
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
@@ -73,7 +73,7 @@ class RecipeItem(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    task_id: str
+    session_id: str
     reply: str
     phase: str = "gather"
     recipes: list[RecipeItem] = []
@@ -81,7 +81,7 @@ class ChatResponse(BaseModel):
 
 
 class WelcomeResponse(BaseModel):
-    task_id: str
+    session_id: str
     reply: str
     phase: str = "gather"
     known_info: dict = {}

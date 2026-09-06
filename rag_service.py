@@ -9,19 +9,26 @@ from rag.components.models import small_llm
 from rag.components.language import normalize_language_code, reply_language_name
 
 
-def _session_id(task_id: str) -> str:
-    """Stable thread id per conversation — client must send a stable task_id."""
-    return str(task_id)
+def _thread_id(payload: dict[str, Any]) -> str:
+    thread_id = payload.get("session_id")
+    if not thread_id:
+        raise ValueError("session_id is required")
+    return str(thread_id)
 
 
-def _to_messages(conversation_history: list[dict[str, str]], message: str) -> list:
+def _to_lc(history: list) -> list:
     messages = []
-    for item in conversation_history:
-        if item["role"] == "user":
-            messages.append(HumanMessage(content=item["content"]))
+    for item in history:
+        if isinstance(item, dict):
+            role = item.get("role")
+            content = str(item.get("content") or "")
         else:
-            messages.append(AIMessage(content=item["content"]))
-    messages.append(HumanMessage(content=message))
+            role = getattr(item, "role", None)
+            content = str(getattr(item, "content", "") or "")
+        if role == "user":
+            messages.append(HumanMessage(content=content))
+        else:
+            messages.append(AIMessage(content=content))
     return messages
 
 
@@ -129,7 +136,7 @@ def _last_ai_text(state: dict[str, Any]) -> str:
 def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     from rag.agent import app as rag_app
 
-    thread_id = _session_id(payload["task_id"])
+    thread_id = _thread_id(payload)
     profile = _build_user_profile(payload)
     known = _known_info(payload)
     reply_language = normalize_language_code(
@@ -172,12 +179,11 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     print(
-        f"--- WELCOME: task_id={payload.get('task_id')} | "
-        f"thread_id={thread_id} | language={reply_language} ---"
+        f"--- WELCOME: session_id={thread_id} | language={reply_language} ---"
     )
 
     return {
-        "task_id": payload["task_id"],
+        "session_id": thread_id,
         "reply": reply,
         "phase": "gather",
         "known_info": known,
@@ -188,13 +194,14 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
 def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     from rag.agent import app as rag_app
 
-    conversation_history = payload.get("conversation_history") or []
-    thread_id = _session_id(payload["task_id"])
+    thread_id = _thread_id(payload)
+    history = payload.get("conversation_history") or []
     config = {"configurable": {"thread_id": thread_id}}
     profile = _build_user_profile(payload)
     reply_language = normalize_language_code(
         payload.get("language") or payload.get("user_language")
     )
+    user_text = str(payload.get("message") or "")
 
     existing = rag_app.get_state(config)
     has_checkpoint = bool(existing.values and existing.values.get("messages"))
@@ -206,7 +213,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         if not (1 <= int(selected_option_index) <= len(pending_options)):
             # Out of range / stale selection — don't touch the graph at all.
             return {
-                "task_id": payload["task_id"],
+                "session_id": thread_id,
                 "reply": "That option isn't available anymore — here are the current choices again.",
                 "phase": "await_modification_selection",
                 "recipes": _recipes_for_response(existing.values or {}),
@@ -221,18 +228,16 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         }
     elif has_checkpoint:
         inputs = {
-            "messages": [HumanMessage(content=payload["message"])],
+            "messages": [HumanMessage(content=user_text)],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
-            # Always honor latest ChatRequest.language for this turn
             "user_language": reply_language,
         }
-        # Ensure phase default if somehow missing
         if not existing.values.get("phase"):
             inputs["phase"] = "gather"
     else:
         inputs = {
-            "messages": _to_messages(conversation_history, payload["message"]),
+            "messages": _to_lc(history) + [HumanMessage(content=user_text)],
             "user_profile": profile,
             "user_id": payload.get("user_id"),
             "user_language": reply_language,
@@ -242,17 +247,17 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     print(
-        f"--- RAG DEBUG: task_id={payload.get('task_id')} | "
-        f"thread_id={thread_id} | "
+        f"--- RAG DEBUG: session_id={thread_id} | "
         f"checkpoint={has_checkpoint} | "
         f"language={reply_language} | "
-        f"history_turns={len(conversation_history)} | "
+        f"history_turns={len(history)} | "
         f"selected_option_index={selected_option_index!r} | "
-        f"message={payload.get('message')!r}"
+        f"message={user_text!r}"
     )
 
     rag_app.invoke(inputs, config=config)
     state = rag_app.get_state(config).values or {}
+    reply = _last_ai_text(state)
 
     options = state.get("pending_modification_options") or []
     print(
@@ -262,8 +267,8 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     return {
-        "task_id": payload["task_id"],
-        "reply": _last_ai_text(state),
+        "session_id": thread_id,
+        "reply": reply,
         "phase": state.get("phase") or "gather",
         "recipes": _recipes_for_response(state),
         "options": state.get("pending_modification_options") or None,
