@@ -801,3 +801,48 @@ rejection_prompt = ChatPromptTemplate.from_messages([
         - DO NOT provide any cooking steps, alternatives, or ingredient lists.
     """),
 ])
+
+ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You extract nested food-name phrases from raw English recipe ingredient lines.
+
+    For EACH numbered line, return phrases longest → shortest that a USDA catalog could match.
+    Strip quantities, units, and trailing "or ..." alternatives.
+
+    Example: "1 fried chicken wing" → ["fried chicken wing", "chicken wing", "chicken"]
+
+    RULES:
+    - One object per input line, line_index matching the number.
+    - phrases must be lowercase, no digits, no units (cup, tbsp, g, oz).
+    - Always include the longest reasonable food name first.
+    - Unique phrases only. Do not invent foods that are not in the line.
+    =========================================
+    {numbered_lines}
+    =========================================
+    """),
+])
+
+ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You map each recipe ingredient line to ONE USDA catalog food and ONE of that food's portions.
+
+    Candidates are grouped per line, longest phrase first. Empty phrase groups were already skipped.
+
+    HOW TO CHOOSE:
+    - Start at the longest phrase that has candidates. If none of those foods match the line, set
+      mapped_id=-1 for that group and try the next shorter phrase.
+    - If no group is a real culinary match, return mapped_id=-1 and unit="".
+    - Prefer raw/whole/generic foods over branded fast-food rows (KFC, Popeyes, Cracker Barrel)
+      unless the line itself names that brand.
+    - Prefer a more specific cut ("chicken wing") over a generic ("chicken") when that group fits.
+    - unit MUST be copied exactly from that candidate's portions list (e.g. "piece" or "wing, with skin").
+    - If the raw line already states a gram/oz/lb weight, still pick the food id; unit may be "g".
+    - Never pick an id that is not listed under that line.
+    - Never invent grams. The caller multiplies recipe quantity by the portion's grams.
+
+    Return one object per LINE, using that line_index.
+    =========================================
+    {candidate_body}
+    =========================================
+    """),
+])
