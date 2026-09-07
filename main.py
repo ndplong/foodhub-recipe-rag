@@ -96,8 +96,6 @@ class WelcomeResponse(BaseModel):
 class MappedIngredientPayload(BaseModel):
     mapped_id: int
     mapped_name: str = ""
-    quantity: Optional[float] = None
-    unit: str = ""
     total_grams: float = 0.0
     grams_per_serving: float = 0.0
     aisle: Optional[str] = None

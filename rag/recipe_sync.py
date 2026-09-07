@@ -41,11 +41,7 @@ def _build_page_content(title: str, ingredients: list, directions: list) -> str:
 
 def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
     """Map ingredients if needed, then embed and upsert. Point id = recipe_id."""
-    from rag.ingredient_mapper import (
-        build_recipe_nutrition,
-        load_catalog_index,
-        map_ingredient_lines,
-    )
+    from rag.ingredient_mapper import map_ingredient_lines
 
     recipe_id = int(payload["recipe_id"])
     title = str(payload.get("title") or "Untitled")
@@ -72,13 +68,6 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
             estimated_servings=servings,
             ner=ner or None,
         )
-
-    nutritions = build_recipe_nutrition(
-        mapped,
-        servings=servings,
-        catalog=load_catalog_index(),
-        display_ingredients=ingredients,
-    )
 
     page_content = _build_page_content(title, ingredients, directions)
     encoded = embedding_model.encode(
@@ -127,7 +116,6 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
         "ner": ner,
         "estimated_servings": servings,
         "mapped_ingredients": mapped,
-        "nutritions": nutritions,
     }
 
 

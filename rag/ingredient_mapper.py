@@ -340,19 +340,61 @@ def clean_search_text(raw: str) -> str:
     return clean_search if clean_search.strip() else ""
 
 
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
 def _is_branded(text: str) -> bool:
     lowered = str(text or "").lower()
     return any(marker in lowered for marker in _BRAND_MARKERS)
 
 
-def _search_rank(query: str, row: CatalogIngredient) -> tuple[int, int, int, int, int]:
+def _tokens(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall(str(text or "").lower()))
+
+
+def _stems(token: str) -> set[str]:
+    token = str(token or "").lower()
+    out = {token}
+    if token.endswith("s") and len(token) > 3:
+        out.add(token[:-1])
+    return out
+
+
+def _tokens_covered(needed: set[str], haystack: set[str]) -> bool:
+    if not needed:
+        return False
+    stems: set[str] = set()
+    for token in haystack:
+        stems |= _stems(token)
+    return all(_stems(token) & stems for token in needed)
+
+
+def _row_matches_query(query: str, row: CatalogIngredient) -> bool:
+    natural = (row.natural_name or "").lower()
+    name = (row.name or "").lower()
+    if query in natural or query in name:
+        return True
+    return _tokens_covered(_tokens(query), _tokens(natural) | _tokens(name))
+
+
+def _search_rank(query: str, row: CatalogIngredient) -> tuple:
     q = query.lower().strip()
     natural = (row.natural_name or "").lower()
     name = (row.name or "").lower()
-    exact = 0 if natural == q else 1
-    name_only = 0 if q in natural else 1
+    q_tokens = _tokens(q)
+    head = name.split(",", 1)[0]
+    extra_head = len(_tokens(head) - q_tokens)
+    extra = len((_tokens(natural) | _tokens(name)) - q_tokens)
     branded = 1 if (_is_branded(natural) or _is_branded(name)) and not _is_branded(q) else 0
-    return (exact, name_only, branded, len(natural), len(name))
+    return (
+        0 if natural == q else 1,
+        extra_head,
+        0 if q in natural else 1,
+        branded,
+        extra,
+        len(natural),
+        len(name),
+    )
 
 
 def search_catalog_ilike(
@@ -363,11 +405,7 @@ def search_catalog_ilike(
     q = str(query or "").lower().strip()
     if not q:
         return []
-    hits = [
-        row
-        for row in catalog.rows
-        if q in (row.natural_name or "").lower() or q in (row.name or "").lower()
-    ]
+    hits = [row for row in catalog.rows if _row_matches_query(q, row)]
     hits.sort(key=lambda row: _search_rank(q, row))
     return hits[: max(0, limit)]
 

@@ -64,6 +64,51 @@ def test_ilike_skips_fried_phrase_and_finds_chicken_wing():
     assert chicken_hits[0].natural_name == "chicken"
 
 
+COOKED_RICE = CatalogIngredient(
+    id=169757,
+    name="Rice, white, long-grain, regular, unenriched, cooked without salt",
+    natural_name="cooked white rice",
+    portions=[{"unit": "cup", "amount": 1.0, "grams": 158.0}],
+)
+RICE_NOODLES = CatalogIngredient(
+    id=168914,
+    name="Rice noodles, cooked",
+    natural_name="cooked rice noodles",
+    portions=[{"unit": "cup", "amount": 1.0, "grams": 176.0}],
+)
+
+
+def test_cooked_rice_outranks_rice_noodles():
+    catalog = _catalog([RICE_NOODLES, COOKED_RICE, RICE])
+    hits = search_catalog_ilike(catalog, "cooked rice")
+    assert hits[0].id == COOKED_RICE.id
+
+
+def test_map_cooked_rice_uses_cooked_row_not_noodles():
+    catalog = _catalog([RICE_NOODLES, COOKED_RICE, RICE])
+
+    def split_fn(_lines):
+        return [["cooked rice", "rice"]]
+
+    def judge_fn(jobs):
+        ids = [row.id for row in jobs[0]["phrases"][0]["candidates"]]
+        assert COOKED_RICE.id in ids
+        assert ids[0] == COOKED_RICE.id
+        return [(COOKED_RICE.id, "g")]
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["250 gram cooked rice"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == COOKED_RICE.id
+    assert mapped[0]["total_grams"] == 250.0
+    assert mapped[0]["quantity"] == 250.0
+    assert mapped[0]["unit"] == "g"
+
+
 def test_fried_chicken_wing_accepts_piece_portion():
     catalog = _catalog(_chicken_rows())
 
