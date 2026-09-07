@@ -368,14 +368,11 @@ def _token_in_index(index: InvertedIndex, token: str) -> bool:
 
 def _decompound_token(index: InvertedIndex, token: str) -> list[str] | None:
     """
-    Split a rare closed compound into two indexed parts (lemongrass → lemon grass).
-    Only when the closed form is scarce in the catalog — avoids breaking coconut/drumstick.
+    Split a closed compound into two indexed parts (lemongrass → lemon grass).
+    Only when the closed form is absent from the index (or caller forces a retry).
     """
     token = str(token or "").lower()
     if len(token) < 8:
-        return None
-    closed_df = _df_for_stems(index, _stems(token))
-    if closed_df > 2:
         return None
     for cut in range(3, len(token) - 2):
         left, right = token[:cut], token[cut:]
@@ -384,18 +381,43 @@ def _decompound_token(index: InvertedIndex, token: str) -> list[str] | None:
     return None
 
 
+def _force_decompound_rare(index: InvertedIndex, token: str) -> list[str] | None:
+    """Decompound a rare in-index token only when it is buried in long product titles."""
+    token = str(token or "").lower()
+    if len(token) < 8:
+        return None
+    if _df_for_stems(index, _stems(token)) > 2:
+        return None
+    return _decompound_token(index, token)
+
+
 def expand_query_tokens(index: InvertedIndex, query_tokens: list[str]) -> list[str]:
-    """Expand closed compounds using the inverted index only (no food word lists)."""
+    """Keep closed catalog forms; decompound only when the closed token is missing."""
     out: list[str] = []
     seen: set[str] = set()
     for token in query_tokens:
-        parts = _decompound_token(index, token) or [token]
+        if _token_in_index(index, token):
+            parts = [token]
+        else:
+            parts = _decompound_token(index, token) or [token]
         for part in parts:
             if part in seen:
                 continue
             seen.add(part)
             out.append(part)
     return out
+
+
+def _token_is_buried(row: CatalogIngredient, token: str) -> bool:
+    """True when the token only appears inside a long multi-token label (soup, cereal)."""
+    stems = _stems(token)
+    natural = _content_tokens(row.natural_name)
+    if any(stems & _stems(part) for part in natural):
+        return len(natural) >= 4
+    name = _content_tokens(row.name)
+    if any(stems & _stems(part) for part in name):
+        return len(name) >= 6
+    return True
 
 
 def _index_tokens(row: CatalogIngredient) -> list[str]:
@@ -671,11 +693,47 @@ def search_catalog_ilike(
         return []
     index = _ensure_inverted(catalog)
     query_tokens = expand_query_tokens(index, raw_tokens)
+    kept, used_tokens, candidate_count, min_cov = _search_token_span(
+        catalog, index, query, query_tokens, limit
+    )
+    # Rare closed token only buried in long titles (lemongrass soup) → try open compound.
+    if len(raw_tokens) == 1:
+        token = raw_tokens[0]
+        primary = [row for row in kept if not _token_is_buried(row, token)]
+        if not primary:
+            parts = _force_decompound_rare(index, token)
+            if parts and parts != [token]:
+                alt, alt_tokens, alt_cand, alt_cov = _search_token_span(
+                    catalog, index, query, parts, limit
+                )
+                if alt:
+                    kept, used_tokens, candidate_count, min_cov = (
+                        alt,
+                        alt_tokens,
+                        alt_cand,
+                        alt_cov,
+                    )
+    logger.info(
+        "catalog search %r tokens=%s candidates=%s kept=%s min_cov=%s: %s",
+        query,
+        used_tokens,
+        candidate_count,
+        len(kept),
+        min_cov,
+        _food_labels(kept) or "(none)",
+    )
+    return kept
+
+
+def _search_token_span(
+    catalog: CatalogIndex,
+    index: InvertedIndex,
+    query: str,
+    query_tokens: list[str],
+    limit: int,
+) -> tuple[list[CatalogIngredient], list[str], int, int]:
     known = [token for token in query_tokens if _token_in_index(index, token)]
     unknown = [token for token in query_tokens if not _token_in_index(index, token)]
-    # Prefer full known span, then left-strip modifiers (small red chile → chile).
-    # Noun-noun compounds (beet juice): require both tokens — do not collapse to juice.
-    # Prep+noun (sliced beets): allow falling back to the head noun.
     if unknown and len(known) >= 2:
         min_len = 2
     elif len(known) == 2 and not _looks_like_prep_modifier(known[0]):
@@ -697,16 +755,7 @@ def search_catalog_ilike(
         used_tokens = sub
         if kept:
             break
-    logger.info(
-        "catalog search %r tokens=%s candidates=%s kept=%s min_cov=%s: %s",
-        query,
-        used_tokens,
-        candidate_count,
-        len(kept),
-        min_cov,
-        _food_labels(kept) or "(none)",
-    )
-    return kept
+    return kept, used_tokens, candidate_count, min_cov
 
 
 def normalize_phrases(phrases: list[str]) -> list[str]:

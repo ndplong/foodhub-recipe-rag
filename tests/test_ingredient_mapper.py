@@ -689,6 +689,24 @@ def test_search_decompound_lemongrass_to_lemon_grass():
     assert hits[0].id == grass.id
 
 
+def test_search_keeps_closed_allspice_not_all_spice():
+    spice = CatalogIngredient(
+        id=171315,
+        name="Spices, allspice, ground",
+        natural_name="ground allspice",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 1.9, "modifier": "tsp"}],
+    )
+    other = CatalogIngredient(
+        id=1,
+        name="Spices, mixed",
+        natural_name="mixed spice",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 1.0, "modifier": "tsp"}],
+    )
+    catalog = _catalog([spice, other])
+    hits = search_catalog_ilike(catalog, "allspice")
+    assert hits[0].id == spice.id
+
+
 def test_search_multi_token_unknown_word_returns_empty_when_no_pair_cover():
     lime = CatalogIngredient(
         id=168155,
