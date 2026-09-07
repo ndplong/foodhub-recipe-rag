@@ -732,6 +732,44 @@ def test_search_left_strips_modifiers_for_chile():
     assert hits[0].id == chile.id
 
 
+def test_parse_query_drops_cup_abbreviation_and_containers():
+    assert parse_query("1/2 c. cider vinegar") == ["cider", "vinegar"]
+    assert parse_query("1/4 c. sugar") == ["sugar"]
+    assert parse_query("1 can sliced beets (reserve juice)") == ["sliced", "beets"]
+    assert parse_query("1/2 c. beet juice") == ["beet", "juice"]
+
+
+def test_search_two_token_compound_does_not_collapse_to_hypernym():
+    juice = CatalogIngredient(
+        id=171947,
+        name="Beverages, fruit juice drink",
+        natural_name="fruit juice",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 240.0, "modifier": "cup"}],
+    )
+    beet = CatalogIngredient(
+        id=169145,
+        name="Beets, raw",
+        natural_name="raw beets",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 82.0, "modifier": "beet"}],
+    )
+    catalog = _catalog([juice, beet])
+    assert search_catalog_ilike(catalog, "beet juice") == []
+
+
+def test_expand_nested_phrases_keeps_two_token_compounds():
+    from rag.ingredient_mapper import expand_nested_phrases
+
+    assert expand_nested_phrases(["beet juice", "beet"], "1/2 c. beet juice") == [
+        "beet juice"
+    ]
+    assert "c sugar" not in expand_nested_phrases(["sugar"], "1/4 c. sugar")
+    assert expand_nested_phrases(["sugar"], "1/4 c. sugar") == ["sugar"]
+    assert expand_nested_phrases(["sliced beets", "beets"]) == [
+        "sliced beets",
+        "beets",
+    ]
+
+
 def test_expand_nested_phrases_peels_prefixes():
     from rag.ingredient_mapper import expand_nested_phrases
 

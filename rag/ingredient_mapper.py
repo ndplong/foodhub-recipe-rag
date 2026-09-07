@@ -248,6 +248,80 @@ def load_catalog_index() -> CatalogIndex:
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _PAREN_RE = re.compile(r"\([^)]*\)")
 _MATCH_SKIP = {"a", "an", "and", "or", "of", "the", "with", "for", "in", "to", "on"}
+# Recipe amount / container words — never treat as food-name tokens (c. = cup).
+_MEASURE_SKIP = {
+    "c",
+    "cup",
+    "cups",
+    "tsp",
+    "tbsp",
+    "teaspoon",
+    "teaspoons",
+    "tablespoon",
+    "tablespoons",
+    "oz",
+    "ounce",
+    "ounces",
+    "lb",
+    "lbs",
+    "pound",
+    "pounds",
+    "g",
+    "gram",
+    "grams",
+    "kg",
+    "ml",
+    "l",
+    "liter",
+    "litre",
+    "liters",
+    "litres",
+    "pint",
+    "pints",
+    "quart",
+    "quarts",
+    "gallon",
+    "gallons",
+    "can",
+    "cans",
+    "jar",
+    "jars",
+    "package",
+    "packages",
+    "pkg",
+    "bottle",
+    "bottles",
+    "stick",
+    "sticks",
+    "stalk",
+    "stalks",
+    "clove",
+    "cloves",
+    "slice",
+    "slices",
+    "piece",
+    "pieces",
+    "pinch",
+    "dash",
+}
+# Second token of noun–noun pairs that must not peel to a lone hypernym (beet juice → juice).
+_PAIR_HEAD_SKIP = {
+    "juice",
+    "sauce",
+    "broth",
+    "stock",
+    "milk",
+    "oil",
+    "water",
+    "wine",
+    "puree",
+    "paste",
+    "syrup",
+    "soup",
+    "drink",
+    "beverage",
+    "cream",
+}
 
 
 def _tokens(text: str) -> list[str]:
@@ -263,15 +337,21 @@ def _stems(token: str) -> set[str]:
 
 
 def parse_query(query: str) -> list[str]:
-    """Lowercase, drop parentheticals, tokenize, drop join words, keep first-seen order."""
+    """Lowercase, drop parentheticals, tokenize, drop join/measure words, keep order."""
     text = _PAREN_RE.sub(" ", str(query or ""))
     raw = _tokens(text)
     kept = [
         token
         for token in raw
-        if token not in _MATCH_SKIP and not token.isdigit()
+        if token not in _MATCH_SKIP
+        and token not in _MEASURE_SKIP
+        and not token.isdigit()
     ]
-    source = kept or [token for token in raw if not token.isdigit()] or raw
+    source = kept or [
+        token
+        for token in raw
+        if not token.isdigit() and token not in _MEASURE_SKIP
+    ] or raw
     seen: set[str] = set()
     out: list[str] = []
     for token in source:
@@ -594,9 +674,14 @@ def search_catalog_ilike(
     known = [token for token in query_tokens if _token_in_index(index, token)]
     unknown = [token for token in query_tokens if not _token_in_index(index, token)]
     # Prefer full known span, then left-strip modifiers (small red chile → chile).
-    # If unknown tokens remain and ≥2 known tokens exist (kaffir lime leaves),
-    # never collapse to a single leftover token.
-    min_len = 2 if unknown and len(known) >= 2 else 1
+    # Noun-noun compounds (beet juice): require both tokens — do not collapse to juice.
+    # Prep+noun (sliced beets): allow falling back to the head noun.
+    if unknown and len(known) >= 2:
+        min_len = 2
+    elif len(known) == 2 and not _looks_like_prep_modifier(known[0]):
+        min_len = 2
+    else:
+        min_len = 1
     kept: list[CatalogIngredient] = []
     used_tokens = known or query_tokens
     min_cov = 1
@@ -638,16 +723,40 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
     return out
 
 
+def _looks_like_prep_modifier(token: str) -> bool:
+    """Heuristic prep/state word (sliced/chopped/ground) — not a food dictionary."""
+    token = str(token or "").lower()
+    return len(token) > 4 and (token.endswith("ed") or token.endswith("ing"))
+
+
 def expand_nested_phrases(phrases: list[str], raw: str = "") -> list[str]:
     """Ensure longest→shortest peels so size/color prefixes do not block search."""
     expanded: list[str] = list(phrases)
     for phrase in phrases:
         tokens = parse_query(phrase)
-        for length in range(len(tokens) - 1, 0, -1):
-            expanded.append(" ".join(tokens[-length:]))
+        if len(tokens) >= 3:
+            for length in range(len(tokens) - 1, 0, -1):
+                expanded.append(" ".join(tokens[-length:]))
+        elif len(tokens) == 2 and _looks_like_prep_modifier(tokens[0]):
+            # sliced beets → beets; do not peel beet juice → juice.
+            expanded.append(tokens[1])
     if raw:
         expanded.extend(_fallback_phrases_from_line(raw))
-    return normalize_phrases(expanded)
+    expanded = normalize_phrases(expanded)
+    # Drop singles that belong to a noun + generic-head pair (beet juice),
+    # but keep peels like chicken from chicken wing / chile from red chile.
+    kept: list[str] = []
+    locked: set[str] = set()
+    for phrase in expanded:
+        tokens = parse_query(phrase)
+        if len(tokens) == 2 and tokens[1] in _PAIR_HEAD_SKIP:
+            locked.update(tokens)
+    for phrase in expanded:
+        tokens = parse_query(phrase)
+        if len(tokens) == 1 and tokens[0] in locked:
+            continue
+        kept.append(phrase)
+    return normalize_phrases(kept)
 
 
 def _phrase_fit_score(phrases: list[str], raw: str) -> float:
@@ -674,9 +783,11 @@ def _fallback_phrases_from_line(raw: str) -> list[str]:
     if not tokens:
         return []
     phrases = [" ".join(tokens)]
-    if len(tokens) >= 2:
+    if len(tokens) >= 3:
         phrases.append(" ".join(tokens[-2:]))
-    phrases.append(tokens[-1])
+        phrases.append(tokens[-1])
+    elif len(tokens) == 2 and _looks_like_prep_modifier(tokens[0]):
+        phrases.append(tokens[1])
     return normalize_phrases(phrases)
 
 
