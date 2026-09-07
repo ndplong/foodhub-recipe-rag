@@ -2018,11 +2018,12 @@ def generate_response_node(state: SystemState):
                 clean_display = strip_quantity(original_display)
                 formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
                 updated_db_ingredients_list.append(f"- {formatted_new_amount} (Reduced)")
-            elif ing.get("is_scaled"): # <--- ADD THIS BLOCK
+            elif ing.get("is_scaled"):
                 original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
-                clean_display = strip_quantity(original_display)
-                formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
-                updated_db_ingredients_list.append(f"- {formatted_new_amount}")
+                recipe_servings = current_recipe.get("estimated_servings", 1)
+                target_servings = state.get("target_servings", recipe_servings)
+                multiplier = round(target_servings / recipe_servings, 2)
+                updated_db_ingredients_list.append(f"- {original_display} (MULTIPLY QUANTITY BY {multiplier})")
             else:
                 display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
