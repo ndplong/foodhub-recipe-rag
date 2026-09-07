@@ -144,6 +144,34 @@ _BULK_FRACTIONS = [
     (0, "0"), (1/4, "1/4"), (1/3, "1/3"), (1/2, "1/2"), (2/3, "2/3"), (3/4, "3/4"), (1, "1"),
 ]
 
+DISPLAY_MACRO_KEYS = [
+    "Calories (kcal)",
+    "Protein (g)",
+    "Fat (g)",
+    "Carbohydrates (g)",
+]
+
+def has_ingredient_modification_intent(state: SystemState) -> bool:
+    """True when the turn needs an actual ingredient-level change — from this
+    turn's extraction OR a standing profile diet — not just a servings/selection
+    request that scale_servings_node already handles deterministically."""
+    if state.get("diet"):
+        return True
+    if state.get("excluded_ingredients"):
+        return True
+    if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
+        return True
+
+    profile_diet = state.get("user_profile", {}).get("diet")
+    if profile_diet and profile_diet != "None":
+        return True
+
+    latest_text = (state["messages"][-1].content or "").lower() if state.get("messages") else ""
+    signal_words = REMOVAL_SIGNAL_WORDS | REDUCTION_SIGNAL_WORDS | {
+        "substitute", "swap", "replace", "instead of", "add", "include", "put in",
+    }
+    return any(word in latest_text for word in signal_words)
+
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
     parenthetical size descriptor (e.g. '(16 ounce)') from the original string."""
@@ -331,6 +359,15 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
     # 4. Clean Grams Fallback
     display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
     return f"{name} ({display_grams}g)"
+
+def format_macro_nutrition(nutri: dict) -> str:
+    lines = []
+    for key in DISPLAY_MACRO_KEYS:
+        if key in nutri:
+            val = nutri[key]
+            val = round(val, 2) if isinstance(val, (int, float)) else val
+            lines.append(f"- {key}: {val}")
+    return "\n".join(lines)
 
 def _dedup_candidate_mods(mods):
     by_query = {}
@@ -1921,15 +1958,7 @@ def generate_response_node(state: SystemState):
     instruction_str = "\n".join([f"{i+1}. {step}" for i, step in enumerate(raw_directions)])
 
     nutri = state.get("total_nutrition", {})
-    formatted_nutri_lines = []
-    if "per_serving" in nutri:
-        for k, v in nutri["per_serving"].items():
-            formatted_nutri_lines.append(f"- {k}: {v}")
-    else:
-        for k, v in nutri.items():
-            formatted_nutri_lines.append(f"- {k}: {v}")
-
-    full_nutrition_context = "\n".join(formatted_nutri_lines)
+    full_nutrition_context = format_macro_nutrition(nutri.get("per_serving", nutri))
 
     # 1. Grab the original strings (for the measurements)
     raw_ingredients = current_recipe.get("ingredients", [])
@@ -1959,10 +1988,7 @@ def generate_response_node(state: SystemState):
         applied_mods_str = "\n".join(applied_mods) if applied_mods else "No structural ingredient changes applied."
         updated_nutrition = state.get("total_nutrition", {}).get("per_serving", {})
 
-        nutri_lines = []
-        for key, val in updated_nutrition.items():
-            nutri_lines.append(f"- {key}: {round(val, 2)}")
-        full_nutrition_context = "\n".join(nutri_lines)
+        full_nutrition_context = format_macro_nutrition(updated_nutrition)
 
         updated_db_ingredients_list = []
         for ing in current_ingredients:

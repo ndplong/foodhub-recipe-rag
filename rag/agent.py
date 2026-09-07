@@ -16,6 +16,7 @@ from rag.components.nodes import (
     generate_response_node,
     summarize_memory_node,
     validate_recipe_node,
+    has_ingredient_modification_intent
 )
 from rag.components.state import SystemState, MAX_MODIFICATION_RETRIES
 
@@ -75,7 +76,11 @@ def route_after_bind(state: SystemState):
 
 def route_after_bound_extract(state: SystemState):
     """After binding a recipe and extracting constraints."""
-    if state.get("mode") == "modify" and state.get("current_recipe_ingredients"):
+    if (
+        state.get("mode") == "modify"
+        and state.get("current_recipe_ingredients")
+        and has_ingredient_modification_intent(state)
+    ):
         return "propose_modifications"
     return "nutrition_engine"
 
@@ -83,9 +88,9 @@ def route_after_bound_extract(state: SystemState):
 def route_after_servings(state: SystemState):
     if not state.get("current_recipe"):
         return "scale_macros"
-    if state.get("mode") == "modify":
+    if state.get("mode") == "modify" and has_ingredient_modification_intent(state):
         return "propose_modifications"
-    print("--- ROUTER: detail/select path — skip auto-modify, scale macros ---")
+    print("--- ROUTER: detail/select/servings-only path — skip auto-modify, scale macros ---")
     return "scale_macros"
 
 
