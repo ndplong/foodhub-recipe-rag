@@ -1,10 +1,10 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog, then a tournament LLM judge (≤10 candidates per node) picks
-a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
-modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
-the unit LLM and use grams directly.
+Cascade: LLM splits each line into longest→shortest phrases, FDC-style
+catalog search (any query token, not all words required), rerank to the
+top 10, then an LLM judge picks a food id. A second batched LLM picks a
+USDA foodPortion (sequenceNumber / modifier / amount / gramWeight).
+Explicit g/oz/lb weights skip the unit LLM and use grams directly.
 """
 
 from __future__ import annotations
@@ -43,9 +43,15 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     _stream.setFormatter(logging.Formatter("[ingredient_mapper] %(message)s"))
     logger.addHandler(_stream)
 
-SEARCH_LIMIT = 100
+SEARCH_LIMIT = 10
 TOURNAMENT_WIDTH = 10
 _BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
+_SEARCH_STOP = {"and", "or", "the", "a", "an", "with", "of", "for", "in", "to"}
+_TOKEN_ALIASES = {
+    "chile": ("chile", "chili", "chilli"),
+    "chili": ("chile", "chili", "chilli"),
+    "chilli": ("chile", "chili", "chilli"),
+}
 _CSV_META_COLUMNS = {
     "id",
     "name",
@@ -405,21 +411,62 @@ def _stems(token: str) -> set[str]:
     return out
 
 
-def _tokens_covered(needed: set[str], haystack: set[str]) -> bool:
-    if not needed:
-        return False
-    stems: set[str] = set()
-    for token in haystack:
-        stems |= _stems(token)
-    return all(_stems(token) & stems for token in needed)
+def _query_tokens(query: str) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in _TOKEN_RE.findall(str(query or "").lower()):
+        if token in _SEARCH_STOP or len(token) < 2 or token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+    return tokens
 
 
-def _row_matches_query(query: str, row: CatalogIngredient) -> bool:
+def _token_hit(token: str, hay_tokens: set[str], hay_text: str) -> bool:
+    variants = _TOKEN_ALIASES.get(token, (token,))
+    for variant in variants:
+        stems = _stems(variant)
+        if any(_stems(item) & stems for item in hay_tokens):
+            return True
+        if variant in hay_text:
+            return True
+    return False
+
+
+def _row_search_score(query: str, row: CatalogIngredient) -> float:
+    q = str(query or "").lower().strip()
+    if not q:
+        return 0.0
     natural = (row.natural_name or "").lower()
     name = (row.name or "").lower()
-    if query in natural or query in name:
-        return True
-    return _tokens_covered(_tokens(query), _tokens(natural) | _tokens(name))
+    hay_text = f"{natural} {name}"
+    hay_tokens = _tokens(hay_text)
+    q_tokens = _query_tokens(q)
+    if not q_tokens:
+        return 80.0 if q in hay_text else 0.0
+
+    matched = 0
+    score = 0.0
+    for token in q_tokens:
+        if not _token_hit(token, hay_tokens, hay_text):
+            continue
+        matched += 1
+        score += 4.0 + min(len(token), 10) * 0.5
+    if matched == 0:
+        return 80.0 if q in hay_text else 0.0
+
+    score += 30.0 * (matched / len(q_tokens))
+    if matched == len(q_tokens):
+        score += 25.0
+    if q in natural:
+        score += 90.0
+    elif q in hay_text:
+        score += 80.0
+    for left, right in zip(q_tokens, q_tokens[1:]):
+        if f"{left} {right}" in hay_text:
+            score += 15.0
+    score -= min(len(hay_text), 80) * 0.02
+    return score
 
 
 def search_catalog_ilike(
@@ -427,25 +474,35 @@ def search_catalog_ilike(
     query: str,
     limit: int = SEARCH_LIMIT,
 ) -> list[CatalogIngredient]:
+    """FDC-style search: any query token can match, then rerank to `limit`."""
     q = str(query or "").lower().strip()
     if not q:
         return []
-    hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    if hits and not _is_branded(q):
+    scored: list[tuple[float, CatalogIngredient]] = []
+    for row in catalog.rows:
+        score = _row_search_score(q, row)
+        if score > 0:
+            scored.append((score, row))
+    if scored and not _is_branded(q):
         generic = [
-            row
-            for row in hits
-            if not _is_branded(row.natural_name) and not _is_branded(row.name)
+            item
+            for item in scored
+            if not _is_branded(item[1].natural_name) and not _is_branded(item[1].name)
         ]
         if generic:
-            hits = generic
-    kept = hits[: max(0, limit)]
+            scored = generic
+    scored.sort(key=lambda item: (-item[0], item[1].id))
+    kept = [row for _score, row in scored[: max(0, limit)]]
     logger.info(
-        "catalog search %r -> %s hits (kept %s): %s",
+        "catalog search %r -> %s hits (reranked %s): %s",
         q,
-        len(hits),
+        len(scored),
         len(kept),
-        _food_labels(kept) or "(none)",
+        "; ".join(
+            f"{_food_label(row)} score={score:.1f}"
+            for score, row in scored[: max(0, limit)]
+        )
+        or "(none)",
     )
     return kept
 
