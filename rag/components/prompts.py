@@ -744,75 +744,26 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """
-    You extract nested food-name phrases from raw English recipe ingredient lines.
+    ("system", """For each numbered line, think about the food names, then list nested phrases longest to shortest. Lowercase, no quantities or units. Do not invent words.
 
-    For EACH numbered line, return phrases longest → shortest that a USDA catalog could match.
-    Strip quantities, units, and trailing "or ..." alternatives.
-
-    Example: "1 fried chicken wing" → ["fried chicken wing", "chicken wing", "chicken"]
-
-    RULES:
-    - One object per input line, line_index matching the number.
-    - phrases must be lowercase, no digits, no units.
-    - Keep preparation/state words (cooked, raw, fried, …) on the longest phrase when present.
-    - Unique phrases only. Do not invent foods that are not in the line.
-    =========================================
-    {numbered_lines}
-    =========================================
-    """),
+{numbered_lines}
+"""),
 ])
 
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """
-    You map each recipe ingredient line to ONE USDA catalog food id.
+    ("system", """For each LINE, think about what food the cook named, then pick one mapped_id from that line's candidates.
 
-    Candidates are grouped per line, longest phrase first. Empty phrase groups were already skipped.
-    Do not choose a unit or portion. Another step will pick the USDA foodPortion.
+Pick the same edible food, not a related byproduct or a different part. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
-    HOW TO CHOOSE:
-    - Start at the longest phrase that has candidates. If none of those foods match the line, set
-      mapped_id=-1 and try the next shorter phrase.
-    - If no group is a real culinary match, return mapped_id=-1.
-    - Pick the SAME edible food as the line, not a related product, different cut, or extra ingredient.
-    - If the line names a specific part, pick that part's edible food (meat and skin is ok).
-      Do not pick a byproduct or leftover (skin-only, fat, giblets, broth, bones, breading).
-    - Match the line's preparation state when candidates differ.
-    - Prefer generic whole foods over branded rows unless the line names that brand.
-    - Prefer the more specific matching phrase over a shorter generic one.
-    - Never pick an id that is not listed under that line.
-
-    Return one object per LINE, using that line_index.
-    =========================================
-    {candidate_body}
-    =========================================
-    """),
+{candidate_body}
+"""),
 ])
 
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """
-    You pick ONE USDA foodPortion for each ingredient line. The food id is already chosen.
+    ("system", """For each LINE, think about the written amount, then pick one sequence_number from that line's portions.
 
-    Each portion already includes implied_grams for THIS line:
-    implied_grams = line qty * gram_weight / amount.
-    Use that number. Do not ignore it and do not invent a different gram amount.
+implied_grams is already qty × gram_weight / amount for this line. Match a named unit or piece when present. If the line is only a count, pick a single-item portion with a realistic kitchen weight — not a bulk or scale-weight portion unless the line named that weight. If none fit, sequence_number=-1.
 
-    HOW TO CHOOSE:
-    - Use only that line's portions. Copy sequence_number exactly.
-    - If the line names a unit or piece/cut, pick the portion whose modifier matches that word.
-    - If the line is a count with no weight, prefer a whole-item / named-cut modifier.
-      Do not pick a mass unit (g, oz, lb, kg) or bulk package when a piece/cut exists.
-    - Compare implied_grams to a realistic home-kitchen amount for that food × quantity.
-      Prefer the closest plausible weight. Reject ~1 lb or a huge package for a single piece.
-    - If no portion fits, sequence_number=-1.
-
-    Examples:
-    - "1 chicken wing" piece=107g / oz=28g / package=1150g / lb=454g → piece.
-    - "2 cups milk" cup=244g / quart=976g → cup.
-
-    Return one object per LINE, using that line_index.
-    =========================================
-    {portion_body}
-    =========================================
-    """),
+{portion_body}
+"""),
 ])

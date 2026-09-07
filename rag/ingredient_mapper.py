@@ -136,6 +136,10 @@ class PhraseSplitResult(BaseModel):
 
 class LineJudgePick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
+    rationale: str = Field(
+        default="",
+        description="Short reasoning: which candidate is the same edible food and why.",
+    )
     mapped_id: int = Field(
         default=-1,
         description="Chosen USDA id from that line's candidate lists, or -1 to reject all.",
@@ -148,6 +152,10 @@ class LineJudgeResult(BaseModel):
 
 class LineUnitPick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
+    rationale: str = Field(
+        default="",
+        description="Short reasoning: why this portion matches the written amount.",
+    )
     sequence_number: int = Field(
         default=-1,
         description="foodPortions.sequenceNumber of the chosen portion, or -1 if none fit.",
@@ -684,11 +692,11 @@ def fallback_phrases(raw: str) -> list[str]:
 
 
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
-    from rag.components.models import small_llm
+    from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_phrase_split_prompt
 
     numbered = "\n".join(f"{index}: {line}" for index, line in enumerate(lines))
-    chain = ingredient_phrase_split_prompt | small_llm.with_structured_output(
+    chain = ingredient_phrase_split_prompt | mapping_llm.with_structured_output(
         PhraseSplitResult, method="json_schema", strict=True
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
@@ -723,10 +731,10 @@ def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
 
 
 def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    from rag.components.models import small_llm
+    from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_cascade_judge_prompt
 
-    chain = ingredient_cascade_judge_prompt | small_llm.with_structured_output(
+    chain = ingredient_cascade_judge_prompt | mapping_llm.with_structured_output(
         LineJudgeResult, method="json_schema", strict=True
     )
     result: LineJudgeResult = chain.invoke(
@@ -765,10 +773,10 @@ def heuristic_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
 def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     if not jobs:
         return []
-    from rag.components.models import small_llm
+    from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_unit_judge_prompt
 
-    chain = ingredient_unit_judge_prompt | small_llm.with_structured_output(
+    chain = ingredient_unit_judge_prompt | mapping_llm.with_structured_output(
         LineUnitResult, method="json_schema", strict=True
     )
     result: LineUnitResult = chain.invoke(

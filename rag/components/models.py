@@ -202,11 +202,12 @@ def _is_transport_error(exc: BaseException) -> bool:
 
 
 def _make_chat_openai(base_url: str, model: str, **kwargs: Any) -> ChatOpenAI:
+    extra_body = kwargs.pop("extra_body", _OPENAI_EXTRA_BODY)
     return ChatOpenAI(
         base_url=base_url,
         api_key="none",
         model=model,
-        extra_body=_OPENAI_EXTRA_BODY,
+        extra_body=extra_body,
         **kwargs,
     )
 
@@ -373,6 +374,21 @@ small_llm = _chat_openai(
     seed=42,
 )
 
+# Ingredient mapping: Qwen3 thinking on, without slowing intent classifiers.
+mapping_llm = _chat_openai(
+    temperature=0.2,
+    max_tokens=SMALL_LLM_MAX_TOKENS,
+    presence_penalty=0.1,
+    frequency_penalty=0.1,
+    stop=["<|im_end|>", "<|endoftext|>"],
+    seed=42,
+    extra_body={
+        "chat_template_kwargs": {"enable_thinking": True},
+        "enable_thinking": True,
+        "guided_decoding_backend": "xgrammar",
+    },
+)
+
 intent_llm_base = _chat_openai(
     temperature=0.1,
     max_tokens=INTENT_LLM_MAX_TOKENS,
@@ -413,6 +429,7 @@ def initialize_models() -> None:
         lang_model,
         nlp,
         small_llm,
+        mapping_llm,
         turn_decision_llm,
         qdrant_client,
     )
