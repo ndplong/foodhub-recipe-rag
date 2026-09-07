@@ -833,7 +833,9 @@ ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
     - Start at the longest phrase that has candidates. If none of those foods match the line, set
       mapped_id=-1 and try the next shorter phrase.
     - If no group is a real culinary match, return mapped_id=-1.
-    - Pick the SAME food as the line, not a related product, different cut, or extra ingredient.
+    - Pick the SAME edible food as the line, not a related product, different cut, or extra ingredient.
+    - If the line names a specific part, pick that part's edible food (meat and skin is ok).
+      Do not pick a byproduct or leftover (skin-only, fat, giblets, broth, bones, breading).
     - Match the line's preparation state when candidates differ.
     - Prefer generic whole foods over branded rows unless the line names that brand.
     - Prefer the more specific matching phrase over a shorter generic one.
@@ -850,14 +852,22 @@ ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You pick ONE USDA foodPortion for each ingredient line. The food id is already chosen.
 
-    Example: "1 chicken wing" with portions piece / oz / package → sequence_number of piece.
+    Each portion already includes implied_grams for THIS line:
+    implied_grams = line qty * gram_weight / amount.
+    Use that number. Do not ignore it and do not invent a different gram amount.
 
     HOW TO CHOOSE:
     - Use only that line's portions. Copy sequence_number exactly.
-    - Match the line's unit or piece/cut. Prefer a whole-item modifier over oz or package
-      when the line is a count with no weight.
-    - Do not invent grams. The caller computes qty * gram_weight / amount.
+    - If the line names a unit or piece/cut, pick the portion whose modifier matches that word.
+    - If the line is a count with no weight, prefer a whole-item / named-cut modifier.
+      Do not pick a mass unit (g, oz, lb, kg) or bulk package when a piece/cut exists.
+    - Compare implied_grams to a realistic home-kitchen amount for that food × quantity.
+      Prefer the closest plausible weight. Reject ~1 lb or a huge package for a single piece.
     - If no portion fits, sequence_number=-1.
+
+    Examples:
+    - "1 chicken wing" piece=107g / oz=28g / package=1150g / lb=454g → piece.
+    - "2 cups milk" cup=244g / quart=976g → cup.
 
     Return one object per LINE, using that line_index.
     =========================================
