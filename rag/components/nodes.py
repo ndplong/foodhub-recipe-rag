@@ -178,7 +178,7 @@ def strip_quantity(display_str: str) -> str:
     pattern = (
         r'^[\d\s\/\.\-]+'
         r'(?:\([^)]*\)\s*)?'
-        r'(?:cups?|tbsp|tsp|oz|ounces?|grams?|g|slices?|lbs?|pounds?|pieces?|package|packages?|can|cans?|medium|large|small)?\s+'
+        r'(?:cups?|c\.?|tbsp\.?|tsp\.?|oz\.?|ounces?|grams?|g\.?|slices?|lbs?|pounds?|pieces?|packages?|pkg\.?|cans?|medium|large|small)?\s+'
     )
     return re.sub(pattern, '', display_str, flags=re.IGNORECASE).capitalize()
 
@@ -266,6 +266,10 @@ def _snap_to_culinary_fraction(value: float, allow_fine: bool = False):
 
 def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: str, name: str, allow_fine: bool = False) -> str:
     whole, frac_str = _snap_to_culinary_fraction(value, allow_fine=allow_fine)
+    
+    if whole == 0 and frac_str == "0":
+        return ""
+
     if frac_str == "0":
         amount_str = f"{whole}"
     elif whole > 0:
@@ -273,7 +277,6 @@ def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: st
     else:
         amount_str = frac_str
 
-    # Handle empty unit words (like when the unit is already embedded in the ingredient name)
     if not unit_word:
         return f"{amount_str} {name}".replace("  ", " ").strip()
 
@@ -310,23 +313,28 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         if unit not in conversions or not conversions[unit]:
             continue
         amount = grams / conversions[unit]
-        if amount < 0.1:
-            continue
+        
         if unit == "cup":
             if amount < 0.125: # Don't use cups for less than 2 tablespoons
                 continue
-            # For multi-cup liquids, restrict to clean quarters/halves
             allow_fine = amount < 1.0
-            return _format_fractional_amount(amount, "cup", "cups", name, allow_fine=allow_fine)
+            formatted = _format_fractional_amount(amount, "cup", "cups", name, allow_fine=allow_fine)
+            if formatted: return formatted
+            continue
 
         # Prevent double-printing package/box if it's already in the name string
         if unit in lower_name:
-            return _format_fractional_amount(amount, "", "", name)
+            formatted = _format_fractional_amount(amount, "", "", name)
+            if formatted: return formatted
+            continue
+
+        formatted = _format_fractional_amount(amount, unit, f"{unit}s", name)
+        if formatted: return formatted
 
         return _format_fractional_amount(amount, unit, f"{unit}s", name)
 
     # 3. Spices, herbs, powders measured in tsp / tbsp (Upgraded for tablespoons)
-    if category in ["spice", "herb", "powder"] and "cup" in conversions:
+    if category in ["spice", "herb", "powder", "sauce_condiment", "liquid", "oil"] and "cup" in conversions:
         tsp_weight = conversions["cup"] / 48
         total_tsps = round((grams / tsp_weight) * 4) / 4
 
@@ -346,15 +354,22 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
                 whole += 1
                 frac_str = "0"
 
-            if frac_str == "0":
-                amount_str = f"{whole}"
-            elif whole > 0:
-                amount_str = f"{whole} {frac_str}"
-            else:
-                amount_str = frac_str
+            # HARD ZERO-CATCH: Do not return anything if it snapped to zero.
+            # It will fall through to the raw grams fallback below.
+            if not (whole == 0 and frac_str == "0"):
+                if frac_str == "0":
+                    amount_str = f"{whole}"
+                elif whole > 0:
+                    amount_str = f"{whole} {frac_str}"
+                else:
+                    amount_str = frac_str
 
-            tsp_word = "tsp" if whole > 1 or (whole == 1 and frac_str != "0") else "tsp"
-            return f"{amount_str} {tsp_word} {name}"
+                tsp_word = "tsp" if whole > 1 or (whole == 1 and frac_str != "0") else "tsp"
+                return f"{amount_str} {tsp_word} {name}"
+
+    # 4. Clean Grams Fallback
+    display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
+    return f"{name} ({display_grams}g)"
 
     # 4. Clean Grams Fallback
     display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
