@@ -70,6 +70,12 @@ def test_parse_query_drops_join_words():
     ]
 
 
+def test_parse_query_drops_parentheticals():
+    assert parse_query("butter (softened)") == ["butter"]
+    assert parse_query("walnuts (chopped finely)") == ["walnuts"]
+    assert parse_query("brown sugar (packed)") == ["brown", "sugar"]
+
+
 def test_search_does_not_require_all_words():
     catalog = _catalog(_chicken_rows())
     fried_hits = search_catalog_ilike(catalog, "fried chicken wing")
@@ -464,8 +470,6 @@ def test_unit_prompt_body_shows_implied_grams_for_line_qty():
     assert "LINE 0: '1 chicken drumstick'" in body
     assert "modifier='lb' grams_per_amount=453.6" in body
     assert "modifier='drumstick' grams_per_amount=146.0" in body
-    assert "[bulk]" in body
-    assert "[count]" in body
 
 
 def _skin_row(index: int) -> CatalogIngredient:
@@ -501,7 +505,7 @@ def test_drumstick_phrase_hits_without_requiring_with_or_bone():
     assert [row.id for row in hits] == [DRUMSTICK_MEAT.id]
 
 
-def test_search_ranks_raw_drumstick_above_bbq_when_line_is_plain():
+def test_search_keeps_both_raw_and_bbq_drumstick_hits():
     bbq = CatalogIngredient(
         id=171126,
         name="Chicken, broiler, rotisserie, BBQ, drumstick, meat and skin",
@@ -516,7 +520,7 @@ def test_search_ranks_raw_drumstick_above_bbq_when_line_is_plain():
     )
     catalog = _catalog([bbq, raw])
     hits = search_catalog_ilike(catalog, "chicken drumstick with meat, skin and bone")
-    assert hits[0].id == raw.id
+    assert {row.id for row in hits} == {raw.id, bbq.id}
 
 
 def test_search_ranks_drumstick_above_skin_and_meat_only():

@@ -254,25 +254,8 @@ def load_catalog_index() -> CatalogIndex:
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_PAREN_RE = re.compile(r"\([^)]*\)")
 _MATCH_SKIP = {"a", "an", "and", "or", "of", "the", "with", "for", "in", "to", "on"}
-# Rank-only: sink prepared/brand rows when the query never named that method.
-_METHOD_TOKENS = {
-    "bbq",
-    "barbecue",
-    "barbeque",
-    "fried",
-    "roast",
-    "roasted",
-    "stewed",
-    "braised",
-    "rotisserie",
-    "grilled",
-    "smoked",
-    "kfc",
-    "crispy",
-    "breaded",
-    "breading",
-}
 
 
 def _tokens(text: str) -> list[str]:
@@ -288,8 +271,9 @@ def _stems(token: str) -> set[str]:
 
 
 def parse_query(query: str) -> list[str]:
-    """Lowercase, tokenize, drop join words, keep first-seen order."""
-    raw = _tokens(query)
+    """Lowercase, drop parentheticals, tokenize, drop join words, keep first-seen order."""
+    text = _PAREN_RE.sub(" ", str(query or ""))
+    raw = _tokens(text)
     kept = [token for token in raw if token not in _MATCH_SKIP]
     source = kept or raw
     seen: set[str] = set()
@@ -402,6 +386,8 @@ def _bm25_score(
 
 def _phrase_boost(row: CatalogIngredient, query: str, query_tokens: list[str]) -> float:
     q = re.sub(r"\s+", " ", str(query or "").lower()).strip()
+    q = _PAREN_RE.sub(" ", q).strip()
+    q = re.sub(r"\s+", " ", q)
     natural = str(row.natural_name or "").lower()
     natural_tokens = [token for token in _tokens(natural) if token not in _MATCH_SKIP]
     boost = 0.0
@@ -410,18 +396,15 @@ def _phrase_boost(row: CatalogIngredient, query: str, query_tokens: list[str]) -
     compact = " ".join(query_tokens)
     if compact and compact == natural:
         boost += 8.0
-    # Prefer names whose last content token is the query head noun (rice not noodles).
     if query_tokens and natural_tokens:
         if _stems(natural_tokens[-1]) & _stems(query_tokens[-1]):
             boost += 5.0
-        # Contiguous query span covering most of the natural name.
         joined = " ".join(natural_tokens)
         if compact and compact in joined:
             span_ratio = len(query_tokens) / max(len(natural_tokens), 1)
             boost += 2.0 * span_ratio
-    query_has_method = any(token in _METHOD_TOKENS for token in query_tokens)
-    if not query_has_method and any(token == "raw" for token in natural_tokens):
-        boost += 2.0
+        # Prefer shorter natural names when they still cover the query.
+        boost -= 0.35 * max(len(natural_tokens) - len(query_tokens), 0)
     return boost
 
 
@@ -443,8 +426,6 @@ def _extra_token_penalty(
             continue
         df = _df_for_stems(index, stems)
         penalty += 1.0 + 0.35 * _bm25_idf(index.n_docs, df)
-        if token in _METHOD_TOKENS or any(stem in _METHOD_TOKENS for stem in stems):
-            penalty += 4.0
     return penalty
 
 
@@ -660,30 +641,7 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
             "  portions (grams_per_amount = gram_weight / amount):",
         ]
         if ingredient.portions:
-            for item in ingredient.portions:
-                label = portion_label(item).lower()
-                kind = (
-                    "count"
-                    if any(
-                        key in label
-                        for key in (
-                            "piece",
-                            "drumstick",
-                            "wing",
-                            "thigh",
-                            "breast",
-                            "leg",
-                            "cup",
-                            "tbsp",
-                            "tsp",
-                            "slice",
-                            "link",
-                            "patty",
-                        )
-                    )
-                    else "bulk"
-                )
-                lines.append(f"    [{kind}] {_format_portion(item)}")
+            lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
         else:
             lines.append("    none")
         blocks.append("\n".join(lines))

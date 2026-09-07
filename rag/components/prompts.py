@@ -750,21 +750,21 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each numbered line, list nested food-name phrases longest to shortest. Lowercase, no quantities or units. Do not invent words.
 
-Keep state/part words (cooked, fried, raw, skin, bone, meat) on the longest phrase. Then peel to shorter food heads by dropping trailing modifiers — never emit orphan part words alone.
+Keep cooking-state and part words that belong to the food on the longest phrase. Drop parenthetical prep notes — they are not food names. Peel to shorter food heads; never emit orphan part words alone.
 
 Examples:
 - "250 gram cooked rice" → cooked rice; rice
 - "1 chicken drumstick with meat, skin and bone" → chicken drumstick with meat, skin and bone; chicken drumstick; drumstick; chicken
-Wrong: meat; skin; bone (those are not standalone food names here)
+- "2 tablespoon Butter (softened)" → butter
 
 {numbered_lines}
 """),
 ])
 
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, think about what food the cook named, then pick one mapped_id from that line's candidates.
+    ("system", """For each LINE, pick one mapped_id from that line's candidates for the ingredient the cook named.
 
-Pick the same edible food, not a related byproduct or a different part. Match named cuts (drumstick ≠ thigh ≠ wing ≠ back). Prefer raw/generic USDA rows over cooked methods (bbq, fried, roasted, stewed, brand/restaurant) unless the line says that method. Prefer plain cooked white/brown rice over noodles, crackers, mixes, baby food, or flavored rice when the line is just cooked rice. Prefer a generic whole food over a brand. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
+Choose the same ingredient — including cooking liquids like water — not a dish, byproduct, different cut, or flavored/prepared variant unless the line says so. Prefer the simplest generic catalog row over brands and multi-ingredient products. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
 {candidate_body}
 """),
@@ -773,16 +773,11 @@ Pick the same edible food, not a related byproduct or a different part. Match na
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each LINE, read the written amount yourself. Return quantity, sequence_number, and total_grams.
 
-Rules:
-1) If the line states a mass (g, gram, kg, oz, lb): set quantity to that mass in grams, total_grams to that same grams value, sequence_number=-1.
-2) If the line is a count (e.g. "1 chicken drumstick", "2 eggs") or a named household unit (cup, tbsp, piece): set total_grams=-1 and you MUST pick sequence_number from the listed USDA portions. Prefer a modifier that matches the named cut/unit on the line (drumstick, piece, wing, cup, …). Prefer amount=1 single-item portions over oz/lb/package bulk unless the line named that bulk unit.
-3) Only use sequence_number=-1 with total_grams=-1 when the food has no usable portions at all.
+1) Mass on the line (g, gram, kg, oz, lb): quantity = that mass in grams, total_grams = same value, sequence_number=-1.
+2) Count or household unit (cup, tbsp, tsp, piece, …): total_grams=-1; quantity = only the written numeric multiplier; sequence_number = a matching USDA portion. Never put grams into quantity.
+3) Reject (sequence_number=-1 and total_grams=-1) only when no usable portion exists.
 
-Examples:
-- "250 gram cooked rice" → quantity=250, sequence_number=-1, total_grams=250
-- "1 chicken drumstick with meat, skin and bone" with portions including modifier='drumstick' → quantity=1, sequence_number=<that portion>, total_grams=-1
-
-grams_per_amount is gram_weight / amount. Implied grams for a portion = quantity × grams_per_amount.
+Implied grams = quantity × grams_per_amount.
 
 {portion_body}
 """),
