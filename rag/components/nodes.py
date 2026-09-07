@@ -473,15 +473,30 @@ def _patch_stale_steps(
             continue
         new_patched = []
         for step in patched:
-            doc = nlp(step, disable=["parser", "ner"])
-            hit_tokens = [tok.text for tok in doc if tok.is_alpha and tok.lemma_ in phrase_lemmas]
+            # IMPORTANT: Remove disable=["parser"] so spaCy can read grammar syntax
+            doc = nlp(step, disable=["ner"]) 
+            
+            # Keep the token objects themselves, not just the text
+            hit_tokens = [tok for tok in doc if tok.is_alpha and tok.lemma_ in phrase_lemmas]
+            
             if hit_tokens:
                 cleaned = step
-                for surface in hit_tokens:
+                for tok in hit_tokens:
+                    # 1. Grab the noun and any adjectives/compounds mathematically attached to it
+                    attached_nodes = [t for t in tok.children if t.dep_ in ("amod", "compound", "nummod")] + [tok]
+                    
+                    # 2. Find the exact character span of this grammatical cluster
+                    start_char = min([t.idx for t in attached_nodes])
+                    end_char = max([t.idx + len(t.text) for t in attached_nodes])
+                    exact_phrase = step[start_char:end_char]
+                    
+                    # 3. Cleanly remove the targeted phrase and its connecting words
                     clause_pattern = re.compile(
-                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(surface)}\b[^,.]*", re.IGNORECASE
+                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*", 
+                        re.IGNORECASE
                     )
                     cleaned = clause_pattern.sub("", cleaned)
+                    
                 new_patched.append(cleaned if cleaned.strip() else step)
             else:
                 new_patched.append(step)
