@@ -748,25 +748,38 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each numbered line, think about the food names, then list nested phrases longest to shortest. Lowercase, no quantities or units. Keep cooked, fried, raw, skin, bone, meat on the longest phrase. Do not invent words.
+    ("system", """For each numbered line, list nested food-name phrases longest to shortest. Lowercase, no quantities or units. Do not invent words.
+
+Keep cooking-state and part words that belong to the food on the longest phrase. Drop parenthetical prep notes — they are not food names. Peel to shorter food heads; never emit orphan part words alone.
+
+Examples:
+- "250 gram cooked rice" → cooked rice; rice
+- "1 chicken drumstick with meat, skin and bone" → chicken drumstick with meat, skin and bone; chicken drumstick; drumstick; chicken
+- "2 tablespoon Butter (softened)" → butter
 
 {numbered_lines}
 """),
 ])
 
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, think about what food the cook named, then pick one mapped_id from that line's candidates.
+    ("system", """For each LINE, pick one mapped_id from that line's candidates for the ingredient the cook named.
 
-Pick the same edible food, not a related byproduct or a different part. Match named parts (skin, bone, meat) and skip "removed" / fried-breaded restaurant items unless the line says that. Prefer a generic whole food over a brand. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
+Choose the same ingredient — including cooking liquids like water — not a dish, byproduct, different cut, or flavored/prepared variant unless the line says so. Prefer the simplest generic catalog row over brands and multi-ingredient products. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
 {candidate_body}
 """),
 ])
 
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, think about the written amount, then pick one sequence_number from that line's portions.
+    ("system", """For each LINE, read the written amount. Return quantity, sequence_number, total_grams.
 
-implied_grams is already qty × gram_weight / amount for this line. Match a named unit or piece when present. If the line is only a count, pick a single-item portion with a realistic kitchen weight — not a bulk or scale-weight portion unless the line named that weight. If none fit, sequence_number=-1.
+Mutually exclusive:
+A) Mass unit on the LINE itself (g/gram/kg/oz/lb): sequence_number=-1; quantity and total_grams = that mass in grams.
+B) Otherwise (count or cup/tbsp/tsp/piece/named cut): total_grams=-1; quantity = only the number written for the food (1 for "1 chicken drumstick", 2 for "2 tbsp") — never copy portion.amount; sequence_number = the listed portion whose modifier best matches words on the LINE. Prefer a modifier that shares tokens with the LINE over scale weights (oz/lb) that appear only in the portion list.
+
+Reject only if portions is empty / none match.
+
+Implied grams = quantity × grams_per_amount.
 
 {portion_body}
 """),
