@@ -1204,6 +1204,7 @@ def scale_servings_node(state: SystemState):
             **ing,
             "weight_grams": round(new_weight, 1),
             "nutrition": new_nutrition,
+            "is_scaled": True
         })
         for key, value in new_nutrition.items():
             if isinstance(value, (int, float)):
@@ -2002,6 +2003,11 @@ def generate_response_node(state: SystemState):
                 clean_display = strip_quantity(original_display)
                 formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
                 updated_db_ingredients_list.append(f"- {formatted_new_amount} (Reduced)")
+            elif ing.get("is_scaled"): # <--- ADD THIS BLOCK
+                original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
+                clean_display = strip_quantity(original_display)
+                formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
+                updated_db_ingredients_list.append(f"- {formatted_new_amount}")
             else:
                 display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
