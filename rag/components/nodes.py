@@ -2015,27 +2015,22 @@ def generate_response_node(state: SystemState):
                 meta = ing.get('base_metadata', {})
                 formatted_string = format_culinary_amount(name, ing['weight_grams'], meta)
                 updated_db_ingredients_list.append(f"- {formatted_string}")
-            elif ing.get("manually_reduced"):
+            elif ing.get("is_scaled") or ing.get("manually_reduced"):
                 original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
-                clean_display = strip_quantity(original_display)
-                formatted_new_amount = format_culinary_amount(clean_display, ing['weight_grams'], ing.get('base_metadata', {}))
-                updated_db_ingredients_list.append(f"- {formatted_new_amount} (Reduced)")
-            elif ing.get("is_scaled"):
-                original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
-                multiplier = ing.get("scaling_multiplier", 1.0)
+                # Grab scaling multiplier or reduction multiplier safely
+                multiplier = ing.get("scaling_multiplier") or ing.get("reduction_multiplier") or 1.0
+                
+                final_display = original_display
                 
                 if multiplier != 1.0:
-                    # Match leading numbers/fractions (e.g., "1 1/2", "0.5", "2")
                     match = re.match(r'^([\d\s\/\.]+)\s+(.*)', original_display.strip())
                     if match:
                         qty_str = match.group(1).strip()
                         rest = match.group(2)
                         try:
-                            # Parse original amount using fractions
                             val = float(sum(fractions.Fraction(s) for s in qty_str.split()))
                             new_val = val * multiplier
                             
-                            # Snap to closest clean cooking fraction
                             whole = int(new_val)
                             rem = new_val - whole
                             _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - rem))
@@ -2043,19 +2038,23 @@ def generate_response_node(state: SystemState):
                             if frac_str == "1":
                                 whole += 1
                                 frac_str = "0"
-                            
-                            if frac_str == "0":
-                                new_qty = f"{whole}"
-                            elif whole > 0:
-                                new_qty = f"{whole}-{frac_str}"
-                            else:
-                                new_qty = frac_str
                                 
-                            original_display = f"{new_qty} {rest}"
+                            if whole == 0 and frac_str == "0":
+                                new_qty = "A pinch of"
+                            else:
+                                if frac_str == "0":
+                                    new_qty = f"{whole}"
+                                elif whole > 0:
+                                    new_qty = f"{whole}-{frac_str}"
+                                else:
+                                    new_qty = frac_str
+                                    
+                            final_display = f"{new_qty} {rest}"
                         except Exception:
-                            pass # Fallback to original string if math fails
-                            
-                updated_db_ingredients_list.append(f"- {original_display}")
+                            pass # Keeps original text if fraction math fails
+                
+                suffix = " (Reduced)" if ing.get("manually_reduced") else ""
+                updated_db_ingredients_list.append(f"- {final_display}{suffix}")
             else:
                 display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
