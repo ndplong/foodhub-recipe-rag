@@ -748,7 +748,14 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each numbered line, think about the food names, then list nested phrases longest to shortest. Lowercase, no quantities or units. Keep cooked, fried, raw, skin, bone, meat on the longest phrase. Do not invent words.
+    ("system", """For each numbered line, list nested food-name phrases longest to shortest. Lowercase, no quantities or units. Do not invent words.
+
+Keep state/part words (cooked, fried, raw, skin, bone, meat) on the longest phrase. Then peel to shorter food heads by dropping trailing modifiers — never emit orphan part words alone.
+
+Examples:
+- "250 gram cooked rice" → cooked rice; rice
+- "1 chicken drumstick with meat, skin and bone" → chicken drumstick with meat, skin and bone; chicken drumstick; drumstick; chicken
+Wrong: meat; skin; bone (those are not standalone food names here)
 
 {numbered_lines}
 """),
@@ -757,7 +764,7 @@ ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each LINE, think about what food the cook named, then pick one mapped_id from that line's candidates.
 
-Pick the same edible food, not a related byproduct or a different part. Match named parts (skin, bone, meat) and skip "removed" / fried-breaded restaurant items unless the line says that. Prefer a generic whole food over a brand. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
+Pick the same edible food, not a related byproduct or a different part. Match named cuts (drumstick ≠ thigh ≠ wing ≠ back). Prefer raw/generic USDA rows over cooked methods (bbq, fried, roasted, stewed, brand/restaurant) unless the line says that method. Prefer plain cooked white/brown rice over noodles, crackers, mixes, baby food, or flavored rice when the line is just cooked rice. Prefer a generic whole food over a brand. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
 {candidate_body}
 """),

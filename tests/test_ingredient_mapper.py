@@ -95,6 +95,13 @@ RICE_NOODLES = CatalogIngredient(
 )
 
 
+def test_cooked_rice_ranks_plain_cooked_above_noodles():
+    catalog = _catalog([RICE_NOODLES, COOKED_RICE, RICE])
+    hits = search_catalog_ilike(catalog, "cooked rice")
+    assert hits[0].id == COOKED_RICE.id
+    assert RICE_NOODLES.id in {row.id for row in hits}
+
+
 def test_cooked_rice_is_among_catalog_hits():
     catalog = _catalog([RICE_NOODLES, COOKED_RICE, RICE])
     hits = search_catalog_ilike(catalog, "cooked rice")
@@ -252,7 +259,7 @@ def test_reject_wing_falls_through_to_chicken():
     )
     assert mapped[0]["mapped_id"] == 200
     assert mapped[0]["total_grams"] == 90.0
-    assert ner == ["fried chicken wing"]
+    assert ner == ["chicken"]
 
 
 def test_explicit_grams_ignore_portion_weight():
@@ -492,6 +499,24 @@ def test_drumstick_phrase_hits_without_requiring_with_or_bone():
     assert [row.id for row in hits] == [DRUMSTICK_MEAT.id]
 
 
+def test_search_ranks_raw_drumstick_above_bbq_when_line_is_plain():
+    bbq = CatalogIngredient(
+        id=171126,
+        name="Chicken, broiler, rotisserie, BBQ, drumstick, meat and skin",
+        natural_name="bbq chicken drumsticks",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 95.0, "modifier": "drumstick"}],
+    )
+    raw = CatalogIngredient(
+        id=172373,
+        name="Chicken, broilers or fryers, drumstick, meat and skin, raw",
+        natural_name="raw chicken drumsticks",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 146.0, "modifier": "piece"}],
+    )
+    catalog = _catalog([bbq, raw])
+    hits = search_catalog_ilike(catalog, "chicken drumstick with meat, skin and bone")
+    assert hits[0].id == raw.id
+
+
 def test_search_ranks_drumstick_above_skin_and_meat_only():
     skin = _skin_row(0)
     meat_only = CatalogIngredient(
@@ -517,10 +542,10 @@ def test_drumstick_phrase_hits_without_requiring_with_or_bone():
 
 
 def test_tournament_final_picks_buried_drumstick():
-    skins = [_skin_row(index) for index in range(34)]
-    candidates = skins[:10] + [DRUMSTICK_MEAT] + skins[10:]
-    assert len(candidates) == 35
-    assert candidates[10].id == DRUMSTICK_MEAT.id
+    skins = [_skin_row(index) for index in range(24)]
+    candidates = skins[:7] + [DRUMSTICK_MEAT] + skins[7:]
+    assert len(candidates) == 25
+    assert candidates[7].id == DRUMSTICK_MEAT.id
     sizes: list[list[int]] = []
 
     def judge_batch(jobs):
@@ -540,8 +565,8 @@ def test_tournament_final_picks_buried_drumstick():
         judge_batch,
     )
     assert picked == DRUMSTICK_MEAT.id
-    assert sizes[:4] == [[10], [10], [10], [5]]
-    assert sizes[4:] == [[4]]
+    assert sizes[:5] == [[5], [5], [5], [5], [5]]
+    assert sizes[5:] == [[5]]
 
 
 def test_search_keeps_branded_rows():

@@ -1,8 +1,9 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
 Cascade: LLM splits each line into longest→shortest phrases, inverted-index
-search with BM25 ranking, then a tournament LLM judge (one call per node,
-≤10 candidates) picks a food id. A second LLM reads the raw line and picks
+search ranked by token coverage + BM25 (with head-noun / raw boosts and
+method-token penalties), then a tournament LLM judge (one call per node,
+≤5 candidates) picks a food id. A second LLM reads the raw line and picks
 a USDA foodPortion plus the written quantity (or grams if the line already
 states a mass).
 """
@@ -41,8 +42,8 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     _stream.setFormatter(logging.Formatter("[ingredient_mapper] %(message)s"))
     logger.addHandler(_stream)
 
-SEARCH_LIMIT = 100
-TOURNAMENT_WIDTH = 10
+SEARCH_LIMIT = 25
+TOURNAMENT_WIDTH = 5
 _BM25_K1 = 1.5
 _BM25_B = 0.75
 _CSV_META_COLUMNS = {
@@ -254,6 +255,24 @@ def load_catalog_index() -> CatalogIndex:
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MATCH_SKIP = {"a", "an", "and", "or", "of", "the", "with", "for", "in", "to", "on"}
+# Rank-only: sink prepared/brand rows when the query never named that method.
+_METHOD_TOKENS = {
+    "bbq",
+    "barbecue",
+    "barbeque",
+    "fried",
+    "roast",
+    "roasted",
+    "stewed",
+    "braised",
+    "rotisserie",
+    "grilled",
+    "smoked",
+    "kfc",
+    "crispy",
+    "breaded",
+    "breading",
+}
 
 
 def _tokens(text: str) -> list[str]:
@@ -352,7 +371,20 @@ def _candidate_docs(index: InvertedIndex, query_tokens: list[str]) -> list[int]:
     return docs
 
 
-def _score_doc(
+def _token_coverage(
+    index: InvertedIndex,
+    doc_id: int,
+    query_tokens: list[str],
+) -> int:
+    tf_map = index.tf[doc_id]
+    return sum(
+        1
+        for token in query_tokens
+        if any(tf_map.get(stem, 0) > 0 for stem in _stems(token))
+    )
+
+
+def _bm25_score(
     index: InvertedIndex,
     doc_id: int,
     term_stats: list[tuple[set[str], float]],
@@ -368,12 +400,74 @@ def _score_doc(
     return score
 
 
+def _phrase_boost(row: CatalogIngredient, query: str, query_tokens: list[str]) -> float:
+    q = re.sub(r"\s+", " ", str(query or "").lower()).strip()
+    natural = str(row.natural_name or "").lower()
+    natural_tokens = [token for token in _tokens(natural) if token not in _MATCH_SKIP]
+    boost = 0.0
+    if q and q == natural:
+        boost += 10.0
+    compact = " ".join(query_tokens)
+    if compact and compact == natural:
+        boost += 8.0
+    # Prefer names whose last content token is the query head noun (rice not noodles).
+    if query_tokens and natural_tokens:
+        if _stems(natural_tokens[-1]) & _stems(query_tokens[-1]):
+            boost += 5.0
+        # Contiguous query span covering most of the natural name.
+        joined = " ".join(natural_tokens)
+        if compact and compact in joined:
+            span_ratio = len(query_tokens) / max(len(natural_tokens), 1)
+            boost += 2.0 * span_ratio
+    query_has_method = any(token in _METHOD_TOKENS for token in query_tokens)
+    if not query_has_method and any(token == "raw" for token in natural_tokens):
+        boost += 2.0
+    return boost
+
+
+def _extra_token_penalty(
+    index: InvertedIndex,
+    row: CatalogIngredient,
+    query_tokens: list[str],
+) -> float:
+    """Penalize natural_name tokens the query never said; rare extras hurt more."""
+    query_stems: set[str] = set()
+    for token in query_tokens:
+        query_stems |= _stems(token)
+    penalty = 0.0
+    for token in _tokens(row.natural_name):
+        if token in _MATCH_SKIP:
+            continue
+        stems = _stems(token)
+        if stems & query_stems:
+            continue
+        df = _df_for_stems(index, stems)
+        penalty += 1.0 + 0.35 * _bm25_idf(index.n_docs, df)
+        if token in _METHOD_TOKENS or any(stem in _METHOD_TOKENS for stem in stems):
+            penalty += 4.0
+    return penalty
+
+
+def _jaccard_natural(row: CatalogIngredient, query_tokens: list[str]) -> float:
+    query_stems: set[str] = set()
+    for token in query_tokens:
+        query_stems |= _stems(token)
+    doc_stems: set[str] = set()
+    for token in _tokens(row.natural_name):
+        if token in _MATCH_SKIP:
+            continue
+        doc_stems |= _stems(token)
+    if not query_stems or not doc_stems:
+        return 0.0
+    return len(query_stems & doc_stems) / len(query_stems | doc_stems)
+
+
 def search_catalog_ilike(
     catalog: CatalogIndex,
     query: str,
     limit: int = SEARCH_LIMIT,
 ) -> list[CatalogIngredient]:
-    """Parse → tokenize → inverted-index candidates → BM25 rank → top hits."""
+    """Parse → tokenize → inverted-index candidates → coverage + BM25 rank → top hits."""
     query_tokens = parse_query(query)
     if not query_tokens:
         return []
@@ -383,20 +477,32 @@ def search_catalog_ilike(
         (_stems(token), _bm25_idf(index.n_docs, _df_for_stems(index, _stems(token))))
         for token in query_tokens
     ]
-    ranked = sorted(
-        (
-            (_score_doc(index, doc_id, term_stats), doc_id)
-            for doc_id in candidates
-        ),
-        key=lambda item: (-item[0], item[1]),
-    )
-    kept = [catalog.rows[doc_id] for _score, doc_id in ranked[: max(0, limit)]]
+    scored: list[tuple[int, float, int]] = []
+    for doc_id in candidates:
+        coverage = _token_coverage(index, doc_id, query_tokens)
+        if coverage <= 0:
+            continue
+        row = catalog.rows[doc_id]
+        score = (
+            _bm25_score(index, doc_id, term_stats)
+            + _phrase_boost(row, query, query_tokens)
+            + 3.0 * _jaccard_natural(row, query_tokens)
+            - _extra_token_penalty(index, row, query_tokens)
+        )
+        scored.append((coverage, score, doc_id))
+    # Multi-token queries: if any hit covers 2+ tokens, drop single-token noise.
+    max_cov = max((item[0] for item in scored), default=0)
+    min_cov = 2 if len(query_tokens) >= 2 and max_cov >= 2 else 1
+    filtered = [item for item in scored if item[0] >= min_cov]
+    ranked = sorted(filtered, key=lambda item: (-item[0], -item[1], item[2]))
+    kept = [catalog.rows[doc_id] for _cov, _score, doc_id in ranked[: max(0, limit)]]
     logger.info(
-        "catalog search %r tokens=%s candidates=%s kept=%s: %s",
+        "catalog search %r tokens=%s candidates=%s kept=%s min_cov=%s: %s",
         query,
         query_tokens,
         len(candidates),
         len(kept),
+        min_cov,
         _food_labels(kept) or "(none)",
     )
     return kept
