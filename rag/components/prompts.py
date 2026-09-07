@@ -444,6 +444,7 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
     - Each option's modifications = the MINIMUM set for the request (plus mandatory violator subs).
       Never bundle an unrelated change the user didn't ask for and that isn't a required violator fix.
     - Keep every 'rationale' to ONE sentence, 15 words max. Keep 'label' to ~6 words.
+    - CONFLICT RULE: Never output more than one modification for the same 'old_ingredient_index' within a single option. Do not combine 'substitute' and 'reduce' for the same index.
 
     === CURRENT SESSION CONSTRAINTS ===
     =========================================
