@@ -1,10 +1,10 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
 Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog, then a tournament LLM judge (≤5 candidates per node) picks
-a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
-modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
-the unit LLM and use grams directly.
+the CSV catalog, then a tournament LLM judge (one LLM call per node, ≤10
+candidates per node) picks a food id. A second batched LLM picks a USDA
+foodPortion (sequenceNumber / modifier / amount / gramWeight) for that food.
+Explicit g/oz/lb weights skip the unit LLM and use grams directly.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     logger.addHandler(_stream)
 
 SEARCH_LIMIT = 100
-TOURNAMENT_WIDTH = 5
+TOURNAMENT_WIDTH = 10
 _BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
 _CSV_META_COLUMNS = {
     "id",
@@ -852,10 +852,29 @@ def tournament_pick_id(
         len(chunks),
         [len(chunk) for chunk in chunks],
     )
-    batch_jobs = [
-        _bracket_job(raw, phrase, chunk, index) for index, chunk in enumerate(chunks)
-    ]
-    picks = judge_batch(batch_jobs)
+    picks: list[Optional[int]] = []
+    for index, chunk in enumerate(chunks):
+        logger.info(
+            "tournament %r phrase=%r node=%s/%s n=%s call=1",
+            raw,
+            phrase,
+            index + 1,
+            len(chunks),
+            len(chunk),
+        )
+        try:
+            node_picks = judge_batch([_bracket_job(raw, phrase, chunk, index)])
+        except Exception:
+            logger.exception(
+                "tournament %r phrase=%r node=%s/%s LLM failed",
+                raw,
+                phrase,
+                index + 1,
+                len(chunks),
+            )
+            picks.append(None)
+            continue
+        picks.append(node_picks[0] if node_picks else None)
     winners: list[CatalogIngredient] = []
     seen: set[int] = set()
     for mapped_id in picks:
@@ -900,7 +919,15 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                 phrase,
                 len(candidates),
             )
-            chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
+            try:
+                chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
+            except Exception:
+                logger.exception(
+                    "judge line=%s phrase=%r tournament failed",
+                    job["line_index"],
+                    phrase,
+                )
+                chosen = None
             if chosen is not None:
                 by_id = {row.id: row for row in candidates}
                 logger.info(

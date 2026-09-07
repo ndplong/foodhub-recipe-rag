@@ -435,9 +435,8 @@ def test_tournament_final_picks_buried_drumstick():
         judge_batch,
     )
     assert picked == DRUMSTICK_MEAT.id
-    assert sizes[0] == [5, 5, 5, 5, 5, 5, 5]
-    assert sizes[1] == [5, 2]
-    assert sizes[2] == [2]
+    assert sizes[:4] == [[10], [10], [10], [5]]
+    assert sizes[4:] == [[4]]
 
 
 def test_search_drops_branded_rows_unless_query_names_brand():
