@@ -1,11 +1,10 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Cascade: LLM strips quantity and unit from each line, then shorter phrases
-drop one trailing token at a time. ILIKE-search the CSV catalog, then a
-tournament LLM judge (≤10 candidates per node) picks a food id. A second
-batched LLM picks a USDA foodPortion (sequenceNumber / modifier / amount /
-gramWeight) for that food. Explicit g/oz/lb weights skip the unit LLM and
-use grams directly.
+Cascade: LLM splits each line into longest→shortest phrases, FDC-style
+catalog search (any query token, not all words required), rerank to the
+top 10, then an LLM judge picks a food id. A second batched LLM picks a
+USDA foodPortion (sequenceNumber / modifier / amount / gramWeight).
+Explicit g/oz/lb weights skip the unit LLM and use grams directly.
 """
 
 from __future__ import annotations
@@ -44,9 +43,7 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     _stream.setFormatter(logging.Formatter("[ingredient_mapper] %(message)s"))
     logger.addHandler(_stream)
 
-SEARCH_LIMIT = 100
-TOURNAMENT_WIDTH = 10
-_BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
+SEARCH_LIMIT = 10
 _CSV_META_COLUMNS = {
     "id",
     "name",
@@ -133,7 +130,7 @@ class CatalogIndex:
 class PhraseSplitLine(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
     phrases: list[str] = Field(
-        description="One food-name phrase: the line with only quantity and unit removed."
+        description="Food-name phrases longest to shortest, no quantities or units."
     )
 
 
@@ -178,7 +175,7 @@ def recipe_data_root() -> Path:
 
 
 def _load_json(name: str) -> Any:
-    path = Path(DATA_ROOT) / name
+    path = recipe_data_root() / name
     if not path.is_file():
         return {}
     with path.open(encoding="utf-8") as handle:
@@ -389,11 +386,6 @@ def clean_search_text(raw: str) -> str:
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def _is_branded(text: str) -> bool:
-    lowered = str(text or "").lower()
-    return any(marker in lowered for marker in _BRAND_MARKERS)
-
-
 def _tokens(text: str) -> set[str]:
     return set(_TOKEN_RE.findall(str(text or "").lower()))
 
@@ -406,21 +398,58 @@ def _stems(token: str) -> set[str]:
     return out
 
 
-def _tokens_covered(needed: set[str], haystack: set[str]) -> bool:
-    if not needed:
-        return False
-    stems: set[str] = set()
-    for token in haystack:
-        stems |= _stems(token)
-    return all(_stems(token) & stems for token in needed)
+def _query_tokens(query: str) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in _TOKEN_RE.findall(str(query or "").lower()):
+        if not token or token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+    return tokens
 
 
-def _row_matches_query(query: str, row: CatalogIngredient) -> bool:
+def _token_hit(token: str, hay_tokens: set[str], hay_text: str) -> bool:
+    stems = _stems(token)
+    if any(_stems(item) & stems for item in hay_tokens):
+        return True
+    return token in hay_text
+
+
+def _row_search_score(query: str, row: CatalogIngredient) -> float:
+    q = str(query or "").lower().strip()
+    if not q:
+        return 0.0
     natural = (row.natural_name or "").lower()
     name = (row.name or "").lower()
-    if query in natural or query in name:
-        return True
-    return _tokens_covered(_tokens(query), _tokens(natural) | _tokens(name))
+    hay_text = f"{natural} {name}"
+    hay_tokens = _tokens(hay_text)
+    q_tokens = _query_tokens(q)
+    if not q_tokens:
+        return 80.0 if q in hay_text else 0.0
+
+    matched = 0
+    score = 0.0
+    for token in q_tokens:
+        if not _token_hit(token, hay_tokens, hay_text):
+            continue
+        matched += 1
+        score += 4.0 + min(len(token), 10) * 0.5
+    if matched == 0:
+        return 80.0 if q in hay_text else 0.0
+
+    score += 30.0 * (matched / len(q_tokens))
+    if matched == len(q_tokens):
+        score += 25.0
+    if q in natural:
+        score += 90.0
+    elif q in hay_text:
+        score += 80.0
+    for left, right in zip(q_tokens, q_tokens[1:]):
+        if f"{left} {right}" in hay_text:
+            score += 15.0
+    score -= min(len(hay_text), 80) * 0.02
+    return score
 
 
 def search_catalog_ilike(
@@ -428,30 +457,32 @@ def search_catalog_ilike(
     query: str,
     limit: int = SEARCH_LIMIT,
 ) -> list[CatalogIngredient]:
+    """FDC-style search: any query token can match, then rerank to `limit`."""
     q = str(query or "").lower().strip()
     if not q:
         return []
-    hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    if hits and not _is_branded(q):
-        generic = [
-            row
-            for row in hits
-            if not _is_branded(row.natural_name) and not _is_branded(row.name)
-        ]
-        if generic:
-            hits = generic
-    kept = hits[: max(0, limit)]
+    scored: list[tuple[float, CatalogIngredient]] = []
+    for row in catalog.rows:
+        score = _row_search_score(q, row)
+        if score > 0:
+            scored.append((score, row))
+    scored.sort(key=lambda item: (-item[0], item[1].id))
+    kept = [row for _score, row in scored[: max(0, limit)]]
     logger.info(
-        "catalog search %r -> %s hits (kept %s): %s",
+        "catalog search %r -> %s hits (reranked %s): %s",
         q,
-        len(hits),
+        len(scored),
         len(kept),
-        _food_labels(kept) or "(none)",
+        "; ".join(
+            f"{_food_label(row)} score={score:.1f}"
+            for score, row in scored[: max(0, limit)]
+        )
+        or "(none)",
     )
     return kept
 
 
-def normalize_phrases(phrases: list[str]) -> list[str]:
+def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for raw in phrases:
@@ -461,13 +492,9 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
         seen.add(phrase)
         out.append(phrase)
     out.sort(key=len, reverse=True)
+    if not out and fallback:
+        out = [fallback]
     return out
-
-
-def phrases_by_dropping_tokens(phrase: str) -> list[str]:
-    tokens = [tok.strip(" ,.;:!?") for tok in str(phrase or "").lower().split()]
-    tokens = [tok for tok in tokens if tok]
-    return [" ".join(tokens[:n]) for n in range(len(tokens), 0, -1)]
 
 
 def apply_state_correction(
@@ -650,6 +677,10 @@ def _food_labels(rows: list[CatalogIngredient]) -> str:
     return "; ".join(_food_label(row) for row in rows)
 
 
+def _format_candidate(row: CatalogIngredient) -> str:
+    return f"    id={row.id} natural_name={row.natural_name!r} name={row.name!r}"
+
+
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
@@ -661,7 +692,7 @@ def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
                 lines.append(f"  phrase {phrase!r}: no matches (skip)")
                 continue
             lines.append(f"  phrase {phrase!r}:")
-            lines.extend(f"    {_food_label(row)} name={row.name!r}" for row in candidates)
+            lines.extend(_format_candidate(row) for row in candidates)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -693,6 +724,44 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def fallback_phrases(raw: str) -> list[str]:
+    cleaned = clean_search_text(raw)
+    return [cleaned] if cleaned else []
+
+
+def _phrase_fits_line(phrases: list[str], raw: str) -> bool:
+    line_tokens = set(_query_tokens(re.sub(r"\d+", " ", str(raw or ""))))
+    phrase_tokens: set[str] = set()
+    for phrase in phrases:
+        phrase_tokens |= set(_query_tokens(phrase))
+    return bool(line_tokens and phrase_tokens and (line_tokens & phrase_tokens))
+
+
+def _assign_split_phrases(result: PhraseSplitResult, lines: list[str]) -> list[list[str]]:
+    n = len(lines)
+    by_index: dict[int, list[str]] = {}
+    leftover: list[list[str]] = []
+    for item in result.lines:
+        phrases = [str(p) for p in (item.phrases or [])]
+        idx = int(item.line_index)
+        if 0 <= idx < n and idx not in by_index:
+            by_index[idx] = phrases
+        else:
+            leftover.append(phrases)
+    out: list[list[str]] = []
+    leftover_i = 0
+    for index in range(n):
+        if index in by_index:
+            out.append(by_index[index])
+            continue
+        if leftover_i < len(leftover):
+            out.append(leftover[leftover_i])
+            leftover_i += 1
+            continue
+        out.append([])
+    return out
+
+
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_phrase_split_prompt
@@ -702,16 +771,36 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
         PhraseSplitResult, method="json_schema", strict=True
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
-    by_index = {item.line_index: item.phrases for item in result.lines}
+    assigned = _assign_split_phrases(result, lines)
     out: list[list[str]] = []
-    for index in range(len(lines)):
-        longest = (normalize_phrases(by_index.get(index) or []) or [""])[0]
-        out.append(phrases_by_dropping_tokens(longest))
+    for index, raw in enumerate(lines):
+        llm_phrases = assigned[index] if index < len(assigned) else []
+        fallback = fallback_phrases(raw)
+        if llm_phrases and not _phrase_fits_line(llm_phrases, raw):
+            logger.info(
+                "split line=%s raw=%r discarded_mismatched_llm=%s",
+                index,
+                raw,
+                llm_phrases,
+            )
+            llm_phrases = []
+        used = normalize_phrases(llm_phrases, fallback[0] if fallback else "")
+        source = "llm" if normalize_phrases(llm_phrases, "") else "fallback"
+        logger.info(
+            "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+            index,
+            raw,
+            llm_phrases,
+            fallback,
+            source,
+            used,
+        )
+        out.append(used)
     return out
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    """Longest phrase with hits: first non-branded candidate."""
+    """Longest phrase with hits: first catalog candidate."""
     picks: list[Optional[int]] = []
     for job in jobs:
         chosen: CatalogIngredient | None = None
@@ -719,34 +808,10 @@ def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             candidates: list[CatalogIngredient] = group["candidates"]
             if not candidates:
                 continue
-            chosen = next(
-                (
-                    row
-                    for row in candidates
-                    if not _is_branded(row.natural_name) and not _is_branded(row.name)
-                ),
-                candidates[0],
-            )
+            chosen = candidates[0]
             break
         picks.append(None if chosen is None else chosen.id)
     return picks
-
-
-def _candidate_chunks(
-    candidates: list[CatalogIngredient], width: int = TOURNAMENT_WIDTH
-) -> list[list[CatalogIngredient]]:
-    width = max(1, int(width))
-    return [candidates[index : index + width] for index in range(0, len(candidates), width)]
-
-
-def _bracket_job(
-    raw: str, phrase: str, candidates: list[CatalogIngredient], line_index: int
-) -> dict[str, Any]:
-    return {
-        "line_index": line_index,
-        "raw": raw,
-        "phrases": [{"phrase": phrase, "candidates": candidates}],
-    }
 
 
 def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -765,63 +830,75 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     picks: list[Optional[int]] = []
     for job in jobs:
         item = by_index.get(job["line_index"])
-        phrase = job["phrases"][0]["phrase"] if job["phrases"] else ""
-        mapped_id = None if item is None or item.mapped_id < 0 else int(item.mapped_id)
-        chosen = _allowed_ids(job).get(mapped_id) if mapped_id is not None else None
+        candidates: list[CatalogIngredient] = []
+        if job["phrases"]:
+            candidates = list(job["phrases"][0]["candidates"])
+        if item is None or item.mapped_id < 0:
+            logger.info(
+                "judge node line=%s raw=%r phrase=%r n=%s pick=reject rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                job["phrases"][0]["phrase"] if job["phrases"] else "",
+                len(candidates),
+                getattr(item, "rationale", "") if item is not None else "",
+                _food_labels(candidates) or "(none)",
+            )
+            picks.append(None)
+            continue
+        allowed = _allowed_ids(job)
+        mapped_id = int(item.mapped_id)
+        chosen = allowed.get(mapped_id)
+        if chosen is None:
+            logger.info(
+                "judge node line=%s raw=%r pick=%s not in node candidates rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                mapped_id,
+                item.rationale,
+                _food_labels(candidates) or "(none)",
+            )
+            picks.append(None)
+            continue
         logger.info(
-            "judge node line=%s phrase=%r pick=%s rationale=%r",
+            "judge node line=%s raw=%r phrase=%r n=%s pick=%s rationale=%r",
             job["line_index"],
-            phrase,
-            _food_label(chosen) if chosen else "reject",
-            item.rationale if item is not None else "",
+            job["raw"],
+            job["phrases"][0]["phrase"] if job["phrases"] else "",
+            len(candidates),
+            _food_label(chosen),
+            item.rationale,
         )
-        picks.append(chosen.id if chosen else None)
+        picks.append(mapped_id)
     return picks
 
 
-def tournament_pick_id(
+def llm_pick_id(
     raw: str,
     phrase: str,
     candidates: list[CatalogIngredient],
-    judge_batch: Callable[[list[dict[str, Any]]], list[Optional[int]]],
-    width: int = TOURNAMENT_WIDTH,
+    line_index: int,
+    judge_batch: Callable[[list[dict[str, Any]]], list[Optional[int]]] | None = None,
 ) -> Optional[int]:
-    """Reduce catalog hits to one id. Each LLM node sees at most `width` foods."""
+    """Pick one id from the reranked top-10 list. No multi-round tournament."""
     if not candidates:
+        logger.info("judge line=%s phrase=%r empty candidates", line_index, phrase)
         return None
     if len(candidates) == 1:
+        logger.info(
+            "judge line=%s phrase=%r single candidate %s",
+            line_index,
+            phrase,
+            _food_label(candidates[0]),
+        )
         return candidates[0].id
-    by_id = {row.id: row for row in candidates}
-    chunks = _candidate_chunks(candidates, width)
-    logger.info(
-        "tournament %r phrase=%r n=%s sizes=%s",
-        raw,
-        phrase,
-        len(candidates),
-        [len(chunk) for chunk in chunks],
-    )
-    batch_jobs = [
-        _bracket_job(raw, phrase, chunk, index) for index, chunk in enumerate(chunks)
-    ]
-    picks = judge_batch(batch_jobs)
-    winners: list[CatalogIngredient] = []
-    seen: set[int] = set()
-    for mapped_id in picks:
-        if mapped_id is None or mapped_id not in by_id or mapped_id in seen:
-            continue
-        seen.add(mapped_id)
-        winners.append(by_id[mapped_id])
-    logger.info(
-        "tournament %r phrase=%r winners=%s",
-        raw,
-        phrase,
-        _food_labels(winners) or "(none)",
-    )
-    if not winners:
-        return None
-    if len(winners) == 1 or len(chunks) == 1:
-        return winners[0].id
-    return tournament_pick_id(raw, phrase, winners, judge_batch, width=width)
+    batch = judge_batch or _llm_judge_batch
+    job = {
+        "line_index": line_index,
+        "raw": raw,
+        "phrases": [{"phrase": phrase, "candidates": candidates}],
+    }
+    picks = batch([job])
+    return picks[0] if picks else None
 
 
 def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -829,18 +906,20 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     for job in jobs:
         chosen: Optional[int] = None
         raw = str(job["raw"])
+        logger.info("judge line=%s raw=%r", job["line_index"], raw)
         for group in job["phrases"]:
             candidates: list[CatalogIngredient] = group["candidates"]
             phrase = str(group["phrase"])
             if not candidates:
+                logger.info("judge line=%s phrase=%r no catalog hits, skip", job["line_index"], phrase)
                 continue
             logger.info(
-                "judge line=%s phrase=%r hits=%s",
+                "judge line=%s try phrase=%r hits=%s",
                 job["line_index"],
                 phrase,
                 len(candidates),
             )
-            chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
+            chosen = llm_pick_id(raw, phrase, candidates, job["line_index"])
             if chosen is not None:
                 by_id = {row.id: row for row in candidates}
                 logger.info(
@@ -850,6 +929,9 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                     _food_label(by_id[chosen]) if chosen in by_id else str(chosen),
                 )
                 break
+            logger.info("judge line=%s phrase=%r rejected, try shorter", job["line_index"], phrase)
+        if chosen is None:
+            logger.info("judge line=%s raw=%r failed all phrases", job["line_index"], raw)
         picks.append(chosen)
     return picks
 
@@ -961,15 +1043,45 @@ def map_ingredient_lines(
     try:
         phrase_lists = splitter(cleaned)
     except Exception:
-        logger.exception("Ingredient phrase split failed")
-        raise
+        logger.exception("Ingredient phrase split failed; using regex fallback")
+        phrase_lists = [fallback_phrases(raw) for raw in cleaned]
+        for index, raw in enumerate(cleaned):
+            logger.info(
+                "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
+                index,
+                raw,
+                phrase_lists[index],
+                phrase_lists[index],
+            )
     while len(phrase_lists) < len(cleaned):
-        phrase_lists.append([])
+        raw = cleaned[len(phrase_lists)]
+        filled = fallback_phrases(raw)
+        logger.info(
+            "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
+            len(phrase_lists),
+            raw,
+            filled,
+            filled,
+        )
+        phrase_lists.append(filled)
 
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
-        phrases = normalize_phrases(phrase_lists[index])
+        fallback = fallback_phrases(raw)
+        llm_or_split = list(phrase_lists[index] or [])
+        phrases = normalize_phrases(llm_or_split, fallback[0] if fallback else "")
+        if splitter is not llm_split_phrases:
+            source = "llm" if normalize_phrases(llm_or_split, "") else "fallback"
+            logger.info(
+                "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+                index,
+                raw,
+                llm_or_split,
+                fallback,
+                source,
+                phrases,
+            )
         groups = []
         for phrase in phrases:
             if phrase not in phrase_cache:
@@ -1002,8 +1114,15 @@ def map_ingredient_lines(
         ingredient = allowed.get(int(mapped_id)) if mapped_id is not None else None
         resolved_ingredients.append(ingredient)
         if ingredient is None:
+            logger.info("map line=%s raw=%r food=unmapped", job["line_index"], raw)
             failed.append(raw)
             continue
+        logger.info(
+            "map line=%s raw=%r food=%s",
+            job["line_index"],
+            raw,
+            _food_label(ingredient),
+        )
         if parsed.grams_explicit is not None:
             continue
         unit_jobs.append(
@@ -1036,18 +1155,41 @@ def map_ingredient_lines(
             continue
         parsed = ParsedIngredient(raw)
         portion = None
+        grams_path = "explicit_grams"
         if parsed.grams_explicit is None:
             sequence_number = sequence_by_line.get(job["line_index"])
             portion = find_portion_by_sequence(ingredient.portions, sequence_number)
-            if portion is None:
+            if portion is not None:
+                grams_path = "unit_llm"
+            else:
                 portion = heuristic_pick_portion(parsed, ingredient.portions)
+                grams_path = "unit_heuristic" if portion is not None else "unresolved"
         resolved = grams_from_portion(parsed, portion)
         if resolved is None:
+            logger.info(
+                "map line=%s raw=%r food=%s grams_path=%s grams=unresolved",
+                job["line_index"],
+                raw,
+                _food_label(ingredient),
+                grams_path,
+            )
             failed.append(raw)
             continue
         grams, quantity, stored_unit = resolved
         category = category_for_mapped_id(ingredient.id)
+        grams_before_clamp = grams
         grams = apply_state_correction(parsed, ingredient.name, grams, category)
+        logger.info(
+            "map line=%s raw=%r food=%s grams_path=%s qty=%s unit=%r grams=%s state_correction=%s",
+            job["line_index"],
+            raw,
+            _food_label(ingredient),
+            grams_path,
+            quantity,
+            stored_unit,
+            grams,
+            grams != grams_before_clamp,
+        )
         ner_out.append(_chosen_phrase(job, ingredient.id) or ingredient.natural_name)
         pending.append(
             {

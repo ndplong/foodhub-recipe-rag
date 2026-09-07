@@ -1,4 +1,4 @@
-"""Cascade mapper: LLM phrases, ILIKE search, tournament judge, USDA portion."""
+"""Cascade mapper: LLM phrases, FDC search + rerank top 10, LLM judge, USDA portion."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ from rag.ingredient_mapper import (
     CatalogIndex,
     CatalogIngredient,
     ParsedIngredient,
+    PhraseSplitLine,
+    PhraseSplitResult,
     apply_adaptive_clamps,
     format_unit_prompt_body,
     heuristic_pick_portion,
     heuristic_unit_lines,
+    llm_pick_id,
     map_ingredient_lines,
-    phrases_by_dropping_tokens,
     search_catalog_ilike,
-    tournament_pick_id,
+    _assign_split_phrases,
+    _phrase_fits_line,
 )
 
 WING = CatalogIngredient(
@@ -56,30 +59,14 @@ def _catalog(rows: list[CatalogIngredient]) -> CatalogIndex:
     return CatalogIndex(by_id=by_id, rows=rows)
 
 
-def test_phrases_drop_one_trailing_token():
-    assert phrases_by_dropping_tokens(
-        "fried chicken drumstick with meat, skin and bone"
-    ) == [
-        "fried chicken drumstick with meat skin and bone",
-        "fried chicken drumstick with meat skin and",
-        "fried chicken drumstick with meat skin",
-        "fried chicken drumstick with meat",
-        "fried chicken drumstick with",
-        "fried chicken drumstick",
-        "fried chicken",
-        "fried",
-    ]
-    assert phrases_by_dropping_tokens("cooked rice") == ["cooked rice", "cooked"]
-    assert phrases_by_dropping_tokens("") == []
-
-
-def test_ilike_skips_fried_phrase_and_finds_chicken_wing():
+def test_search_does_not_require_all_words():
     catalog = _catalog(_chicken_rows())
-    assert search_catalog_ilike(catalog, "fried chicken wing") == []
+    fried_hits = search_catalog_ilike(catalog, "fried chicken wing")
+    assert WING.id in {row.id for row in fried_hits}
     wing_hits = search_catalog_ilike(catalog, "chicken wing")
-    assert [row.id for row in wing_hits] == [WING.id]
+    assert wing_hits[0].id == WING.id
     chicken_hits = search_catalog_ilike(catalog, "chicken")
-    assert len(chicken_hits) == 6
+    assert len(chicken_hits) <= 10
     assert any(row.natural_name == "chicken" for row in chicken_hits)
 
 
@@ -207,8 +194,7 @@ def test_fried_chicken_wing_accepts_piece_portion():
     def judge_fn(jobs):
         phrases = [group["phrase"] for group in jobs[0]["phrases"]]
         assert phrases == ["fried chicken wing", "chicken wing", "chicken"]
-        assert jobs[0]["phrases"][0]["candidates"] == []
-        assert [row.id for row in jobs[0]["phrases"][1]["candidates"]] == [WING.id]
+        assert WING.id in {row.id for row in jobs[0]["phrases"][0]["candidates"]}
         return [WING.id]
 
     _lines, ner, mapped, _servings = map_ingredient_lines(
@@ -219,7 +205,7 @@ def test_fried_chicken_wing_accepts_piece_portion():
         unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
-    assert ner == ["chicken wing"]
+    assert ner == ["fried chicken wing"]
     assert mapped[0]["mapped_id"] == WING.id
     assert mapped[0]["total_grams"] == 107.0
     assert mapped[0]["grams_per_serving"] == 107.0
@@ -248,7 +234,7 @@ def test_reject_wing_falls_through_to_chicken():
     )
     assert mapped[0]["mapped_id"] == 200
     assert mapped[0]["total_grams"] == 90.0
-    assert ner == ["chicken"]
+    assert ner == ["fried chicken wing"]
 
 
 def test_explicit_grams_ignore_portion_weight():
@@ -297,6 +283,32 @@ def test_judge_reject_raises_when_require_all():
     raise AssertionError("unmapped line should 400")
 
 
+def test_phrase_fits_line_rejects_shifted_food_names():
+    assert _phrase_fits_line(["white fish fillets"], "1 small red chile") is False
+    assert _phrase_fits_line(["lime juice"], "4 white fish fillets") is False
+    assert _phrase_fits_line(["red chile"], "1 small red chile") is True
+    assert _phrase_fits_line(["cooked rice", "rice"], "250 gram cooked rice") is True
+
+
+def test_assign_split_phrases_fills_missing_indexes_in_order():
+    result = PhraseSplitResult(
+        lines=[
+            PhraseSplitLine(line_index=0, phrases=["chicken stock"]),
+            PhraseSplitLine(line_index=6, phrases=["white fish fillets"]),
+            PhraseSplitLine(line_index=7, phrases=["lime juice"]),
+        ]
+    )
+    lines = [
+        "1 cup chicken stock",
+        "2 cups coconut milk",
+        "1 small red chile",
+    ]
+    assigned = _assign_split_phrases(result, lines)
+    assert assigned[0] == ["chicken stock"]
+    assert assigned[1] == ["white fish fillets"]
+    assert assigned[2] == ["lime juice"]
+
+
 def test_judge_exception_falls_back_to_heuristic():
     catalog = _catalog(_chicken_rows())
 
@@ -316,7 +328,7 @@ def test_judge_exception_falls_back_to_heuristic():
     )
     assert mapped[0]["mapped_id"] == WING.id
     assert mapped[0]["total_grams"] == 107.0
-    assert ner == ["chicken wing"]
+    assert ner == ["fried chicken wing"]
 
 
 def test_build_recipe_nutrition_scales_per_100g():
@@ -421,51 +433,50 @@ DRUMSTICK_MEAT = CatalogIngredient(
 )
 
 
-def test_search_keeps_hits_past_the_old_top_five():
+def test_search_reranks_exact_drumstick_into_top_ten():
     rows = [_skin_row(index) for index in range(12)] + [DRUMSTICK_MEAT]
     catalog = _catalog(rows)
     hits = search_catalog_ilike(catalog, "chicken drumstick")
-    assert len(hits) == 13
-    assert DRUMSTICK_MEAT.id in {row.id for row in hits}
+    assert len(hits) <= 10
+    assert hits[0].id == DRUMSTICK_MEAT.id
 
 
-def test_tournament_final_picks_buried_drumstick():
-    skins = [_skin_row(index) for index in range(34)]
-    candidates = skins[:10] + [DRUMSTICK_MEAT] + skins[10:]
-    assert len(candidates) == 35
-    assert candidates[10].id == DRUMSTICK_MEAT.id
-    sizes: list[list[int]] = []
+def test_judge_picks_once_from_reranked_top_ten():
+    skins = [_skin_row(index) for index in range(9)]
+    candidates = skins + [DRUMSTICK_MEAT]
+    seen_sizes: list[int] = []
 
     def judge_batch(jobs):
-        sizes.append(
-            [len(group["candidates"]) for job in jobs for group in job["phrases"]]
-        )
-        picks = []
-        for job in jobs:
-            ids = [row.id for row in job["phrases"][0]["candidates"]]
-            picks.append(DRUMSTICK_MEAT.id if DRUMSTICK_MEAT.id in ids else ids[0])
-        return picks
+        assert len(jobs) == 1
+        size = len(jobs[0]["phrases"][0]["candidates"])
+        seen_sizes.append(size)
+        ids = [row.id for row in jobs[0]["phrases"][0]["candidates"]]
+        return [DRUMSTICK_MEAT.id if DRUMSTICK_MEAT.id in ids else ids[0]]
 
-    picked = tournament_pick_id(
+    picked = llm_pick_id(
         "1 chicken drumstick",
         "chicken drumstick",
         candidates,
+        0,
         judge_batch,
     )
     assert picked == DRUMSTICK_MEAT.id
-    assert sizes[0] == [10, 10, 10, 5]
-    assert sizes[1] == [4]
+    assert seen_sizes == [10]
 
 
-def test_search_drops_branded_rows_unless_query_names_brand():
-    kfc = CatalogIngredient(
-        id=170345,
-        name="KFC, Fried Chicken, EXTRA CRISPY, Drumstick, meat only, skin and breading removed",
-        natural_name="kfc fried chicken drumstick",
-        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 41.0, "modifier": "drumstick"}],
+def test_search_ranks_more_matching_tokens_first():
+    chili = CatalogIngredient(
+        id=11819,
+        name="Peppers, chili, red, raw",
+        natural_name="red chili peppers",
+        portions=[],
     )
-    catalog = _catalog([kfc, DRUMSTICK_MEAT])
-    generic_hits = search_catalog_ilike(catalog, "chicken drumstick")
-    assert [row.id for row in generic_hits] == [DRUMSTICK_MEAT.id]
-    branded_hits = search_catalog_ilike(catalog, "kfc chicken drumstick")
-    assert kfc.id in {row.id for row in branded_hits}
+    apple = CatalogIngredient(
+        id=110900,
+        name="Apples, red, raw",
+        natural_name="red apples",
+        portions=[],
+    )
+    catalog = _catalog([apple, chili])
+    hits = search_catalog_ilike(catalog, "red chili")
+    assert [row.id for row in hits] == [chili.id, apple.id]
