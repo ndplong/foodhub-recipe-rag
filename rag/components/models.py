@@ -374,17 +374,17 @@ small_llm = _chat_openai(
     seed=42,
 )
 
-# Ingredient mapping: Qwen3 thinking on, without slowing intent classifiers.
+# Ingredient mapping: short structured JSON only (no Qwen3 thinking — 4k ctx).
 mapping_llm = _chat_openai(
     temperature=0.2,
-    max_tokens=SMALL_LLM_MAX_TOKENS,
+    max_tokens=512,
     presence_penalty=0.1,
     frequency_penalty=0.1,
     stop=["<|im_end|>", "<|endoftext|>"],
     seed=42,
     extra_body={
-        "chat_template_kwargs": {"enable_thinking": True},
-        "enable_thinking": True,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "enable_thinking": False,
         "guided_decoding_backend": "xgrammar",
     },
 )

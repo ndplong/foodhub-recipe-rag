@@ -95,7 +95,8 @@ class LineJudgePick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
     rationale: str = Field(
         default="",
-        description="Short reasoning: which candidate is the same edible food and why.",
+        description="At most 8 words.",
+        max_length=64,
     )
     mapped_id: int = Field(
         default=-1,
@@ -111,7 +112,8 @@ class LineUnitPick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
     rationale: str = Field(
         default="",
-        description="Short reasoning: why this portion matches the written amount.",
+        description="At most 8 words.",
+        max_length=64,
     )
     sequence_number: int = Field(
         default=-1,
@@ -603,8 +605,15 @@ def _format_portion(item: dict[str, Any]) -> str:
     )
 
 
+def _clip(text: str, limit: int = 72) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
 def _food_label(row: CatalogIngredient) -> str:
-    return f"{row.id} {row.natural_name or row.name}"
+    return f"{row.id} {_clip(row.natural_name or row.name, 48)}"
 
 
 def _food_labels(rows: list[CatalogIngredient]) -> str:
@@ -612,18 +621,18 @@ def _food_labels(rows: list[CatalogIngredient]) -> str:
 
 
 def _format_candidate(row: CatalogIngredient) -> str:
-    return f"    id={row.id} natural_name={row.natural_name!r} name={row.name!r}"
+    return f"    id={row.id} {_clip(row.natural_name or row.name)}"
 
 
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
-        lines = [f"LINE {job['line_index']}: {job['raw']!r}"]
+        lines = [f"LINE {job['line_index']}: {_clip(job['raw'], 96)!r}"]
         for group in job["phrases"]:
             phrase = group["phrase"]
             candidates: list[CatalogIngredient] = group["candidates"]
             if not candidates:
-                lines.append(f"  phrase {phrase!r}: no matches (skip)")
+                lines.append(f"  phrase {phrase!r}: none")
                 continue
             lines.append(f"  phrase {phrase!r}:")
             lines.extend(_format_candidate(row) for row in candidates)
@@ -636,9 +645,9 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
         lines = [
-            f"LINE {job['line_index']}: {job['raw']!r}",
-            f"  id={ingredient.id} name={ingredient.name!r}",
-            "  portions (grams_per_amount = gram_weight / amount):",
+            f"LINE {job['line_index']}: {_clip(job['raw'], 96)!r}",
+            f"  id={ingredient.id} {_clip(ingredient.natural_name or ingredient.name)}",
+            "  portions:",
         ]
         if ingredient.portions:
             lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
