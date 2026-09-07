@@ -119,7 +119,6 @@ class CatalogIngredient:
     id: int
     name: str
     natural_name: str
-    unit_conversions: dict = field(default_factory=dict)
     portions: list[dict[str, Any]] = field(default_factory=list)
     nutrition: dict[str, float] = field(default_factory=dict)
 
@@ -127,7 +126,6 @@ class CatalogIngredient:
 @dataclass
 class CatalogIndex:
     by_id: dict[int, CatalogIngredient]
-    by_lower: dict[str, list[CatalogIngredient]]
     rows: list[CatalogIngredient]
 
 
@@ -266,11 +264,10 @@ def _nutrition_from_row(row: dict) -> dict[str, float]:
 def load_catalog_index() -> CatalogIndex:
     path = Path(INGREDIENTS_CSV)
     by_id: dict[int, CatalogIngredient] = {}
-    by_lower: dict[str, list[CatalogIngredient]] = {}
     rows: list[CatalogIngredient] = []
     if not path.is_file():
         logger.warning("Ingredients CSV missing at %s", path)
-        return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
+        return CatalogIndex(by_id=by_id, rows=rows)
     csv.field_size_limit(10**7)
     with path.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
@@ -292,9 +289,7 @@ def load_catalog_index() -> CatalogIndex:
             )
             by_id[fdc_id] = item
             rows.append(item)
-            for label in (natural.lower(), name.lower()):
-                by_lower.setdefault(label, []).append(item)
-    return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
+    return CatalogIndex(by_id=by_id, rows=rows)
 
 
 def normalize_unit(text: str) -> str | None:
@@ -714,8 +709,20 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     by_index = {item.line_index: item.phrases for item in result.lines}
     out: list[list[str]] = []
     for index, raw in enumerate(lines):
+        llm_phrases = [str(p) for p in (by_index.get(index) or [])]
         fallback = fallback_phrases(raw)
-        out.append(normalize_phrases(by_index.get(index) or [], fallback[0] if fallback else ""))
+        used = normalize_phrases(llm_phrases, fallback[0] if fallback else "")
+        source = "llm" if normalize_phrases(llm_phrases, "") else "fallback"
+        logger.info(
+            "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+            index,
+            raw,
+            llm_phrases,
+            fallback,
+            source,
+            used,
+        )
+        out.append(used)
     return out
 
 
@@ -1019,16 +1026,43 @@ def map_ingredient_lines(
     except Exception:
         logger.exception("Ingredient phrase split failed; using regex fallback")
         phrase_lists = [fallback_phrases(raw) for raw in cleaned]
+        for index, raw in enumerate(cleaned):
+            logger.info(
+                "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
+                index,
+                raw,
+                phrase_lists[index],
+                phrase_lists[index],
+            )
     while len(phrase_lists) < len(cleaned):
-        phrase_lists.append(fallback_phrases(cleaned[len(phrase_lists)]))
+        raw = cleaned[len(phrase_lists)]
+        filled = fallback_phrases(raw)
+        logger.info(
+            "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
+            len(phrase_lists),
+            raw,
+            filled,
+            filled,
+        )
+        phrase_lists.append(filled)
 
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
         fallback = fallback_phrases(raw)
-        phrases = normalize_phrases(
-            phrase_lists[index], fallback[0] if fallback else ""
-        )
+        llm_or_split = list(phrase_lists[index] or [])
+        phrases = normalize_phrases(llm_or_split, fallback[0] if fallback else "")
+        if splitter is not llm_split_phrases:
+            source = "llm" if normalize_phrases(llm_or_split, "") else "fallback"
+            logger.info(
+                "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+                index,
+                raw,
+                llm_or_split,
+                fallback,
+                source,
+                phrases,
+            )
         groups = []
         for phrase in phrases:
             if phrase not in phrase_cache:
@@ -1051,11 +1085,10 @@ def map_ingredient_lines(
         mapped_ids.append(None)
 
     unit_jobs: list[dict[str, Any]] = []
-    unit_job_indexes: list[int] = []
     resolved_ingredients: list[CatalogIngredient | None] = []
     failed: list[str] = []
 
-    for index, (job, mapped_id) in enumerate(zip(jobs, mapped_ids)):
+    for job, mapped_id in zip(jobs, mapped_ids):
         raw = str(job["raw"])
         parsed = ParsedIngredient(raw)
         allowed = _allowed_ids(job)
@@ -1080,7 +1113,6 @@ def map_ingredient_lines(
                 "ingredient": ingredient,
             }
         )
-        unit_job_indexes.append(index)
 
     sequence_by_line: dict[int, Optional[int]] = {}
     if unit_jobs:
@@ -1104,18 +1136,41 @@ def map_ingredient_lines(
             continue
         parsed = ParsedIngredient(raw)
         portion = None
+        grams_path = "explicit_grams"
         if parsed.grams_explicit is None:
             sequence_number = sequence_by_line.get(job["line_index"])
             portion = find_portion_by_sequence(ingredient.portions, sequence_number)
-            if portion is None:
+            if portion is not None:
+                grams_path = "unit_llm"
+            else:
                 portion = heuristic_pick_portion(parsed, ingredient.portions)
+                grams_path = "unit_heuristic" if portion is not None else "unresolved"
         resolved = grams_from_portion(parsed, portion)
         if resolved is None:
+            logger.info(
+                "map line=%s raw=%r food=%s grams_path=%s grams=unresolved",
+                job["line_index"],
+                raw,
+                _food_label(ingredient),
+                grams_path,
+            )
             failed.append(raw)
             continue
         grams, quantity, stored_unit = resolved
         category = category_for_mapped_id(ingredient.id)
+        grams_before_clamp = grams
         grams = apply_state_correction(parsed, ingredient.name, grams, category)
+        logger.info(
+            "map line=%s raw=%r food=%s grams_path=%s qty=%s unit=%r grams=%s state_correction=%s",
+            job["line_index"],
+            raw,
+            _food_label(ingredient),
+            grams_path,
+            quantity,
+            stored_unit,
+            grams,
+            grams != grams_before_clamp,
+        )
         ner_out.append(_chosen_phrase(job, ingredient.id) or ingredient.natural_name)
         pending.append(
             {
