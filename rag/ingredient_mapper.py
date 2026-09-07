@@ -1,7 +1,7 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
 Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog, then a tournament LLM judge (≤10 candidates per node) picks
+the CSV catalog, then a tournament LLM judge (≤5 candidates per node) picks
 a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
 modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
 the unit LLM and use grams directly.
@@ -44,7 +44,7 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     logger.addHandler(_stream)
 
 SEARCH_LIMIT = 100
-TOURNAMENT_WIDTH = 10
+TOURNAMENT_WIDTH = 5
 _BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
 _CSV_META_COLUMNS = {
     "id",
