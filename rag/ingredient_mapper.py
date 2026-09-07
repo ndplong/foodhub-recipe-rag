@@ -45,7 +45,6 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
 
 SEARCH_LIMIT = 100
 TOURNAMENT_WIDTH = 10
-_BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
 _CSV_META_COLUMNS = {
     "id",
     "name",
@@ -84,34 +83,6 @@ UNIT_NORMALIZATION = {
     r"\b(stick|sticks)\b": "stick",
     r"\b(smidgen|smidgens)\b": "smidgen",
 }
-
-NOISE_WORDS = [
-    r"of", r"and", r"with", r"your", r"favorite", r"very", r"plus", r"amount", r"about",
-    r"big", r"small", r"large", r"medium", r"extra", r"additional", r"approx",
-    r"approximately", r"thick", r"thin", r"organic", r"natural", r"pure",
-    r"homemade", r"store-bought", r"store bought", r"original", r"commercial", r"regular",
-    r"handfuls?", r"generous", r"plenty", r"couple", r"dash(es)?", r"pinch(es)?",
-    r"splashes", r"dollop",
-    r"oz", r"ounce(s)?", r"pkg", r"package(s)?", r"c", r"cup(s)?", r"qt", r"quart(s)?",
-    r"pt", r"pint(s)?", r"lb", r"pound(s)?", r"tbsp", r"tsp", r"teaspoon(s)?",
-    r"tablespoon(s)?", r"g", r"gram(s)?", r"ml", r"liter(s)?", r"head(s)?",
-    r"bunch(es)?", r"can(s)?", r"tin(s)?", r"box(es)?", r"container(s)?",
-    r"jar(s)?", r"bottle(s)?",
-    r"chopped", r"minced", r"diced", r"sliced", r"shredded", r"crushed", r"ground",
-    r"grated", r"peeled", r"seeded", r"cored", r"softened", r"melted", r"cooked",
-    r"uncooked", r"raw", r"fresh(ly)?", r"dried", r"snipped", r"blanched", r"toasted",
-    r"roasted", r"scrubbed", r"fine", r"charred", r"jarred",
-    r"finely", r"thinly", r"roughly", r"coarsely", r"lightly", r"tightly packed",
-    r"optional", r"divided", r"to taste", r"for garnish(ing)?", r"for serving",
-    r"for frying", r"at room temperature", r"recipe follows", r"nife", r"knife",
-    r"bring to a boil", r"remove from heat", r"set aside", r"pkgs",
-    r"fully incorporate", r"deep golden brown", r"until", r"understanding",
-    r"remain", r"degree f", r"slowly", r"into piece",
-    r"calories", r"carbs", r"carbohydrates", r"protein", r"sodium", r"fat",
-    r"cholesterol", r"dietary fiber", r"mg",
-]
-
-NOISE_PATTERN = re.compile(r"\b(" + "|".join(NOISE_WORDS) + r")\b", flags=re.IGNORECASE)
 
 
 @dataclass
@@ -379,18 +350,12 @@ def clean_search_text(raw: str) -> str:
     clean_search = re.sub(r"[\d\./-]+", " ", clean_search)
     clean_search = re.sub(r"\bx\b", " ", clean_search)
     clean_search = clean_search.replace("msg", "monosodium glutamate")
-    clean_search = NOISE_PATTERN.sub("", clean_search)
     clean_search = re.sub(r"[-\s]+", " ", clean_search).strip()
     clean_search = clean_search.strip(" (:,;-")
     return clean_search if clean_search.strip() else ""
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-
-
-def _is_branded(text: str) -> bool:
-    lowered = str(text or "").lower()
-    return any(marker in lowered for marker in _BRAND_MARKERS)
 
 
 def _tokens(text: str) -> set[str]:
@@ -431,14 +396,6 @@ def search_catalog_ilike(
     if not q:
         return []
     hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    if hits and not _is_branded(q):
-        generic = [
-            row
-            for row in hits
-            if not _is_branded(row.natural_name) and not _is_branded(row.name)
-        ]
-        if generic:
-            hits = generic
     kept = hits[: max(0, limit)]
     logger.info(
         "catalog search %r -> %s hits (kept %s): %s",
@@ -727,7 +684,7 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    """Longest phrase with hits: first non-branded candidate."""
+    """Longest phrase with hits: first catalog candidate."""
     picks: list[Optional[int]] = []
     for job in jobs:
         chosen: CatalogIngredient | None = None
@@ -735,14 +692,7 @@ def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             candidates: list[CatalogIngredient] = group["candidates"]
             if not candidates:
                 continue
-            chosen = next(
-                (
-                    row
-                    for row in candidates
-                    if not _is_branded(row.natural_name) and not _is_branded(row.name)
-                ),
-                candidates[0],
-            )
+            chosen = candidates[0]
             break
         picks.append(None if chosen is None else chosen.id)
     return picks
