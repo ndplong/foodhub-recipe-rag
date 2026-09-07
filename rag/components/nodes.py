@@ -53,6 +53,7 @@ import re
 from difflib import SequenceMatcher
 import numpy as np
 from typing import Optional
+import fractions
 import traceback
 
 # A request is classified by the FURTHEST stage it reached, not by summing
@@ -1219,7 +1220,8 @@ def scale_servings_node(state: SystemState):
             **ing,
             "weight_grams": round(new_weight, 1),
             "nutrition": new_nutrition,
-            "is_scaled": True
+            "is_scaled": True,
+            "scaling_multiplier": multiplier
         })
         for key, value in new_nutrition.items():
             if isinstance(value, (int, float)):
@@ -2020,10 +2022,40 @@ def generate_response_node(state: SystemState):
                 updated_db_ingredients_list.append(f"- {formatted_new_amount} (Reduced)")
             elif ing.get("is_scaled"):
                 original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
-                recipe_servings = current_recipe.get("estimated_servings", 1)
-                target_servings = state.get("target_servings", recipe_servings)
-                multiplier = round(target_servings / recipe_servings, 2)
-                updated_db_ingredients_list.append(f"- {original_display} (MULTIPLY QUANTITY BY {multiplier})")
+                multiplier = ing.get("scaling_multiplier", 1.0)
+                
+                if multiplier != 1.0:
+                    # Match leading numbers/fractions (e.g., "1 1/2", "0.5", "2")
+                    match = re.match(r'^([\d\s\/\.]+)\s+(.*)', original_display.strip())
+                    if match:
+                        qty_str = match.group(1).strip()
+                        rest = match.group(2)
+                        try:
+                            # Parse original amount using fractions
+                            val = float(sum(fractions.Fraction(s) for s in qty_str.split()))
+                            new_val = val * multiplier
+                            
+                            # Snap to closest clean cooking fraction
+                            whole = int(new_val)
+                            rem = new_val - whole
+                            _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - rem))
+                            
+                            if frac_str == "1":
+                                whole += 1
+                                frac_str = "0"
+                            
+                            if frac_str == "0":
+                                new_qty = f"{whole}"
+                            elif whole > 0:
+                                new_qty = f"{whole} {frac_str}"
+                            else:
+                                new_qty = frac_str
+                                
+                            original_display = f"{new_qty} {rest}"
+                        except Exception:
+                            pass # Fallback to original string if math fails
+                            
+                updated_db_ingredients_list.append(f"- {original_display}")
             else:
                 display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
