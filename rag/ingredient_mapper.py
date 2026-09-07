@@ -464,7 +464,8 @@ def search_catalog_ilike(
 
 
 def normalize_phrase(raw: str) -> str:
-    return re.sub(r"\s+", " ", str(raw or "").lower()).strip()
+    text = re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower())
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:

@@ -402,7 +402,7 @@ def test_peel_toward_ner_drops_prefix_then_suffix():
         "fried chicken drumstick with meat, skin and bone",
         "chicken drumstick",
     )
-    assert queries[0] == "fried chicken drumstick with meat, skin and bone"
+    assert queries[0] == "fried chicken drumstick with meat skin and bone"
     assert queries[1] == "chicken drumstick with meat skin and bone"
     assert queries[-1] == "chicken drumstick"
     assert "chicken drumstick with meat skin and" in queries
