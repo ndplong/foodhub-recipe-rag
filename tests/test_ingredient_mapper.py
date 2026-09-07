@@ -1,4 +1,4 @@
-"""Cascade mapper: LLM phrases, ILIKE top-5, judge id+portion (or reject)."""
+"""Cascade mapper: LLM phrases, ILIKE search, tournament judge, USDA portion."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from rag.ingredient_mapper import (
     heuristic_unit_lines,
     map_ingredient_lines,
     search_catalog_ilike,
+    tournament_pick_id,
 )
 
 WING = CatalogIngredient(
@@ -64,8 +65,8 @@ def test_ilike_skips_fried_phrase_and_finds_chicken_wing():
     wing_hits = search_catalog_ilike(catalog, "chicken wing")
     assert [row.id for row in wing_hits] == [WING.id]
     chicken_hits = search_catalog_ilike(catalog, "chicken")
-    assert len(chicken_hits) == 5
-    assert chicken_hits[0].natural_name == "chicken"
+    assert len(chicken_hits) == 6
+    assert any(row.natural_name == "chicken" for row in chicken_hits)
 
 
 COOKED_RICE = CatalogIngredient(
@@ -82,10 +83,10 @@ RICE_NOODLES = CatalogIngredient(
 )
 
 
-def test_cooked_rice_outranks_rice_noodles():
+def test_cooked_rice_is_among_catalog_hits():
     catalog = _catalog([RICE_NOODLES, COOKED_RICE, RICE])
     hits = search_catalog_ilike(catalog, "cooked rice")
-    assert hits[0].id == COOKED_RICE.id
+    assert COOKED_RICE.id in {row.id for row in hits}
 
 
 def test_map_cooked_rice_uses_cooked_row_not_noodles():
@@ -97,7 +98,6 @@ def test_map_cooked_rice_uses_cooked_row_not_noodles():
     def judge_fn(jobs):
         ids = [row.id for row in jobs[0]["phrases"][0]["candidates"]]
         assert COOKED_RICE.id in ids
-        assert ids[0] == COOKED_RICE.id
         return [COOKED_RICE.id]
 
     _lines, _ner, mapped, _servings = map_ingredient_lines(
@@ -388,3 +388,56 @@ def test_heuristic_count_picks_piece_closest_to_typical_grams():
     assert picked is not None
     assert picked["modifier"] == "piece"
     assert picked["gram_weight"] == 107.0
+
+
+def _skin_row(index: int) -> CatalogIngredient:
+    return CatalogIngredient(
+        id=3000 + index,
+        name=f"Chicken, skin (drumsticks and thighs), raw {index}",
+        natural_name=f"chicken skin {index}",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 28.0, "modifier": "oz"}],
+    )
+
+
+DRUMSTICK_MEAT = CatalogIngredient(
+    id=172392,
+    name="Chicken, broilers or fryers, drumstick, meat and skin, raw",
+    natural_name="chicken drumstick",
+    portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 146.0, "modifier": "piece"}],
+)
+
+
+def test_search_keeps_hits_past_the_old_top_five():
+    rows = [_skin_row(index) for index in range(12)] + [DRUMSTICK_MEAT]
+    catalog = _catalog(rows)
+    hits = search_catalog_ilike(catalog, "chicken drumstick")
+    assert len(hits) == 13
+    assert DRUMSTICK_MEAT.id in {row.id for row in hits}
+
+
+def test_tournament_final_picks_buried_drumstick():
+    skins = [_skin_row(index) for index in range(34)]
+    candidates = skins[:10] + [DRUMSTICK_MEAT] + skins[10:]
+    assert len(candidates) == 35
+    assert candidates[10].id == DRUMSTICK_MEAT.id
+    sizes: list[list[int]] = []
+
+    def judge_batch(jobs):
+        sizes.append(
+            [len(group["candidates"]) for job in jobs for group in job["phrases"]]
+        )
+        picks = []
+        for job in jobs:
+            ids = [row.id for row in job["phrases"][0]["candidates"]]
+            picks.append(DRUMSTICK_MEAT.id if DRUMSTICK_MEAT.id in ids else ids[0])
+        return picks
+
+    picked = tournament_pick_id(
+        "1 chicken drumstick",
+        "chicken drumstick",
+        candidates,
+        judge_batch,
+    )
+    assert picked == DRUMSTICK_MEAT.id
+    assert sizes[0] == [10, 10, 10, 5]
+    assert sizes[1] == [4]
