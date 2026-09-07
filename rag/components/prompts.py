@@ -824,26 +824,44 @@ ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
 
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You map each recipe ingredient line to ONE USDA catalog food and ONE of that food's portions.
+    You map each recipe ingredient line to ONE USDA catalog food id.
 
     Candidates are grouped per line, longest phrase first. Empty phrase groups were already skipped.
+    Do not choose a unit or portion. Another step will pick the USDA foodPortion.
 
     HOW TO CHOOSE:
     - Start at the longest phrase that has candidates. If none of those foods match the line, set
       mapped_id=-1 and try the next shorter phrase.
-    - If no group is a real culinary match, return mapped_id=-1 and unit="".
+    - If no group is a real culinary match, return mapped_id=-1.
     - Pick the SAME food as the line, not a related product, different cut, or extra ingredient.
-    - Match the line's preparation state (cooked vs raw, with skin vs meat only, …) when candidates differ.
+    - Match the line's preparation state when candidates differ.
     - Prefer generic whole foods over branded rows unless the line names that brand.
     - Prefer the more specific matching phrase over a shorter generic one.
-    - unit MUST be copied exactly from that candidate's portions list.
-    - If the line already states a gram/oz/lb weight, still pick the food id; unit may be "g".
     - Never pick an id that is not listed under that line.
-    - Never invent grams. The caller multiplies recipe quantity by the portion's grams.
 
     Return one object per LINE, using that line_index.
     =========================================
     {candidate_body}
+    =========================================
+    """),
+])
+
+ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You pick ONE USDA foodPortion for each ingredient line. The food id is already chosen.
+
+    Example: "1 chicken wing" with portions piece / oz / package → sequence_number of piece.
+
+    HOW TO CHOOSE:
+    - Use only that line's portions. Copy sequence_number exactly.
+    - Match the line's unit or piece/cut. Prefer a whole-item modifier over oz or package
+      when the line is a count with no weight.
+    - Do not invent grams. The caller computes qty * gram_weight / amount.
+    - If no portion fits, sequence_number=-1.
+
+    Return one object per LINE, using that line_index.
+    =========================================
+    {portion_body}
     =========================================
     """),
 ])

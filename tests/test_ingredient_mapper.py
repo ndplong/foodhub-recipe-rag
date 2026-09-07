@@ -8,6 +8,7 @@ from rag.ingredient_mapper import (
     CatalogIndex,
     CatalogIngredient,
     apply_adaptive_clamps,
+    heuristic_unit_lines,
     map_ingredient_lines,
     search_catalog_ilike,
 )
@@ -17,9 +18,9 @@ WING = CatalogIngredient(
     name="Chicken, broilers or fryers, wing, meat and skin, raw",
     natural_name="raw chicken wings",
     portions=[
-        {"unit": "package", "amount": 1.0, "grams": 1150.0},
-        {"unit": "oz", "amount": 4.0, "grams": 113.0},
-        {"unit": "piece", "amount": 1.0, "grams": 107.0},
+        {"sequence_number": 3, "amount": 1.0, "gram_weight": 1150.0, "modifier": "package"},
+        {"sequence_number": 1, "amount": 4.0, "gram_weight": 113.0, "modifier": "oz"},
+        {"sequence_number": 2, "amount": 1.0, "gram_weight": 107.0, "modifier": "piece"},
     ],
 )
 
@@ -27,7 +28,7 @@ RICE = CatalogIngredient(
     id=900001,
     name="Rice, white, long-grain, regular, raw",
     natural_name="white rice",
-    portions=[{"unit": "cup", "amount": 1.0, "grams": 185.0}],
+    portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 185.0, "modifier": "cup"}],
 )
 
 
@@ -39,7 +40,7 @@ def _chicken_rows() -> list[CatalogIngredient]:
                 id=200 + index,
                 name=f"Chicken, broilers or fryers, meat only, variant {index}",
                 natural_name="chicken" if index == 0 else f"chicken meat {index}",
-                portions=[{"unit": "piece", "amount": 1.0, "grams": 90.0 + index}],
+                portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 90.0 + index, "modifier": "piece"}],
             )
         )
     return rows
@@ -68,13 +69,13 @@ COOKED_RICE = CatalogIngredient(
     id=169757,
     name="Rice, white, long-grain, regular, unenriched, cooked without salt",
     natural_name="cooked white rice",
-    portions=[{"unit": "cup", "amount": 1.0, "grams": 158.0}],
+    portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 158.0, "modifier": "cup"}],
 )
 RICE_NOODLES = CatalogIngredient(
     id=168914,
     name="Rice noodles, cooked",
     natural_name="cooked rice noodles",
-    portions=[{"unit": "cup", "amount": 1.0, "grams": 176.0}],
+    portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 176.0, "modifier": "cup"}],
 )
 
 
@@ -94,19 +95,89 @@ def test_map_cooked_rice_uses_cooked_row_not_noodles():
         ids = [row.id for row in jobs[0]["phrases"][0]["candidates"]]
         assert COOKED_RICE.id in ids
         assert ids[0] == COOKED_RICE.id
-        return [(COOKED_RICE.id, "g")]
+        return [COOKED_RICE.id]
 
     _lines, _ner, mapped, _servings = map_ingredient_lines(
         lines=["250 gram cooked rice"],
         catalog=catalog,
         split_fn=split_fn,
         judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
     assert mapped[0]["mapped_id"] == COOKED_RICE.id
     assert mapped[0]["total_grams"] == 250.0
     assert mapped[0]["quantity"] == 250.0
     assert mapped[0]["unit"] == "g"
+
+
+LEG = CatalogIngredient(
+    id=172378,
+    name="Chicken, broilers or fryers, leg, meat and skin, raw",
+    natural_name="raw chicken legs",
+    portions=[
+        {"sequence_number": 1, "amount": 4.0, "gram_weight": 113.0, "modifier": "oz"},
+        {
+            "sequence_number": 2,
+            "amount": 1.0,
+            "gram_weight": 344.0,
+            "modifier": "leg, with skin (Sum of drumstick+thigh+back)",
+        },
+        {"sequence_number": 3, "amount": 1.0, "gram_weight": 111.0, "modifier": "drumstick with skin"},
+    ],
+)
+
+
+def test_explicit_250g_chicken_leg_uses_grams_not_portion():
+    catalog = _catalog([LEG])
+
+    def split_fn(_lines):
+        return [["chicken leg", "chicken"]]
+
+    def judge_fn(_jobs):
+        return [LEG.id]
+
+    def unit_fn(_jobs):
+        raise AssertionError("explicit grams must skip the unit LLM")
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["250g chicken leg"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        unit_fn=unit_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == LEG.id
+    assert mapped[0]["quantity"] == 250.0
+    assert mapped[0]["unit"] == "g"
+    assert mapped[0]["total_grams"] == 250.0
+
+
+def test_chicken_leg_count_uses_usda_portion():
+    catalog = _catalog([LEG])
+
+    def split_fn(_lines):
+        return [["chicken leg", "chicken"]]
+
+    def judge_fn(_jobs):
+        return [LEG.id]
+
+    def unit_fn(jobs):
+        assert jobs[0]["ingredient"].id == LEG.id
+        return [2]
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 chicken leg"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        unit_fn=unit_fn,
+        estimated_servings=2,
+    )
+    assert mapped[0]["quantity"] == 1.0
+    assert mapped[0]["unit"] == "leg, with skin (Sum of drumstick+thigh+back)"
+    assert mapped[0]["total_grams"] == 344.0
 
 
 def test_fried_chicken_wing_accepts_piece_portion():
@@ -121,13 +192,14 @@ def test_fried_chicken_wing_accepts_piece_portion():
         assert phrases == ["fried chicken wing", "chicken wing", "chicken"]
         assert jobs[0]["phrases"][0]["candidates"] == []
         assert [row.id for row in jobs[0]["phrases"][1]["candidates"]] == [WING.id]
-        return [(WING.id, "piece")]
+        return [WING.id]
 
     _lines, ner, mapped, _servings = map_ingredient_lines(
         lines=["1 fried chicken wing"],
         catalog=catalog,
         split_fn=split_fn,
         judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
     assert ner == ["chicken wing"]
@@ -147,13 +219,14 @@ def test_reject_wing_falls_through_to_chicken():
     def judge_fn(jobs):
         chicken_ids = {row.id for row in jobs[0]["phrases"][2]["candidates"]}
         assert 200 in chicken_ids
-        return [(200, "piece")]
+        return [200]
 
     _lines, ner, mapped, _servings = map_ingredient_lines(
         lines=["1 fried chicken wing"],
         catalog=catalog,
         split_fn=split_fn,
         judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
     assert mapped[0]["mapped_id"] == 200
@@ -168,13 +241,14 @@ def test_explicit_grams_ignore_portion_weight():
         return [["rice"]]
 
     def judge_fn(_jobs):
-        return [(RICE.id, "cup")]
+        return [RICE.id]
 
     _lines, _ner, mapped, _servings = map_ingredient_lines(
         lines=["250 gram rice"],
         catalog=catalog,
         split_fn=split_fn,
         judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
     assert mapped[0]["mapped_id"] == RICE.id
@@ -190,7 +264,7 @@ def test_judge_reject_raises_when_require_all():
         return [["fried chicken wing", "chicken wing", "chicken"]]
 
     def judge_fn(_jobs):
-        return [(None, None)]
+        return [None]
 
     try:
         map_ingredient_lines(
@@ -198,6 +272,7 @@ def test_judge_reject_raises_when_require_all():
             catalog=catalog,
             split_fn=split_fn,
             judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         )
     except HTTPException as exc:
         assert exc.status_code == 400
@@ -219,6 +294,7 @@ def test_judge_exception_falls_back_to_heuristic():
         catalog=catalog,
         split_fn=split_fn,
         judge_fn=judge_fn,
+        unit_fn=heuristic_unit_lines,
         estimated_servings=1,
     )
     assert mapped[0]["mapped_id"] == WING.id
