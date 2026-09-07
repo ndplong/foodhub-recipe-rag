@@ -1738,6 +1738,7 @@ def apply_modification_node(state: SystemState):
             print(f"--- SAFETY NET: no substitute found for '{ing_name}', leaving as-is — validate_recipe_node will reject ---")
 
     # PROCESS REMOVALS AND REDUCTIONS BY INDEX
+    substitute_indices = {mod.old_ingredient_index for mod in mod_result.modifications if mod.action == "substitute" and mod.old_ingredient_index is not None}
     for idx, ing in enumerate(current_ingredients):
         mod = mods_by_index.get(idx)
         if mod:
@@ -1750,6 +1751,8 @@ def apply_modification_node(state: SystemState):
                 removed_raw_phrases.append(ing.get("display_string") or ing.get("name"))
                 continue
             elif mod.action == "reduce":
+                if idx in substitute_indices:
+                    continue
                 mod.new_ingredient_query = None
                 original_weight = ing["weight_grams"]
                 proposed_weight = float(mod.estimated_grams) if mod.estimated_grams > 0 else round(original_weight * 0.5, 1)
