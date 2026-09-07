@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    logging.getLogger("rag.ingredient_mapper").setLevel(logging.INFO)
     initialize_models()
     yield
 
