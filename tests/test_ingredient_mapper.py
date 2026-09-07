@@ -232,7 +232,9 @@ def test_fried_chicken_wing_accepts_piece_portion():
 
     def judge_fn(jobs):
         phrases = [group["phrase"] for group in jobs[0]["phrases"]]
-        assert phrases == ["fried chicken wing", "chicken wing", "chicken"]
+        assert phrases[0] == "fried chicken wing"
+        assert "chicken wing" in phrases
+        assert "chicken" in phrases
         assert WING.id in {row.id for row in jobs[0]["phrases"][0]["candidates"]}
         return [WING.id]
 
@@ -702,6 +704,42 @@ def test_search_multi_token_unknown_word_returns_empty_when_no_pair_cover():
     )
     catalog = _catalog([lime, leaf])
     assert search_catalog_ilike(catalog, "kaffir lime leaves") == []
+
+
+def test_search_left_strips_modifiers_for_chile():
+    chile = CatalogIngredient(
+        id=168570,
+        name="Peppers, hot chile, sun-dried",
+        natural_name="sun-dried chiles",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 2.0, "modifier": "pepper"}],
+    )
+    cabbage = CatalogIngredient(
+        id=169977,
+        name="Cabbage, red, raw",
+        natural_name="raw red cabbage",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 89.0, "modifier": "cup"}],
+    )
+    # Ensure size adjective is indexed so it is left-stripped, not treated as unknown.
+    small = CatalogIngredient(
+        id=1,
+        name="Small artichokes, canned",
+        natural_name="small artichokes",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 30.0, "modifier": "heart"}],
+    )
+    catalog = _catalog([cabbage, chile, small])
+    hits = search_catalog_ilike(catalog, "small red chile")
+    assert chile.id in {row.id for row in hits}
+    assert hits[0].id == chile.id
+
+
+def test_expand_nested_phrases_peels_prefixes():
+    from rag.ingredient_mapper import expand_nested_phrases
+
+    assert expand_nested_phrases(["small red chile"]) == [
+        "small red chile",
+        "red chile",
+        "chile",
+    ]
 
 
 def test_repair_unit_scales_tablespoon_to_tsp_portion():

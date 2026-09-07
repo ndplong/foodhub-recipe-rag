@@ -544,17 +544,16 @@ def _jaccard_natural(row: CatalogIngredient, query_tokens: list[str]) -> float:
     return len(query_stems & doc_stems) / len(query_stems | doc_stems)
 
 
-def search_catalog_ilike(
+def _rank_docs_for_tokens(
     catalog: CatalogIndex,
+    index: InvertedIndex,
     query: str,
-    limit: int = SEARCH_LIMIT,
-) -> list[CatalogIngredient]:
-    """Parse → tokenize → inverted-index candidates → coverage + BM25 rank → top hits."""
-    raw_tokens = parse_query(query)
-    if not raw_tokens:
-        return []
-    index = _ensure_inverted(catalog)
-    query_tokens = expand_query_tokens(index, raw_tokens)
+    query_tokens: list[str],
+    limit: int,
+) -> tuple[list[CatalogIngredient], int, int]:
+    """Score + filter by coverage. Returns (hits, candidate_count, min_cov)."""
+    if not query_tokens:
+        return [], 0, 1
     candidates = _candidate_docs(index, query_tokens)
     term_stats = [
         (_stems(token), _bm25_idf(index.n_docs, _df_for_stems(index, _stems(token))))
@@ -573,18 +572,51 @@ def search_catalog_ilike(
             - _extra_token_penalty(index, row, query_tokens)
         )
         scored.append((coverage, score, doc_id))
-    # Multi-token: require ≥2 hits when ≥2 query tokens exist in the index
-    # (even if nothing reaches that coverage → empty = honest miss).
     indexable = sum(1 for token in query_tokens if _token_in_index(index, token))
     min_cov = 2 if len(query_tokens) >= 2 and indexable >= 2 else 1
     filtered = [item for item in scored if item[0] >= min_cov]
     ranked = sorted(filtered, key=lambda item: (-item[0], -item[1], item[2]))
     kept = [catalog.rows[doc_id] for _cov, _score, doc_id in ranked[: max(0, limit)]]
+    return kept, len(candidates), min_cov
+
+
+def search_catalog_ilike(
+    catalog: CatalogIndex,
+    query: str,
+    limit: int = SEARCH_LIMIT,
+) -> list[CatalogIngredient]:
+    """Parse → tokenize → inverted-index candidates → coverage + BM25 rank → top hits."""
+    raw_tokens = parse_query(query)
+    if not raw_tokens:
+        return []
+    index = _ensure_inverted(catalog)
+    query_tokens = expand_query_tokens(index, raw_tokens)
+    known = [token for token in query_tokens if _token_in_index(index, token)]
+    unknown = [token for token in query_tokens if not _token_in_index(index, token)]
+    # Prefer full known span, then left-strip modifiers (small red chile → chile).
+    # If unknown tokens remain and ≥2 known tokens exist (kaffir lime leaves),
+    # never collapse to a single leftover token.
+    min_len = 2 if unknown and len(known) >= 2 else 1
+    kept: list[CatalogIngredient] = []
+    used_tokens = known or query_tokens
+    min_cov = 1
+    candidate_count = 0
+    span = known or query_tokens
+    for start in range(len(span)):
+        sub = span[start:]
+        if len(sub) < min_len:
+            break
+        kept, candidate_count, min_cov = _rank_docs_for_tokens(
+            catalog, index, query, sub, limit
+        )
+        used_tokens = sub
+        if kept:
+            break
     logger.info(
         "catalog search %r tokens=%s candidates=%s kept=%s min_cov=%s: %s",
         query,
-        query_tokens,
-        len(candidates),
+        used_tokens,
+        candidate_count,
         len(kept),
         min_cov,
         _food_labels(kept) or "(none)",
@@ -604,6 +636,18 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
         out.append(phrase)
     out.sort(key=len, reverse=True)
     return out
+
+
+def expand_nested_phrases(phrases: list[str], raw: str = "") -> list[str]:
+    """Ensure longest→shortest peels so size/color prefixes do not block search."""
+    expanded: list[str] = list(phrases)
+    for phrase in phrases:
+        tokens = parse_query(phrase)
+        for length in range(len(tokens) - 1, 0, -1):
+            expanded.append(" ".join(tokens[-length:]))
+    if raw:
+        expanded.extend(_fallback_phrases_from_line(raw))
+    return normalize_phrases(expanded)
 
 
 def _phrase_fit_score(phrases: list[str], raw: str) -> float:
@@ -1328,7 +1372,7 @@ def map_ingredient_lines(
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
         llm_or_split = list(phrase_lists[index] or [])
-        phrases = normalize_phrases(llm_or_split)
+        phrases = expand_nested_phrases(llm_or_split, raw)
         if splitter is not llm_split_phrases:
             logger.info(
                 "split line=%s raw=%r llm_phrases=%s used=%s",
