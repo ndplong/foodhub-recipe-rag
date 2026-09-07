@@ -1,10 +1,11 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog, then a tournament LLM judge (≤10 candidates per node) picks
-a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
-modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
-the unit LLM and use grams directly.
+Cascade: LLM strips quantity and unit from each line, then shorter phrases
+drop one trailing token at a time. ILIKE-search the CSV catalog, then a
+tournament LLM judge (≤10 candidates per node) picks a food id. A second
+batched LLM picks a USDA foodPortion (sequenceNumber / modifier / amount /
+gramWeight) for that food. Explicit g/oz/lb weights skip the unit LLM and
+use grams directly.
 """
 
 from __future__ import annotations
@@ -132,7 +133,7 @@ class CatalogIndex:
 class PhraseSplitLine(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
     phrases: list[str] = Field(
-        description="Food-name phrases longest to shortest, no quantities or units."
+        description="One food-name phrase: the line with only quantity and unit removed."
     )
 
 
@@ -463,6 +464,12 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
     return out
 
 
+def phrases_by_dropping_tokens(phrase: str) -> list[str]:
+    tokens = [tok.strip(" ,.;:!?") for tok in str(phrase or "").lower().split()]
+    tokens = [tok for tok in tokens if tok]
+    return [" ".join(tokens[:n]) for n in range(len(tokens), 0, -1)]
+
+
 def apply_state_correction(
     parsed: ParsedIngredient, mapped_db_name: str, grams: float, category: str
 ) -> float:
@@ -696,10 +703,11 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
     by_index = {item.line_index: item.phrases for item in result.lines}
-    return [
-        normalize_phrases(by_index.get(index) or [])
-        for index in range(len(lines))
-    ]
+    out: list[list[str]] = []
+    for index in range(len(lines)):
+        longest = (normalize_phrases(by_index.get(index) or []) or [""])[0]
+        out.append(phrases_by_dropping_tokens(longest))
+    return out
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
