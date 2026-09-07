@@ -1762,6 +1762,7 @@ def apply_modification_node(state: SystemState):
                 ing_copy["is_modified"] = True
                 ing_copy["nutrition"] = calculate_nutrition(ing_copy.get("base_metadata", {}), ing_copy["weight_grams"])
                 ing_copy["manually_reduced"] = True
+                ing_copy["reduction_multiplier"] = new_weight / original_weight if original_weight > 0 else 1.0
                 reduced_name = ing_copy.get("display_string") or ing_copy.get("natural_name") or ing_copy.get("name")
                 applied_mods.append(f"- Reduced: {reduced_name} from {original_weight}g to {ing_copy['weight_grams']}g")
                 updated_ingredients.append(ing_copy)
@@ -2048,7 +2049,7 @@ def generate_response_node(state: SystemState):
                                 if frac_str == "0":
                                     new_qty = f"{whole}"
                                 elif whole > 0:
-                                    new_qty = f"{whole}-{frac_str}"
+                                    new_qty = f"{whole} {frac_str}"
                                 else:
                                     new_qty = frac_str
                                     
