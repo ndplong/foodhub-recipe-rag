@@ -744,7 +744,10 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each numbered line, return one lowercase food phrase: the original line with only the quantity and unit removed. Keep every other word (cooked, fried, raw, skin, bone, meat, …). Do not invent words. Do not add shorter phrases.
+    ("system", """For each numbered line, list food phrases longest to shortest. Lowercase. Do not invent words.
+
+The longest phrase is the original line with only the quantity and unit removed. Keep every other word and the original commas (cooked, fried, raw, skin, bone, meat, …).
+Then drop the last space-separated token one at a time until an ingredient (without conditions of cooking, etc.) is left.
 
 {numbered_lines}
 """),

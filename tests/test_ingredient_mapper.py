@@ -13,7 +13,6 @@ from rag.ingredient_mapper import (
     heuristic_pick_portion,
     heuristic_unit_lines,
     map_ingredient_lines,
-    phrases_by_dropping_tokens,
     search_catalog_ilike,
     tournament_pick_id,
 )
@@ -54,23 +53,6 @@ def _chicken_rows() -> list[CatalogIngredient]:
 def _catalog(rows: list[CatalogIngredient]) -> CatalogIndex:
     by_id = {row.id: row for row in rows}
     return CatalogIndex(by_id=by_id, rows=rows)
-
-
-def test_phrases_drop_one_trailing_token():
-    assert phrases_by_dropping_tokens(
-        "fried chicken drumstick with meat, skin and bone"
-    ) == [
-        "fried chicken drumstick with meat skin and bone",
-        "fried chicken drumstick with meat skin and",
-        "fried chicken drumstick with meat skin",
-        "fried chicken drumstick with meat",
-        "fried chicken drumstick with",
-        "fried chicken drumstick",
-        "fried chicken",
-        "fried",
-    ]
-    assert phrases_by_dropping_tokens("cooked rice") == ["cooked rice", "cooked"]
-    assert phrases_by_dropping_tokens("") == []
 
 
 def test_ilike_skips_fried_phrase_and_finds_chicken_wing():
