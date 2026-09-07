@@ -377,7 +377,7 @@ small_llm = _chat_openai(
 # Ingredient mapping: short structured JSON only (no Qwen3 thinking — 4k ctx).
 mapping_llm = _chat_openai(
     temperature=0.2,
-    max_tokens=512,
+    max_tokens=1024,
     presence_penalty=0.1,
     frequency_penalty=0.1,
     stop=["<|im_end|>", "<|endoftext|>"],

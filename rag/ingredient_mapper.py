@@ -93,11 +93,6 @@ class PhraseSplitResult(BaseModel):
 
 class LineJudgePick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
-    rationale: str = Field(
-        default="",
-        description="At most 8 words.",
-        max_length=64,
-    )
     mapped_id: int = Field(
         default=-1,
         description="Chosen USDA id from that line's candidate lists, or -1 to reject all.",
@@ -110,11 +105,6 @@ class LineJudgeResult(BaseModel):
 
 class LineUnitPick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
-    rationale: str = Field(
-        default="",
-        description="At most 8 words.",
-        max_length=64,
-    )
     sequence_number: int = Field(
         default=-1,
         description="foodPortions.sequenceNumber of the chosen portion, or -1 if using total_grams.",
@@ -720,12 +710,11 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             candidates = list(job["phrases"][0]["candidates"])
         if item is None or item.mapped_id < 0:
             logger.info(
-                "judge node line=%s raw=%r phrase=%r n=%s pick=reject rationale=%r candidates=%s",
+                "judge node line=%s raw=%r phrase=%r n=%s pick=reject candidates=%s",
                 job["line_index"],
                 job["raw"],
                 job["phrases"][0]["phrase"] if job["phrases"] else "",
                 len(candidates),
-                getattr(item, "rationale", "") if item is not None else "",
                 _food_labels(candidates) or "(none)",
             )
             picks.append(None)
@@ -735,23 +724,21 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
         chosen = allowed.get(mapped_id)
         if chosen is None:
             logger.info(
-                "judge node line=%s raw=%r pick=%s not in node candidates rationale=%r candidates=%s",
+                "judge node line=%s raw=%r pick=%s not in node candidates candidates=%s",
                 job["line_index"],
                 job["raw"],
                 mapped_id,
-                item.rationale,
                 _food_labels(candidates) or "(none)",
             )
             picks.append(None)
             continue
         logger.info(
-            "judge node line=%s raw=%r phrase=%r n=%s pick=%s rationale=%r",
+            "judge node line=%s raw=%r phrase=%r n=%s pick=%s",
             job["line_index"],
             job["raw"],
             job["phrases"][0]["phrase"] if job["phrases"] else "",
             len(candidates),
             _food_label(chosen),
-            item.rationale,
         )
         picks.append(mapped_id)
     return picks
@@ -891,18 +878,17 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             job["total_grams"] = grams if grams >= 0 else None
         if item is None or (item.sequence_number < 0 and job.get("total_grams") is None):
             logger.info(
-                "unit line=%s raw=%r food=%s pick=reject rationale=%r",
+                "unit line=%s raw=%r food=%s pick=reject",
                 job["line_index"],
                 job["raw"],
                 _food_label(ingredient),
-                getattr(item, "rationale", "") if item is not None else "",
             )
             picks.append(None)
             continue
         portion = find_portion_by_sequence(ingredient.portions, item.sequence_number)
         qty = float(job.get("quantity") or 1.0)
         logger.info(
-            "unit line=%s raw=%r food=%s seq=%s qty=%s total_grams=%s portion=%r implied_grams=%s rationale=%r",
+            "unit line=%s raw=%r food=%s seq=%s qty=%s total_grams=%s portion=%r implied_grams=%s",
             job["line_index"],
             job["raw"],
             _food_label(ingredient),
@@ -911,7 +897,6 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             job.get("total_grams"),
             portion_label(portion) if portion else None,
             round(_implied_grams(qty, portion), 1) if portion else None,
-            item.rationale,
         )
         picks.append(item.sequence_number if item.sequence_number >= 0 else None)
     return picks
