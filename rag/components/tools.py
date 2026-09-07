@@ -347,7 +347,7 @@ def search_ingredient_hybrid_batch(
     queries: List[str],
     diet: Optional[str] = None,
     k: int = 7,
-    exclude_ids: Optional[List[Optional[int]]] = None,
+    exclude_ids: Optional[List[Optional[Any]]] = None,  # each entry: None, an int, or a list of ints
 ):
     """
     Batched version of search_ingredient_hybrid. Accepts multiple ingredient queries at once,
@@ -386,14 +386,17 @@ def search_ingredient_hybrid_batch(
         )
 
         must_not_conditions = []
-        exclude_id = exclude_ids[i] if exclude_ids else None
-        if exclude_id is not None:
-            must_not_conditions.append(
-                qdrant_models.FieldCondition(
-                    key="ID",
-                    match=qdrant_models.MatchValue(value=exclude_id)
-                )
-            )
+        exclude_entry = exclude_ids[i] if exclude_ids else None
+        if exclude_entry is not None:
+            ids_to_exclude = exclude_entry if isinstance(exclude_entry, list) else [exclude_entry]
+            for eid in ids_to_exclude:
+                if eid is not None:
+                    must_not_conditions.append(
+                        qdrant_models.FieldCondition(
+                            key="ID",
+                            match=qdrant_models.MatchValue(value=eid)
+                        )
+                    )
 
         query_filter = qdrant_models.Filter(
             must=must_conditions_base if must_conditions_base else None,

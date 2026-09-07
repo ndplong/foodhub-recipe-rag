@@ -2,6 +2,8 @@ from typing import List, Optional, Literal, Dict, Any
 from pydantic import BaseModel, Field
 from langgraph.graph.message import MessagesState
 
+MAX_MODIFICATION_RETRIES = 1
+
 STRICT_DIETS = Literal[
     "Vegan",
     "Vegetarian",
@@ -40,7 +42,7 @@ class SystemState(MessagesState):
     user_language: Optional[str]
     user_id: Optional[int]
     user_profile: Dict[str, Any]
-    phase: Optional[str]
+    phase: Optional[PhaseLiteral]
     mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail
     search_query: str
     search_type: Optional[str]
@@ -60,7 +62,6 @@ class SystemState(MessagesState):
     total_nutrition: dict
     applied_modifications: Optional[List[str]]
     removed_raw_phrases: Optional[List[str]]
-    failed_searches: Optional[List[str]]
     validation_passed: Optional[bool]
     validation_feedback: Optional[str]
     suspected_violators: Optional[str]
@@ -69,14 +70,21 @@ class SystemState(MessagesState):
     substitution_map: Optional[Dict[str, Any]]
     ready_for_rag: Optional[bool]
     pending_criteria_notes: Optional[str]
-    turn_action: Optional[str]
+    turn_action: Optional[TurnActionLiteral]
     selected_name_or_index: Optional[str]
     pending_modification_options: Optional[List[dict]]
     modification_context: Optional[Dict[str, Any]]
     propose_failed: Optional[bool]
+    modification_retry_count: Optional[int]      # times propose_modifications was retried after a validation failure
+    retrieval_retry_count: Optional[int]          # times retrieve_recipes was retried with relaxed filters
+    attempted_strategy_label: Optional[str]       # which option we actually tried, for honest rejection messages
+    prior_search_diagnostics: Optional[str]
+    rejected_ingredient_ids: Optional[Dict[str, List[int]]]  # query (lowercased) -> IDs already shown & rejected
     proposed_modification_options: Optional[List[dict]] # For testing
     dropped_modification_options: Optional[List[dict]] # For testing
     resolved_modification_diet: Optional[str]  # For testing
+    failed_searches: Optional[List[str]]   # For testing
+    ingredient_resolution_log: Optional[List[Dict[str, Any]]]   # For testing
 
 class DayMealPicks(BaseModel):
     """LLM pick of unique recipe ids for a day's three main meals."""
@@ -84,6 +92,12 @@ class DayMealPicks(BaseModel):
     breakfast: List[str] = Field(default_factory=list)
     lunch: List[str] = Field(default_factory=list)
     dinner: List[str] = Field(default_factory=list)
+
+
+class RecipeAisleAssignment(BaseModel):
+    """One aisle_key per ingredient line, same order as the input list."""
+
+    aisle_keys: List[str] = Field(default_factory=list)
 
 
 class AisleMergeItem(BaseModel):
@@ -224,7 +238,7 @@ class ModificationStrategy(BaseModel):
         description="Short name for this approach (max ~6 words), e.g. 'Swap butter for olive oil' or 'Remove butter entirely'."
     )
     rationale: str = Field(
-        description="One short sentence explaining why this approach fits the user's request, diet, and macro targets."
+        description="ONE sentence, max 15 words, explaining why this approach fits the request/diet/macros. No sub-clauses, no examples."
     )
     modifications: List[SingleModification] = Field(
         description="The concrete ingredient-level changes for this approach."
@@ -278,7 +292,7 @@ class BatchIngredientSelection(BaseModel):
     )
 class RecipeSteps(BaseModel):
     acknowledgment: str = Field(
-        description="A friendly, empathetic opening paragraph explaining WHAT was changed and explicitly acknowledging WHY (e.g., mentioning the user's allergy, diet, or macro goal). Do not use bullet points."
+        description="A friendly opening, 2-3 sentences, explaining WHAT changed and WHY (allergy/diet/macro goal). Keep it warm but tight — no bullet points."
     )
     recipe_title: str = Field(
         description="Recipe name translated into the reply language."
@@ -287,5 +301,14 @@ class RecipeSteps(BaseModel):
         description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
     )
     steps: List[str] = Field(
-        description="A clean, logical array of cooking steps using ONLY the provided updated ingredients, in the reply language."
+        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Keep each step to one clear sentence."
+    )
+
+class AmbiguousStepFix(BaseModel):
+    """Minimal single-sentence rewrite — used ONLY to resolve a pronoun that now
+    refers to a removed/substituted ingredient. Not a full steps regenerate."""
+    fixed_step: str = Field(
+        description="The corrected version of the ONE step provided, with the ambiguous "
+        "pronoun replaced by the correct ingredient name. Keep everything else in the "
+        "sentence identical — only fix the reference."
     )

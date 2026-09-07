@@ -17,7 +17,7 @@ from rag.components.nodes import (
     summarize_memory_node,
     validate_recipe_node,
 )
-from rag.components.state import SystemState
+from rag.components.state import SystemState, MAX_MODIFICATION_RETRIES
 
 workflow = StateGraph(SystemState)
 
@@ -108,9 +108,18 @@ def route_after_propose(state: SystemState):
     if state.get("propose_failed"):
         return "failed"
     options = state.get("pending_modification_options") or []
-    if len(options) == 1:
+    retry_count = state.get("modification_retry_count", 0) or 0
+    if retry_count > 0 or len(options) == 1:
         return "apply_modification"
     return "modification_options_reply"
+
+def route_after_validate(state: SystemState):
+    if state.get("validation_passed", True):
+        return "response_generator"
+    retry_count = state.get("modification_retry_count", 0) or 0
+    if state.get("mode") == "modify" and retry_count < MAX_MODIFICATION_RETRIES:
+        return "propose_modifications"
+    return "response_generator"
 
 # --- GRAPH EDGES ---
 
@@ -201,7 +210,15 @@ workflow.add_conditional_edges(
     },
 )
 
-workflow.add_edge("validate_recipe", "response_generator")
+workflow.add_conditional_edges(
+    "validate_recipe",
+    route_after_validate,
+    {
+        "propose_modifications": "propose_modifications",
+        "response_generator": "response_generator",
+    },
+)
+
 workflow.add_edge("response_generator", "conversation_summarizer")
 workflow.add_edge("conversation_summarizer", END)
 
