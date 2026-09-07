@@ -1078,7 +1078,38 @@ _VOLUME_TO_TSP: dict[str, float] = {
     "tablespoons": 3.0,
     "cup": 48.0,
     "cups": 48.0,
+    "floz": 6.0,  # 1 fl oz = 2 tbsp
 }
+
+_WRITTEN_QTY_RE = re.compile(
+    r"^\s*(?:"
+    r"(?P<mixed>(?P<whole>\d+)\s+(?P<mnum>\d+)\s*/\s*(?P<mden>\d+))"
+    r"|(?P<frac>(?P<num>\d+)\s*/\s*(?P<den>\d+))"
+    r"|(?P<dec>\d+\.\d+)"
+    r"|(?P<int>\d+)"
+    r")"
+)
+
+
+def parse_written_quantity(raw: str) -> Optional[float]:
+    """Parse a leading recipe amount, including fractions like 1/8 or 1 1/2."""
+    match = _WRITTEN_QTY_RE.match(str(raw or ""))
+    if not match:
+        return None
+    if match.group("mixed"):
+        return float(match.group("whole")) + (
+            float(match.group("mnum")) / float(match.group("mden"))
+        )
+    if match.group("frac"):
+        den = float(match.group("den"))
+        if den == 0:
+            return None
+        return float(match.group("num")) / den
+    if match.group("dec"):
+        return float(match.group("dec"))
+    if match.group("int"):
+        return float(match.group("int"))
+    return None
 
 
 def _unit_forms(token: str) -> set[str]:
@@ -1090,6 +1121,9 @@ def _unit_forms(token: str) -> set[str]:
 
 
 def _volume_unit_token(text: str) -> Optional[str]:
+    lower = str(text or "").lower()
+    if "fl oz" in lower or "fluid ounce" in lower or "fluid ounces" in lower:
+        return "floz"
     for token in _tokens(_PAREN_RE.sub(" ", text)):
         if token in _VOLUME_TO_TSP:
             return token
@@ -1100,8 +1134,9 @@ def _volume_unit_token(text: str) -> Optional[str]:
 
 
 def _portion_overlap(raw: str, portion: dict[str, Any]) -> int:
+    # Keep parenthetical prep words (chopped) — they help pick the right cup form.
     line_forms: set[str] = set()
-    for token in _tokens(_PAREN_RE.sub(" ", raw)):
+    for token in _tokens(raw):
         if token in _MATCH_SKIP:
             continue
         line_forms |= _unit_forms(token)
@@ -1173,6 +1208,45 @@ def repair_unit_choice(
             _VOLUME_TO_TSP[line_volume] / _VOLUME_TO_TSP[target_volume]
         )
     return target_seq, quantity
+
+
+def normalize_unit_pick(
+    raw: str,
+    ingredient: CatalogIngredient,
+    sequence_number: int,
+    quantity: float,
+    total_grams: Optional[float],
+) -> tuple[int, float, Optional[float]]:
+    """
+    Prefer the number written on the line; if the line names a household volume
+    but the model took the mass path, switch to a volume portion (+ convert).
+    """
+    written = parse_written_quantity(raw)
+    if written is not None:
+        quantity = written
+    line_volume = _volume_unit_token(raw)
+    portions = list(ingredient.portions or [])
+    if line_volume and portions:
+        volume_portions = [
+            item for item in portions if _volume_unit_token(portion_label(item))
+        ]
+        if volume_portions and (
+            sequence_number < 0 or find_portion_by_sequence(portions, sequence_number) is None
+        ):
+            seed = max(
+                volume_portions,
+                key=lambda item: _portion_overlap(raw, item),
+            )
+            sequence_number = int(seed.get("sequence_number") or 1)
+            total_grams = None
+        elif line_volume and sequence_number >= 0:
+            total_grams = None
+    if sequence_number >= 0:
+        sequence_number, quantity = repair_unit_choice(
+            raw, ingredient, sequence_number, quantity
+        )
+        total_grams = None
+    return sequence_number, quantity, total_grams
 
 
 def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
@@ -1446,9 +1520,12 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             continue
         seq = int(item.sequence_number)
         qty = float(job.get("quantity") or 1.0)
-        if seq >= 0:
-            seq, qty = repair_unit_choice(str(job["raw"]), ingredient, seq, qty)
-            job["quantity"] = qty
+        total_grams = job.get("total_grams")
+        seq, qty, total_grams = normalize_unit_pick(
+            str(job["raw"]), ingredient, seq, qty, total_grams
+        )
+        job["quantity"] = qty
+        job["total_grams"] = total_grams
         portion = find_portion_by_sequence(ingredient.portions, seq)
         if seq >= 0 and portion is None:
             logger.info(

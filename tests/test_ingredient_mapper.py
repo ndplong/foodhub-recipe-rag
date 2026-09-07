@@ -816,6 +816,52 @@ def test_repair_unit_scales_tablespoon_to_tsp_portion():
     assert qty == 3.0
 
 
+def test_parse_written_quantity_fractions():
+    from rag.ingredient_mapper import parse_written_quantity
+
+    assert parse_written_quantity("1/8 cup Walnuts") == 0.125
+    assert parse_written_quantity("1/2 cup Water") == 0.5
+    assert parse_written_quantity("2 Apples") == 2.0
+    assert parse_written_quantity("1 1/2 cup milk") == 1.5
+
+
+def test_normalize_unit_pick_walnut_fraction_and_chopped_cup():
+    from rag.ingredient_mapper import normalize_unit_pick
+
+    walnuts = CatalogIngredient(
+        id=170187,
+        name="Nuts, walnuts, english",
+        natural_name="walnuts",
+        portions=[
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 117.0, "modifier": "cup, chopped"},
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 80.0, "modifier": "cup, ground"},
+        ],
+    )
+    seq, qty, grams = normalize_unit_pick(
+        "1/8 cup Walnuts (chopped finely)", walnuts, 2, 1.0, None
+    )
+    assert grams is None
+    assert seq == 1
+    assert qty == 0.125
+
+
+def test_normalize_unit_pick_cup_to_floz_for_water():
+    from rag.ingredient_mapper import normalize_unit_pick
+
+    water = CatalogIngredient(
+        id=173657,
+        name="Water, bottled, non-carbonated, NAYA",
+        natural_name="bottled water",
+        portions=[
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 29.6, "modifier": "fl oz"},
+        ],
+    )
+    seq, qty, grams = normalize_unit_pick("1/2 cup Water", water, -1, 0.5, 29.6)
+    assert grams is None
+    assert seq == 1
+    assert qty == 4.0  # 0.5 cup = 4 fl oz
+
+
 def test_tournament_single_candidate_still_calls_judge():
     calls = []
 
