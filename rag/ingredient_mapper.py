@@ -485,7 +485,8 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for raw in phrases:
-        phrase = re.sub(r"\s+", " ", str(raw or "").lower()).strip()
+        phrase = _PAREN_RE.sub(" ", str(raw or "").lower())
+        phrase = re.sub(r"\s+", " ", phrase).strip()
         if not phrase or phrase in seen:
             continue
         seen.add(phrase)
@@ -875,7 +876,12 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                 grams = float(item.total_grams)
             except (TypeError, ValueError):
                 grams = -1
-            job["total_grams"] = grams if grams >= 0 else None
+            # Mass path only when sequence is rejected. Never let total_grams
+            # override a chosen portion (model often fills both by mistake).
+            if item.sequence_number >= 0:
+                job["total_grams"] = None
+            else:
+                job["total_grams"] = grams if grams >= 0 else None
         if item is None or (item.sequence_number < 0 and job.get("total_grams") is None):
             logger.info(
                 "unit line=%s raw=%r food=%s pick=reject",
@@ -886,6 +892,16 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             picks.append(None)
             continue
         portion = find_portion_by_sequence(ingredient.portions, item.sequence_number)
+        if item.sequence_number >= 0 and portion is None:
+            logger.info(
+                "unit line=%s raw=%r food=%s seq=%s missing portion",
+                job["line_index"],
+                job["raw"],
+                _food_label(ingredient),
+                item.sequence_number,
+            )
+            picks.append(None)
+            continue
         qty = float(job.get("quantity") or 1.0)
         logger.info(
             "unit line=%s raw=%r food=%s seq=%s qty=%s total_grams=%s portion=%r implied_grams=%s",
@@ -1050,15 +1066,19 @@ def map_ingredient_lines(
             continue
         unit_job = unit_job_by_line.get(job["line_index"], {})
         quantity = float(unit_job.get("quantity") or 1.0)
+        sequence_number = sequence_by_line.get(job["line_index"])
         total_grams = unit_job.get("total_grams")
         portion = None
         grams_path = "unit_llm"
-        if total_grams is None:
-            sequence_number = sequence_by_line.get(job["line_index"])
+        # Portion path wins whenever a sequence was chosen.
+        if sequence_number is not None and sequence_number >= 0:
+            total_grams = None
             portion = find_portion_by_sequence(ingredient.portions, sequence_number)
             grams_path = "unit_llm" if portion is not None else "unresolved"
-        else:
+        elif total_grams is not None:
             grams_path = "unit_llm_grams"
+        else:
+            grams_path = "unresolved"
         resolved = grams_from_portion(
             portion, quantity=quantity, total_grams=total_grams
         )

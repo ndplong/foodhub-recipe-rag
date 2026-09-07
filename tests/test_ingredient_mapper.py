@@ -10,6 +10,7 @@ from rag.ingredient_mapper import (
     apply_adaptive_clamps,
     format_unit_prompt_body,
     map_ingredient_lines,
+    normalize_phrases,
     parse_query,
     search_catalog_ilike,
     tournament_pick_id,
@@ -74,6 +75,13 @@ def test_parse_query_drops_parentheticals():
     assert parse_query("butter (softened)") == ["butter"]
     assert parse_query("walnuts (chopped finely)") == ["walnuts"]
     assert parse_query("brown sugar (packed)") == ["brown", "sugar"]
+
+
+def test_normalize_phrases_strips_parentheticals():
+    assert normalize_phrases(["butter (softened)", "butter"]) == ["butter"]
+    assert normalize_phrases(["brown sugar (packed)", "brown sugar"]) == [
+        "brown sugar"
+    ]
 
 
 def test_search_does_not_require_all_words():
@@ -266,6 +274,35 @@ def test_reject_wing_falls_through_to_chicken():
     assert mapped[0]["mapped_id"] == 200
     assert mapped[0]["total_grams"] == 90.0
     assert ner == ["chicken"]
+
+
+def test_unit_total_grams_ignored_when_sequence_chosen():
+    catalog = _catalog([RICE])
+
+    def split_fn(_lines):
+        return [["rice"]]
+
+    def judge_fn(_jobs):
+        return [RICE.id]
+
+    def unit_fn(jobs):
+        # Model mistake: fills both portion and total_grams.
+        jobs[0]["quantity"] = 0.5
+        jobs[0]["total_grams"] = 999.0
+        return [1]
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["1/2 cup rice"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        unit_fn=unit_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == RICE.id
+    assert mapped[0]["unit"] == "cup"
+    assert mapped[0]["quantity"] == 0.5
+    assert mapped[0]["total_grams"] == 92.5
 
 
 def test_explicit_grams_ignore_portion_weight():

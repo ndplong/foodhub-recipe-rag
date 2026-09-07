@@ -771,13 +771,15 @@ Choose the same ingredient — including cooking liquids like water — not a di
 ])
 
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, read the written amount yourself. Return quantity, sequence_number, and total_grams.
+    ("system", """For each LINE, read the written amount. Return quantity, sequence_number, total_grams.
 
-1) Mass on the line (g, gram, kg, oz, lb): quantity = that mass in grams, total_grams = same value, sequence_number=-1.
-2) Count or household unit (cup, tbsp, tsp, piece, …): total_grams=-1; quantity = only the written numeric multiplier; sequence_number = a matching USDA portion. Never put grams into quantity.
-3) Reject (sequence_number=-1 and total_grams=-1) only when no usable portion exists.
+Mutually exclusive:
+A) Mass on the line (g/gram/kg/oz/lb): sequence_number=-1; quantity and total_grams = that mass in grams.
+B) Count or household unit: total_grams=-1 always; quantity = written multiplier only (2 for "2 tbsp", 0.5 for "1/2 cup", 4 for "4 teaspoons"); sequence_number = one listed portion whose modifier matches that unit (tsp↔teaspoon, tbsp↔tablespoon, cup↔cup, piece/fruit counts, …). You must pick a portion when any listed modifier matches.
 
-Implied grams = quantity × grams_per_amount.
+Reject only if portions is empty / none match.
+
+Implied grams = quantity × grams_per_amount. Do not put grams into quantity for path B.
 
 {portion_body}
 """),
