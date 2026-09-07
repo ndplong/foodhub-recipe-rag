@@ -35,6 +35,7 @@ from rag.ingredient_units import (
 )
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 SEARCH_LIMIT = 100
 TOURNAMENT_WIDTH = 10
@@ -429,7 +430,15 @@ def search_catalog_ilike(
     if not q:
         return []
     hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    return hits[: max(0, limit)]
+    kept = hits[: max(0, limit)]
+    logger.info(
+        "catalog search %r -> %s hits (kept %s): %s",
+        q,
+        len(hits),
+        len(kept),
+        _food_labels(kept) or "(none)",
+    )
+    return kept
 
 
 def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
@@ -619,8 +628,12 @@ def _format_portion(item: dict[str, Any], *, qty: float) -> str:
     )
 
 
-def _format_candidate(row: CatalogIngredient) -> str:
-    return f"    id={row.id} natural_name={row.natural_name!r} name={row.name!r}"
+def _food_label(row: CatalogIngredient) -> str:
+    return f"{row.id} {row.natural_name or row.name}"
+
+
+def _food_labels(rows: list[CatalogIngredient]) -> str:
+    return "; ".join(_food_label(row) for row in rows)
 
 
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
@@ -743,12 +756,45 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     picks: list[Optional[int]] = []
     for job in jobs:
         item = by_index.get(job["line_index"])
+        candidates: list[CatalogIngredient] = []
+        if job["phrases"]:
+            candidates = list(job["phrases"][0]["candidates"])
         if item is None or item.mapped_id < 0:
+            logger.info(
+                "judge node line=%s raw=%r phrase=%r n=%s pick=reject rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                job["phrases"][0]["phrase"] if job["phrases"] else "",
+                len(candidates),
+                getattr(item, "rationale", "") if item is not None else "",
+                _food_labels(candidates) or "(none)",
+            )
             picks.append(None)
             continue
         allowed = _allowed_ids(job)
         mapped_id = int(item.mapped_id)
-        picks.append(mapped_id if mapped_id in allowed else None)
+        chosen = allowed.get(mapped_id)
+        if chosen is None:
+            logger.info(
+                "judge node line=%s raw=%r pick=%s not in node candidates rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                mapped_id,
+                item.rationale,
+                _food_labels(candidates) or "(none)",
+            )
+            picks.append(None)
+            continue
+        logger.info(
+            "judge node line=%s raw=%r phrase=%r n=%s pick=%s rationale=%r",
+            job["line_index"],
+            job["raw"],
+            job["phrases"][0]["phrase"] if job["phrases"] else "",
+            len(candidates),
+            _food_label(chosen),
+            item.rationale,
+        )
+        picks.append(mapped_id)
     return picks
 
 
@@ -761,11 +807,26 @@ def tournament_pick_id(
 ) -> Optional[int]:
     """Reduce catalog hits to one id. Each LLM node sees at most `width` foods."""
     if not candidates:
+        logger.info("tournament %r phrase=%r empty candidates", raw, phrase)
         return None
     if len(candidates) == 1:
+        logger.info(
+            "tournament %r phrase=%r single candidate %s",
+            raw,
+            phrase,
+            _food_label(candidates[0]),
+        )
         return candidates[0].id
     by_id = {row.id: row for row in candidates}
     chunks = _candidate_chunks(candidates, width)
+    logger.info(
+        "tournament %r phrase=%r round n=%s nodes=%s sizes=%s",
+        raw,
+        phrase,
+        len(candidates),
+        len(chunks),
+        [len(chunk) for chunk in chunks],
+    )
     batch_jobs = [
         _bracket_job(raw, phrase, chunk, index) for index, chunk in enumerate(chunks)
     ]
@@ -777,9 +838,21 @@ def tournament_pick_id(
             continue
         seen.add(mapped_id)
         winners.append(by_id[mapped_id])
+    logger.info(
+        "tournament %r phrase=%r winners=%s",
+        raw,
+        phrase,
+        _food_labels(winners) or "(none)",
+    )
     if not winners:
         return None
     if len(winners) == 1 or len(chunks) == 1:
+        logger.info(
+            "tournament %r phrase=%r decided %s",
+            raw,
+            phrase,
+            _food_label(winners[0]),
+        )
         return winners[0].id
     return tournament_pick_id(raw, phrase, winners, judge_batch, width=width)
 
@@ -789,15 +862,32 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     for job in jobs:
         chosen: Optional[int] = None
         raw = str(job["raw"])
+        logger.info("judge line=%s raw=%r", job["line_index"], raw)
         for group in job["phrases"]:
             candidates: list[CatalogIngredient] = group["candidates"]
+            phrase = str(group["phrase"])
             if not candidates:
+                logger.info("judge line=%s phrase=%r no catalog hits, skip", job["line_index"], phrase)
                 continue
-            chosen = tournament_pick_id(
-                raw, str(group["phrase"]), candidates, _llm_judge_batch
+            logger.info(
+                "judge line=%s try phrase=%r hits=%s",
+                job["line_index"],
+                phrase,
+                len(candidates),
             )
+            chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
             if chosen is not None:
+                by_id = {row.id: row for row in candidates}
+                logger.info(
+                    "judge line=%s chose phrase=%r food=%s",
+                    job["line_index"],
+                    phrase,
+                    _food_label(by_id[chosen]) if chosen in by_id else str(chosen),
+                )
                 break
+            logger.info("judge line=%s phrase=%r rejected, try shorter", job["line_index"], phrase)
+        if chosen is None:
+            logger.info("judge line=%s raw=%r failed all phrases", job["line_index"], raw)
         picks.append(chosen)
     return picks
 
@@ -836,10 +926,31 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     by_index = {item.line_index: item for item in result.lines}
     picks: list[Optional[int]] = []
     for job in jobs:
+        ingredient: CatalogIngredient = job["ingredient"]
         item = by_index.get(job["line_index"])
         if item is None or item.sequence_number < 0:
+            logger.info(
+                "unit line=%s raw=%r food=%s pick=reject rationale=%r",
+                job["line_index"],
+                job["raw"],
+                _food_label(ingredient),
+                getattr(item, "rationale", "") if item is not None else "",
+            )
             picks.append(None)
             continue
+        portion = find_portion_by_sequence(ingredient.portions, item.sequence_number)
+        logger.info(
+            "unit line=%s raw=%r food=%s seq=%s portion=%r implied_grams=%s rationale=%r",
+            job["line_index"],
+            job["raw"],
+            _food_label(ingredient),
+            item.sequence_number,
+            portion_label(portion) if portion else None,
+            round(_implied_grams(ParsedIngredient(str(job["raw"])), portion), 1)
+            if portion
+            else None,
+            item.rationale,
+        )
         picks.append(item.sequence_number)
     return picks
 
@@ -876,6 +987,7 @@ def map_ingredient_lines(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="At least one ingredient line is required",
         )
+    logger.info("map ingredients lines=%s", cleaned)
 
     if catalog is None:
         catalog = load_catalog_index()
@@ -905,6 +1017,12 @@ def map_ingredient_lines(
                 phrase_cache[phrase] = search_catalog_ilike(catalog, phrase)
             groups.append({"phrase": phrase, "candidates": phrase_cache[phrase]})
         jobs.append({"line_index": index, "raw": raw, "phrases": groups})
+        logger.info(
+            "map line=%s raw=%r phrases=%s",
+            index,
+            raw,
+            [(group["phrase"], len(group["candidates"])) for group in groups],
+        )
 
     try:
         mapped_ids = judge(jobs)
@@ -926,8 +1044,15 @@ def map_ingredient_lines(
         ingredient = allowed.get(int(mapped_id)) if mapped_id is not None else None
         resolved_ingredients.append(ingredient)
         if ingredient is None:
+            logger.info("map line=%s raw=%r food=unmapped", job["line_index"], raw)
             failed.append(raw)
             continue
+        logger.info(
+            "map line=%s raw=%r food=%s",
+            job["line_index"],
+            raw,
+            _food_label(ingredient),
+        )
         if parsed.grams_explicit is not None:
             continue
         unit_jobs.append(
@@ -997,6 +1122,16 @@ def map_ingredient_lines(
         )
 
     mapped, servings = apply_adaptive_clamps(pending, estimated_servings)
+    for item in mapped:
+        logger.info(
+            "map result id=%s name=%r qty=%s unit=%r total_grams=%s grams_per_serving=%s",
+            item.get("mapped_id"),
+            item.get("mapped_name"),
+            item.get("quantity"),
+            item.get("unit"),
+            item.get("total_grams"),
+            item.get("grams_per_serving"),
+        )
     return cleaned, ner_out, mapped, servings
 
 
