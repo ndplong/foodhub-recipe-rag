@@ -610,7 +610,8 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
        - If you substituted, name both the old and new ingredients (translated).
     2. 'recipe_title' string: The recipe name translated into the reply language.
     3. 'ingredients' array: One string per CURRENT INGREDIENTS line, translated into the reply language.
-       - Same count and amounts as CURRENT INGREDIENTS. Do not add/remove items.
+       - Same count as CURRENT INGREDIENTS. Do not add/remove items.
+       - IF a line says "(MULTIPLY QUANTITY BY X)", you MUST mathematically multiply the original unit (Tbsp, cups, whole pieces) by X and write the new amount. Remove the multiply note from the final text.
     4. 'steps' array: Cooking instructions in the reply language.
        - CRITICAL REMOVAL RULE: You MUST read the REMOVED INGREDIENTS list. If any step mentions an item on this list, DO NOT delete the entire step if it contains other ingredients. Instead, surgically rewrite the step to simply omit the removed item (e.g., change "Add the onions and mushrooms" to "Add the onions"). ONLY delete a step completely if the removed item is the only ingredient being handled in that step.
        - Actively replace old ingredient names with the new ones if they were substituted.
