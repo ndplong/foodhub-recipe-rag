@@ -450,7 +450,7 @@ def search_catalog_ilike(
     return kept
 
 
-def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
+def normalize_phrases(phrases: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for raw in phrases:
@@ -460,8 +460,6 @@ def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
         seen.add(phrase)
         out.append(phrase)
     out.sort(key=len, reverse=True)
-    if not out and fallback:
-        out = [fallback]
     return out
 
 
@@ -688,11 +686,6 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
-def fallback_phrases(raw: str) -> list[str]:
-    cleaned = clean_search_text(raw)
-    return [cleaned] if cleaned else []
-
-
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_phrase_split_prompt
@@ -703,11 +696,10 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
     by_index = {item.line_index: item.phrases for item in result.lines}
-    out: list[list[str]] = []
-    for index, raw in enumerate(lines):
-        fallback = fallback_phrases(raw)
-        out.append(normalize_phrases(by_index.get(index) or [], fallback[0] if fallback else ""))
-    return out
+    return [
+        normalize_phrases(by_index.get(index) or [])
+        for index in range(len(lines))
+    ]
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -961,18 +953,15 @@ def map_ingredient_lines(
     try:
         phrase_lists = splitter(cleaned)
     except Exception:
-        logger.exception("Ingredient phrase split failed; using regex fallback")
-        phrase_lists = [fallback_phrases(raw) for raw in cleaned]
+        logger.exception("Ingredient phrase split failed")
+        raise
     while len(phrase_lists) < len(cleaned):
-        phrase_lists.append(fallback_phrases(cleaned[len(phrase_lists)]))
+        phrase_lists.append([])
 
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
-        fallback = fallback_phrases(raw)
-        phrases = normalize_phrases(
-            phrase_lists[index], fallback[0] if fallback else ""
-        )
+        phrases = normalize_phrases(phrase_lists[index])
         groups = []
         for phrase in phrases:
             if phrase not in phrase_cache:
