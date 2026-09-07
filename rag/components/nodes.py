@@ -2047,7 +2047,7 @@ def generate_response_node(state: SystemState):
                             if frac_str == "0":
                                 new_qty = f"{whole}"
                             elif whole > 0:
-                                new_qty = f"{whole} {frac_str}"
+                                new_qty = f"{whole}-{frac_str}"
                             else:
                                 new_qty = frac_str
                                 
