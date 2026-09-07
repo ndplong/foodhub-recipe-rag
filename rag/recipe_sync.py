@@ -60,17 +60,20 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
     servings = payload.get("estimated_servings")
     mapped = list(payload.get("mapped_ingredients") or [])
     remap = bool(payload.get("remap"))
+    require_all = bool(payload.get("require_all", True))
     if remap or not mapped:
         logger.info(
-            "Mapping %s ingredient lines for recipe_id=%s remap=%s",
+            "Mapping %s ingredient lines for recipe_id=%s remap=%s require_all=%s",
             len(ingredients),
             recipe_id,
             remap,
+            require_all,
         )
         ingredients, ner, mapped, servings = map_ingredient_lines(
             ingredients,
             estimated_servings=servings,
             ner=ner or None,
+            require_all=require_all,
         )
 
     nutritions = build_recipe_nutrition(

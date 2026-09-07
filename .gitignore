@@ -13,3 +13,4 @@ lid.176.ftz
 .run/
 test/*
 .gitignore
+venv/

@@ -115,6 +115,13 @@ class RecipeUpsertRequest(BaseModel):
     owner_id: Optional[int] = None
     visibility: Literal["private", "public"] = "private"
     remap: bool = False
+    require_all: bool = Field(
+        default=True,
+        description=(
+            "If true, every ingredient line must map to the catalog "
+            "(400 on any failure). If false, keep successfully mapped lines only."
+        ),
+    )
 
 
 class RecipeUpsertResponse(BaseModel):
