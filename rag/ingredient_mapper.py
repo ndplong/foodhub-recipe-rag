@@ -1,10 +1,10 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
 Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog (limit 5), then one batched LLM judge picks a food id.
-A second batched LLM picks a USDA foodPortion (sequenceNumber / modifier /
-amount / gramWeight) for that food. Explicit g/oz/lb weights skip the unit
-LLM and use grams directly.
+the CSV catalog, then a tournament LLM judge (≤10 candidates per node) picks
+a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
+modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
+the unit LLM and use grams directly.
 """
 
 from __future__ import annotations
@@ -36,7 +36,8 @@ from rag.ingredient_units import (
 
 logger = logging.getLogger(__name__)
 
-SEARCH_LIMIT = 5
+SEARCH_LIMIT = 100
+TOURNAMENT_WIDTH = 10
 _BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
 _CSV_META_COLUMNS = {
     "id",
@@ -730,10 +731,29 @@ def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     return picks
 
 
-def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
+def _candidate_chunks(
+    candidates: list[CatalogIngredient], width: int = TOURNAMENT_WIDTH
+) -> list[list[CatalogIngredient]]:
+    width = max(1, int(width))
+    return [candidates[index : index + width] for index in range(0, len(candidates), width)]
+
+
+def _bracket_job(
+    raw: str, phrase: str, candidates: list[CatalogIngredient], line_index: int
+) -> dict[str, Any]:
+    return {
+        "line_index": line_index,
+        "raw": raw,
+        "phrases": [{"phrase": phrase, "candidates": candidates}],
+    }
+
+
+def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_cascade_judge_prompt
 
+    if not jobs:
+        return []
     chain = ingredient_cascade_judge_prompt | mapping_llm.with_structured_output(
         LineJudgeResult, method="json_schema", strict=True
     )
@@ -747,7 +767,59 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
         if item is None or item.mapped_id < 0:
             picks.append(None)
             continue
-        picks.append(item.mapped_id)
+        allowed = _allowed_ids(job)
+        mapped_id = int(item.mapped_id)
+        picks.append(mapped_id if mapped_id in allowed else None)
+    return picks
+
+
+def tournament_pick_id(
+    raw: str,
+    phrase: str,
+    candidates: list[CatalogIngredient],
+    judge_batch: Callable[[list[dict[str, Any]]], list[Optional[int]]],
+    width: int = TOURNAMENT_WIDTH,
+) -> Optional[int]:
+    """Reduce catalog hits to one id. Each LLM node sees at most `width` foods."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0].id
+    by_id = {row.id: row for row in candidates}
+    chunks = _candidate_chunks(candidates, width)
+    batch_jobs = [
+        _bracket_job(raw, phrase, chunk, index) for index, chunk in enumerate(chunks)
+    ]
+    picks = judge_batch(batch_jobs)
+    winners: list[CatalogIngredient] = []
+    seen: set[int] = set()
+    for mapped_id in picks:
+        if mapped_id is None or mapped_id not in by_id or mapped_id in seen:
+            continue
+        seen.add(mapped_id)
+        winners.append(by_id[mapped_id])
+    if not winners:
+        return None
+    if len(winners) == 1 or len(chunks) == 1:
+        return winners[0].id
+    return tournament_pick_id(raw, phrase, winners, judge_batch, width=width)
+
+
+def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
+    picks: list[Optional[int]] = []
+    for job in jobs:
+        chosen: Optional[int] = None
+        raw = str(job["raw"])
+        for group in job["phrases"]:
+            candidates: list[CatalogIngredient] = group["candidates"]
+            if not candidates:
+                continue
+            chosen = tournament_pick_id(
+                raw, str(group["phrase"]), candidates, _llm_judge_batch
+            )
+            if chosen is not None:
+                break
+        picks.append(chosen)
     return picks
 
 
