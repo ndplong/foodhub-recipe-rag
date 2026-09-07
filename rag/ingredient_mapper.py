@@ -631,17 +631,37 @@ def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def _portion_overlap(raw: str, portion: dict[str, Any]) -> int:
+    line_tokens = set(_tokens(_PAREN_RE.sub(" ", raw)))
+    mod_tokens = {
+        token
+        for token in _tokens(portion_label(portion))
+        if token not in _MATCH_SKIP
+    }
+    return sum(1 for token in mod_tokens if _stems(token) & {
+        stem for line_token in line_tokens for stem in _stems(line_token)
+    })
+
+
 def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
+        raw = str(job["raw"])
         lines = [
-            f"LINE {job['line_index']}: {_clip(job['raw'], 96)!r}",
+            f"LINE {job['line_index']}: {_clip(raw, 96)!r}",
             f"  id={ingredient.id} {_clip(ingredient.natural_name or ingredient.name)}",
-            "  portions:",
+            "  portions (amount=USDA serving size, NOT the recipe quantity):",
         ]
         if ingredient.portions:
-            lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
+            ordered = sorted(
+                ingredient.portions,
+                key=lambda item: (
+                    -_portion_overlap(raw, item),
+                    int(item.get("sequence_number") or 0),
+                ),
+            )
+            lines.extend(f"    {_format_portion(item)}" for item in ordered)
         else:
             lines.append("    none")
         blocks.append("\n".join(lines))

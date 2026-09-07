@@ -774,12 +774,12 @@ ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each LINE, read the written amount. Return quantity, sequence_number, total_grams.
 
 Mutually exclusive:
-A) Mass on the line (g/gram/kg/oz/lb): sequence_number=-1; quantity and total_grams = that mass in grams.
-B) Count or household unit: total_grams=-1 always; quantity = written multiplier only (2 for "2 tbsp", 0.5 for "1/2 cup", 4 for "4 teaspoons"); sequence_number = one listed portion whose modifier matches that unit (tsp↔teaspoon, tbsp↔tablespoon, cup↔cup, piece/fruit counts, …). You must pick a portion when any listed modifier matches.
+A) Mass unit on the LINE itself (g/gram/kg/oz/lb): sequence_number=-1; quantity and total_grams = that mass in grams.
+B) Otherwise (count or cup/tbsp/tsp/piece/named cut): total_grams=-1; quantity = only the number written for the food (1 for "1 chicken drumstick", 2 for "2 tbsp") — never copy portion.amount; sequence_number = the listed portion whose modifier best matches words on the LINE. Prefer a modifier that shares tokens with the LINE over scale weights (oz/lb) that appear only in the portion list.
 
 Reject only if portions is empty / none match.
 
-Implied grams = quantity × grams_per_amount. Do not put grams into quantity for path B.
+Implied grams = quantity × grams_per_amount.
 
 {portion_body}
 """),
