@@ -660,7 +660,30 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
             "  portions (grams_per_amount = gram_weight / amount):",
         ]
         if ingredient.portions:
-            lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
+            for item in ingredient.portions:
+                label = portion_label(item).lower()
+                kind = (
+                    "count"
+                    if any(
+                        key in label
+                        for key in (
+                            "piece",
+                            "drumstick",
+                            "wing",
+                            "thigh",
+                            "breast",
+                            "leg",
+                            "cup",
+                            "tbsp",
+                            "tsp",
+                            "slice",
+                            "link",
+                            "patty",
+                        )
+                    )
+                    else "bulk"
+                )
+                lines.append(f"    [{kind}] {_format_portion(item)}")
         else:
             lines.append("    none")
         blocks.append("\n".join(lines))
@@ -878,14 +901,17 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     chain = ingredient_unit_judge_prompt | mapping_llm.with_structured_output(
         LineUnitResult, method="json_schema", strict=True
     )
-    result: LineUnitResult = chain.invoke(
-        {"portion_body": format_unit_prompt_body(jobs)}
-    )
-    by_index = {item.line_index: item for item in result.lines}
     picks: list[Optional[int]] = []
+    # One LLM call per line so a mass line cannot bleed into a count line.
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
+        result: LineUnitResult = chain.invoke(
+            {"portion_body": format_unit_prompt_body([job])}
+        )
+        by_index = {item.line_index: item for item in result.lines}
         item = by_index.get(job["line_index"])
+        if item is None and result.lines:
+            item = result.lines[0]
         if item is not None:
             try:
                 job["quantity"] = float(item.quantity or 1.0)

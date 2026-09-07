@@ -771,12 +771,18 @@ Pick the same edible food, not a related byproduct or a different part. Match na
 ])
 
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, read the written amount yourself (do not trust a pre-parsed qty/unit). Then pick:
-- quantity: the numeric amount on the line (1 if it is only a count with no number)
-- sequence_number: one USDA portion for that amount
-- total_grams: if the line already states a mass (g, gram, kg, oz, lb), convert that mass to grams and set sequence_number=-1; otherwise total_grams=-1
+    ("system", """For each LINE, read the written amount yourself. Return quantity, sequence_number, and total_grams.
 
-grams_per_amount is gram_weight / amount. If using a portion, implied grams = quantity × grams_per_amount. Match a named unit or piece when present. If the line is only a count, pick a single-item portion with a realistic kitchen weight — not a bulk or scale-weight portion unless the line named that weight. If no portion fits and there is no stated mass, sequence_number=-1 and total_grams=-1.
+Rules:
+1) If the line states a mass (g, gram, kg, oz, lb): set quantity to that mass in grams, total_grams to that same grams value, sequence_number=-1.
+2) If the line is a count (e.g. "1 chicken drumstick", "2 eggs") or a named household unit (cup, tbsp, piece): set total_grams=-1 and you MUST pick sequence_number from the listed USDA portions. Prefer a modifier that matches the named cut/unit on the line (drumstick, piece, wing, cup, …). Prefer amount=1 single-item portions over oz/lb/package bulk unless the line named that bulk unit.
+3) Only use sequence_number=-1 with total_grams=-1 when the food has no usable portions at all.
+
+Examples:
+- "250 gram cooked rice" → quantity=250, sequence_number=-1, total_grams=250
+- "1 chicken drumstick with meat, skin and bone" with portions including modifier='drumstick' → quantity=1, sequence_number=<that portion>, total_grams=-1
+
+grams_per_amount is gram_weight / amount. Implied grams for a portion = quantity × grams_per_amount.
 
 {portion_body}
 """),

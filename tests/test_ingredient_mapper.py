@@ -464,6 +464,8 @@ def test_unit_prompt_body_shows_implied_grams_for_line_qty():
     assert "LINE 0: '1 chicken drumstick'" in body
     assert "modifier='lb' grams_per_amount=453.6" in body
     assert "modifier='drumstick' grams_per_amount=146.0" in body
+    assert "[bulk]" in body
+    assert "[count]" in body
 
 
 def _skin_row(index: int) -> CatalogIngredient:
