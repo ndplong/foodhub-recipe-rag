@@ -744,9 +744,19 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each numbered line, think about the food names, then list nested phrases longest to shortest. Lowercase, no quantities or units. Keep cooked, fried, raw, skin, bone, meat on the longest phrase. Do not invent words.
+    ("system", """For each numbered ingredient line, read the cooking directions to see how that food is prepared in the dish.
 
+Return lowercase phrases with no quantities or units:
+- ingredient: the prepared food as used or eaten after cooking. Keep the cooking method (fried, boiled, roasted, cooked, ...) and keep meat, skin, or bone when they remain. Example: fried chicken drumstick with meat, skin and bone
+- ner: the base commodity span inside ingredient. Example: chicken drumstick
+
+Do not invent a different food. Directions may add a cooking method that is not written on the ingredient line. ner must still name the same food as the line.
+
+INGREDIENTS:
 {numbered_lines}
+
+DIRECTIONS:
+{directions}
 """),
 ])
 

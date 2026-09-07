@@ -71,6 +71,7 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
             ingredients,
             estimated_servings=servings,
             ner=ner or None,
+            directions=directions,
         )
 
     nutritions = build_recipe_nutrition(
