@@ -441,3 +441,17 @@ def test_tournament_final_picks_buried_drumstick():
     assert picked == DRUMSTICK_MEAT.id
     assert sizes[0] == [10, 10, 10, 5]
     assert sizes[1] == [4]
+
+
+def test_search_drops_branded_rows_unless_query_names_brand():
+    kfc = CatalogIngredient(
+        id=170345,
+        name="KFC, Fried Chicken, EXTRA CRISPY, Drumstick, meat only, skin and breading removed",
+        natural_name="kfc fried chicken drumstick",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 41.0, "modifier": "drumstick"}],
+    )
+    catalog = _catalog([kfc, DRUMSTICK_MEAT])
+    generic_hits = search_catalog_ilike(catalog, "chicken drumstick")
+    assert [row.id for row in generic_hits] == [DRUMSTICK_MEAT.id]
+    branded_hits = search_catalog_ilike(catalog, "kfc chicken drumstick")
+    assert kfc.id in {row.id for row in branded_hits}

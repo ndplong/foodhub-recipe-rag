@@ -14,6 +14,7 @@ import fractions
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -36,6 +37,11 @@ from rag.ingredient_units import (
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+if not any(isinstance(handler, logging.StreamHandler) for handler in logger.handlers):
+    _stream = logging.StreamHandler(sys.stderr)
+    _stream.setLevel(logging.INFO)
+    _stream.setFormatter(logging.Formatter("[ingredient_mapper] %(message)s"))
+    logger.addHandler(_stream)
 
 SEARCH_LIMIT = 100
 TOURNAMENT_WIDTH = 10
@@ -430,6 +436,14 @@ def search_catalog_ilike(
     if not q:
         return []
     hits = [row for row in catalog.rows if _row_matches_query(q, row)]
+    if hits and not _is_branded(q):
+        generic = [
+            row
+            for row in hits
+            if not _is_branded(row.natural_name) and not _is_branded(row.name)
+        ]
+        if generic:
+            hits = generic
     kept = hits[: max(0, limit)]
     logger.info(
         "catalog search %r -> %s hits (kept %s): %s",

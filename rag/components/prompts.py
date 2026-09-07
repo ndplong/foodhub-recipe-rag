@@ -753,7 +753,7 @@ ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each LINE, think about what food the cook named, then pick one mapped_id from that line's candidates.
 
-Pick the same edible food, not a related byproduct or a different part. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
+Pick the same edible food, not a related byproduct or a different part. Match named parts (skin, bone, meat) and skip "removed" / fried-breaded restaurant items unless the line says that. Prefer a generic whole food over a brand. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
 {candidate_body}
 """),
