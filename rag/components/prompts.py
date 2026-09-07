@@ -764,7 +764,7 @@ Examples:
 ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
     ("system", """For each LINE, pick one mapped_id from that line's candidates for the ingredient the cook named.
 
-Choose the same ingredient — including cooking liquids like water — not a dish, byproduct, different cut, or flavored/prepared variant unless the line says so. Prefer the simplest generic catalog row over brands and multi-ingredient products. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
+Choose the same ingredient — including cooking liquids like water — not a dish, byproduct, different cut, or flavored/prepared variant unless the line says so. Prefer the simplest plain catalog row (short official name describing the ingredient itself) over long packaged/product titles and multi-ingredient products. Prefer the longest phrase that truly matches. If none match, mapped_id=-1.
 
 {candidate_body}
 """),
@@ -775,7 +775,7 @@ ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
 
 Mutually exclusive:
 A) Mass unit on the LINE itself (g/gram/kg/oz/lb): sequence_number=-1; quantity and total_grams = that mass in grams.
-B) Otherwise (count or cup/tbsp/tsp/piece/named cut): total_grams=-1; quantity = only the number written for the food (1 for "1 chicken drumstick", 2 for "2 tbsp") — never copy portion.amount; sequence_number = the listed portion whose modifier best matches words on the LINE. Prefer a modifier that shares tokens with the LINE over scale weights (oz/lb) that appear only in the portion list.
+B) Otherwise (count or cup/tbsp/tsp/piece/named cut): total_grams=-1; quantity = only the number written for the food — never copy portion.amount; sequence_number = the listed portion whose modifier best matches words on the LINE. Treat teaspoon↔tsp and tablespoon↔tbsp as the same unit. Prefer a modifier that shares tokens/aliases with the LINE over scale weights that appear only in the portion list.
 
 Reject only if portions is empty / none match.
 

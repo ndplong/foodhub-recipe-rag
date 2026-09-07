@@ -507,8 +507,41 @@ def test_unit_prompt_body_shows_implied_grams_for_line_qty():
     assert "LINE 0: '1 chicken drumstick'" in body
     assert "modifier='lb' grams_per_amount=453.6" in body
     assert "modifier='drumstick' grams_per_amount=146.0" in body
-    # Matching modifier listed before scale-weight-only portions.
     assert body.index("drumstick") < body.index("modifier='lb'")
+
+
+def test_unit_prompt_prefers_tsp_alias_for_teaspoons_line():
+    spice = CatalogIngredient(
+        id=171320,
+        name="Spices, cinnamon, ground",
+        natural_name="ground cinnamon",
+        portions=[
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 7.8, "modifier": "tbsp"},
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 2.6, "modifier": "tsp"},
+        ],
+    )
+    body = format_unit_prompt_body(
+        [{"line_index": 0, "raw": "4 teaspoons Cinnamon", "ingredient": spice}]
+    )
+    assert body.index("modifier='tsp'") < body.index("modifier='tbsp'")
+
+
+def test_search_ranks_plain_apple_above_long_product_title():
+    baby = CatalogIngredient(
+        id=173511,
+        name="Babyfood, apples, dices, toddler",
+        natural_name="apples",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 28.35, "modifier": "oz"}],
+    )
+    plain = CatalogIngredient(
+        id=171688,
+        name="Apples, raw, with skin",
+        natural_name="raw apples with skin",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 182.0, "modifier": "fruit"}],
+    )
+    catalog = _catalog([baby, plain])
+    hits = search_catalog_ilike(catalog, "apples")
+    assert hits[0].id == plain.id
 
 
 def _skin_row(index: int) -> CatalogIngredient:

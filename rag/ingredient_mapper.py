@@ -376,27 +376,98 @@ def _bm25_score(
     return score
 
 
+def _content_tokens(text: str) -> list[str]:
+    return [token for token in _tokens(text) if token not in _MATCH_SKIP]
+
+
+def _plainness(row: CatalogIngredient) -> float:
+    """Higher when natural_name is not a tiny label on a long packaged USDA name."""
+    natural_n = len(_content_tokens(row.natural_name))
+    name_n = len(_content_tokens(row.name))
+    if name_n <= 0:
+        return 1.0
+    return min(natural_n / name_n, 1.0)
+
+
+def _name_leads_query(name_tokens: list[str], query_tokens: list[str]) -> bool:
+    """USDA titles put the primary food first: Apples,… vs Babyfood, apples,…"""
+    if not name_tokens or not query_tokens:
+        return False
+    first = _stems(name_tokens[0])
+    return any(first & _stems(token) for token in query_tokens)
+
+
+def _ordered_query_span(
+    natural_tokens: list[str], query_tokens: list[str]
+) -> tuple[bool, int, int]:
+    """
+    Whether query tokens appear in order in natural_name.
+    Returns (matched, window_len, trailing_after_last_query_token).
+    """
+    if not query_tokens or not natural_tokens:
+        return False, 0, 0
+    positions: list[int] = []
+    start = 0
+    for qtoken in query_tokens:
+        qstems = _stems(qtoken)
+        found = -1
+        for idx in range(start, len(natural_tokens)):
+            if _stems(natural_tokens[idx]) & qstems:
+                found = idx
+                break
+        if found < 0:
+            return False, 0, 0
+        positions.append(found)
+        start = found + 1
+    window = positions[-1] - positions[0] + 1
+    trailing = len(natural_tokens) - positions[-1] - 1
+    return True, window, trailing
+
+
 def _phrase_boost(row: CatalogIngredient, query: str, query_tokens: list[str]) -> float:
     q = re.sub(r"\s+", " ", str(query or "").lower()).strip()
     q = _PAREN_RE.sub(" ", q).strip()
     q = re.sub(r"\s+", " ", q)
     natural = str(row.natural_name or "").lower()
-    natural_tokens = [token for token in _tokens(natural) if token not in _MATCH_SKIP]
-    boost = 0.0
-    if q and q == natural:
-        boost += 10.0
+    natural_tokens = _content_tokens(natural)
+    name_tokens = _content_tokens(row.name)
+    plain = _plainness(row)
+    query_stems: set[str] = set()
+    for token in query_tokens:
+        query_stems |= _stems(token)
+    name_extras = sum(
+        1 for token in name_tokens if not (_stems(token) & query_stems)
+    )
     compact = " ".join(query_tokens)
-    if compact and compact == natural:
-        boost += 8.0
+    leads = _name_leads_query(name_tokens, query_tokens)
+    boost = 2.0 * plain
+    # Prefer official names that start with a query token (USDA primary food first).
+    if leads:
+        boost += 6.0
+    exact_natural = bool(q and q == natural) or bool(compact and compact == natural)
+    if exact_natural:
+        if leads:
+            # Canonical short natural label for a leading USDA title.
+            boost += 8.0
+        else:
+            # Exact natural on a non-leading product title → packaged/brand alias.
+            boost -= 2.5 * max(name_extras, 1)
     if query_tokens and natural_tokens:
-        if _stems(natural_tokens[-1]) & _stems(query_tokens[-1]):
-            boost += 5.0
-        joined = " ".join(natural_tokens)
-        if compact and compact in joined:
-            span_ratio = len(query_tokens) / max(len(natural_tokens), 1)
-            boost += 2.0 * span_ratio
-        # Prefer shorter natural names when they still cover the query.
-        boost -= 0.35 * max(len(natural_tokens) - len(query_tokens), 0)
+        head = query_tokens[-1]
+        matched, window, trailing = _ordered_query_span(natural_tokens, query_tokens)
+        if matched:
+            boost += 5.0 / (1.0 + max(window - len(query_tokens), 0))
+            if len(query_tokens) >= 2:
+                # Multi-token queries: head noun should finish natural
+                # ("cooked rice" not "cooked rice noodles").
+                boost += 8.0 - 6.0 * trailing
+            elif _stems(natural_tokens[-1]) & _stems(head):
+                boost += 3.0
+        elif any(_stems(head) & _stems(token) for token in natural_tokens):
+            boost += 2.0
+    # Long descriptive USDA names are normal when the title already leads with the food.
+    if not leads:
+        boost += 3.0 / (1.0 + name_extras)
     return boost
 
 
@@ -405,14 +476,12 @@ def _extra_token_penalty(
     row: CatalogIngredient,
     query_tokens: list[str],
 ) -> float:
-    """Penalize natural_name tokens the query never said; rare extras hurt more."""
+    """Penalize unmatched natural_name tokens; rare extras hurt more."""
     query_stems: set[str] = set()
     for token in query_tokens:
         query_stems |= _stems(token)
     penalty = 0.0
-    for token in _tokens(row.natural_name):
-        if token in _MATCH_SKIP:
-            continue
+    for token in _content_tokens(row.natural_name):
         stems = _stems(token)
         if stems & query_stems:
             continue
@@ -459,7 +528,7 @@ def search_catalog_ilike(
         score = (
             _bm25_score(index, doc_id, term_stats)
             + _phrase_boost(row, query, query_tokens)
-            + 3.0 * _jaccard_natural(row, query_tokens)
+            + 1.5 * _jaccard_natural(row, query_tokens)
             - _extra_token_penalty(index, row, query_tokens)
         )
         scored.append((coverage, score, doc_id))
@@ -612,7 +681,10 @@ def _food_labels(rows: list[CatalogIngredient]) -> str:
 
 
 def _format_candidate(row: CatalogIngredient) -> str:
-    return f"    id={row.id} {_clip(row.natural_name or row.name)}"
+    return (
+        f"    id={row.id} {_clip(row.natural_name or row.name, 40)} | "
+        f"{_clip(row.name, 56)}"
+    )
 
 
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
@@ -631,16 +703,49 @@ def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+# Measurement abbreviations only (not food vocabulary).
+_UNIT_ALIASES: dict[str, set[str]] = {
+    "tsp": {"tsp", "teaspoon", "teaspoons"},
+    "teaspoon": {"tsp", "teaspoon", "teaspoons"},
+    "teaspoons": {"tsp", "teaspoon", "teaspoons"},
+    "tbsp": {"tbsp", "tablespoon", "tablespoons"},
+    "tablespoon": {"tbsp", "tablespoon", "tablespoons"},
+    "tablespoons": {"tbsp", "tablespoon", "tablespoons"},
+    "cup": {"cup", "cups"},
+    "cups": {"cup", "cups"},
+    "oz": {"oz", "ounce", "ounces"},
+    "ounce": {"oz", "ounce", "ounces"},
+    "ounces": {"oz", "ounce", "ounces"},
+    "lb": {"lb", "lbs", "pound", "pounds"},
+    "pound": {"lb", "lbs", "pound", "pounds"},
+    "pounds": {"lb", "lbs", "pound", "pounds"},
+    "g": {"g", "gram", "grams"},
+    "gram": {"g", "gram", "grams"},
+    "grams": {"g", "gram", "grams"},
+}
+
+
+def _unit_forms(token: str) -> set[str]:
+    token = str(token or "").lower()
+    forms = {token}
+    forms |= _stems(token)
+    forms |= _UNIT_ALIASES.get(token, set())
+    return forms
+
+
 def _portion_overlap(raw: str, portion: dict[str, Any]) -> int:
-    line_tokens = set(_tokens(_PAREN_RE.sub(" ", raw)))
-    mod_tokens = {
-        token
-        for token in _tokens(portion_label(portion))
-        if token not in _MATCH_SKIP
-    }
-    return sum(1 for token in mod_tokens if _stems(token) & {
-        stem for line_token in line_tokens for stem in _stems(line_token)
-    })
+    line_forms: set[str] = set()
+    for token in _tokens(_PAREN_RE.sub(" ", raw)):
+        if token in _MATCH_SKIP:
+            continue
+        line_forms |= _unit_forms(token)
+    score = 0
+    for token in _tokens(portion_label(portion)):
+        if token in _MATCH_SKIP:
+            continue
+        if line_forms & _unit_forms(token):
+            score += 1
+    return score
 
 
 def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
