@@ -2110,7 +2110,8 @@ def generate_response_node(state: SystemState):
             )
 
         rewritten_steps = "\n".join([
-            f"{i + 1}. {step}" for i, step in enumerate(steps_response.steps)
+            f"{i + 1}. {re.sub(r'^[\d\.\s\)]+', '', step)}" 
+            for i, step in enumerate(steps_response.steps)
         ])
         translated_ingredients = "\n".join(
             f"- {line.lstrip('- ').strip()}" for line in (steps_response.ingredients or [])
