@@ -810,14 +810,11 @@ ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
     Strip quantities, units, and trailing "or ..." alternatives.
 
     Example: "1 fried chicken wing" → ["fried chicken wing", "chicken wing", "chicken"]
-    Example: "250 gram cooked rice" → ["cooked rice", "rice"]
 
     RULES:
     - One object per input line, line_index matching the number.
-    - phrases must be lowercase, no digits, no units (cup, tbsp, g, oz).
-    - Fix obvious cooking-state typos (coocked→cooked, uncookd→uncooked).
-    - Keep cooked/raw/fried on the longest phrase when the line has that state.
-    - Always include the longest reasonable food name first.
+    - phrases must be lowercase, no digits, no units.
+    - Keep preparation/state words (cooked, raw, fried, …) on the longest phrase when present.
     - Unique phrases only. Do not invent foods that are not in the line.
     =========================================
     {numbered_lines}
@@ -833,18 +830,14 @@ ingredient_cascade_judge_prompt = ChatPromptTemplate.from_messages([
 
     HOW TO CHOOSE:
     - Start at the longest phrase that has candidates. If none of those foods match the line, set
-      mapped_id=-1 for that group and try the next shorter phrase.
+      mapped_id=-1 and try the next shorter phrase.
     - If no group is a real culinary match, return mapped_id=-1 and unit="".
-    - The candidate must be the SAME food as the line. "rice" is not "rice noodles".
-      "chicken wing" is not broth, nuggets, or a different cut.
-    - If the line says cooked/boiled/steamed, pick a cooked row. If it says raw/uncooked, pick raw.
-    - Prefer raw/whole/generic foods over branded fast-food rows (KFC, Popeyes, Cracker Barrel)
-      unless the line itself names that brand.
-    - Prefer a more specific cut ("chicken wing") over a generic ("chicken") when that group fits.
-    - For "chicken wing" without skinless/boneless/meat-only, prefer meat AND skin and unit "piece".
-      Do not pick "meat only" or "bone and skin removed" unless the line says that.
-    - unit MUST be copied exactly from that candidate's portions list (e.g. "piece").
-    - If the raw line already states a gram/oz/lb weight, still pick the food id; unit may be "g".
+    - Pick the SAME food as the line, not a related product, different cut, or extra ingredient.
+    - Match the line's preparation state (cooked vs raw, with skin vs meat only, …) when candidates differ.
+    - Prefer generic whole foods over branded rows unless the line names that brand.
+    - Prefer the more specific matching phrase over a shorter generic one.
+    - unit MUST be copied exactly from that candidate's portions list.
+    - If the line already states a gram/oz/lb weight, still pick the food id; unit may be "g".
     - Never pick an id that is not listed under that line.
     - Never invent grams. The caller multiplies recipe quantity by the portion's grams.
 
