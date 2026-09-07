@@ -1,18 +1,18 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
-the CSV catalog, then a tournament LLM judge (one LLM call per node, ≤10
-candidates per node) picks a food id. A second batched LLM picks a USDA
-foodPortion (sequenceNumber / modifier / amount / gramWeight) for that food.
-Explicit g/oz/lb weights skip the unit LLM and use grams directly.
+Cascade: LLM splits each line into longest→shortest phrases, inverted-index
+search with BM25 ranking, then a tournament LLM judge (one call per node,
+≤10 candidates) picks a food id. A second LLM reads the raw line and picks
+a USDA foodPortion plus the written quantity (or grams if the line already
+states a mass).
 """
 
 from __future__ import annotations
 
 import csv
-import fractions
 import json
 import logging
+import math
 import re
 import sys
 from collections.abc import Callable
@@ -27,9 +27,7 @@ from pydantic import BaseModel, Field
 from config import DATA_ROOT, INGREDIENTS_CSV
 from rag.aisle import aisle_for_mapped_id
 from rag.ingredient_units import (
-    CATEGORY_DEFAULTS,
     CATEGORY_MAX_PER_SERVING,
-    DEFAULT_PROPS,
     LIQUID_CATEGORIES,
     MAX_ESTIMATED_SERVINGS,
     SOLID_GRAMS_PER_SERVING,
@@ -45,43 +43,14 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
 
 SEARCH_LIMIT = 100
 TOURNAMENT_WIDTH = 10
+_BM25_K1 = 1.5
+_BM25_B = 0.75
 _CSV_META_COLUMNS = {
     "id",
     "name",
     "natural name",
     "dietary_tags",
     "portions",
-}
-
-UNIT_NORMALIZATION = {
-    r"\b(c|c\.|cups?)\b": "cup",
-    r"\b(tbsp|tbsp\.|tbs|tablespoons?)\b": "tablespoon",
-    r"\b(tsp|tsp\.|teaspoons?)\b": "teaspoon",
-    r"\b(qt|qt\.|quarts?)\b": "quart",
-    r"\b(pt|pt\.|pints?)\b": "pint",
-    r"\b(gal|gal\.|gallons?)\b": "gallon",
-    r"\b(oz|oz\.|ounce|ounces)\b": "ounce",
-    r"\b(lb|lb\.|pound|pounds)\b": "pound",
-    r"\b(g|g\.|gram|grams)\b": "gram",
-    r"\b(kg|kg\.|kilogram|kilograms|kilo|kilos)\b": "kilogram",
-    r"\b(ml|milliliter|milliliters|millilitres)\b": "milliliter",
-    r"\b(l|liter|liters|litres)\b": "liter",
-    r"\b(fl\s?oz|fluid\sounces?)\b": "fluid_ounce",
-    r"\b(cloves?)\b": "clove",
-    r"\b(slices?)\b": "slice",
-    r"\b(cans?|tins?)\b": "can",
-    r"\b(bottles?)\b": "bottle",
-    r"\b(head|heads)\b": "piece",
-    r"\b(bunch|bunches)\b": "piece",
-    r"\b(sprigs?|stalks?|ribs?|sheets?|squares?|pcs?|pieces?)\b": "piece",
-    r"\b(pkg|pkg\.|packages?|packaged|packets?|pkts?|bags?|sacks?|envelopes?)\b": "package",
-    r"\b(box|boxes|cartons?)\b": "box",
-    r"\b(containers?|jars?|tubs?)\b": "container",
-    r"\b(pinch|pinches)\b": "pinch",
-    r"\b(dash|dashes)\b": "dash",
-    r"\b(drop|drops)\b": "drop",
-    r"\b(stick|sticks)\b": "stick",
-    r"\b(smidgen|smidgens)\b": "smidgen",
 }
 
 
@@ -95,9 +64,19 @@ class CatalogIngredient:
 
 
 @dataclass
+class InvertedIndex:
+    postings: dict[str, list[int]]
+    tf: list[dict[str, int]]
+    dl: list[int]
+    avg_dl: float
+    n_docs: int
+
+
+@dataclass
 class CatalogIndex:
     by_id: dict[int, CatalogIngredient]
     rows: list[CatalogIngredient]
+    inverted: Optional[InvertedIndex] = None
 
 
 class PhraseSplitLine(BaseModel):
@@ -135,7 +114,15 @@ class LineUnitPick(BaseModel):
     )
     sequence_number: int = Field(
         default=-1,
-        description="foodPortions.sequenceNumber of the chosen portion, or -1 if none fit.",
+        description="foodPortions.sequenceNumber of the chosen portion, or -1 if using total_grams.",
+    )
+    quantity: float = Field(
+        default=1.0,
+        description="Numeric amount written on the line, else 1.",
+    )
+    total_grams: float = Field(
+        default=-1,
+        description="Grams for the whole line when it already states a mass; else -1.",
     )
 
 
@@ -260,106 +247,17 @@ def load_catalog_index() -> CatalogIndex:
             )
             by_id[fdc_id] = item
             rows.append(item)
-    return CatalogIndex(by_id=by_id, rows=rows)
-
-
-def normalize_unit(text: str) -> str | None:
-    lowered = str(text).lower()
-    for pattern, unit in UNIT_NORMALIZATION.items():
-        if re.search(pattern, lowered):
-            return unit
-    return None
-
-
-def parse_qty_local(qty_str: str | None) -> float | None:
-    if not qty_str:
-        return None
-    s = str(qty_str).lower().strip()
-    match = re.search(r"(?<![a-z])(\d+\s+\d+/\d+|\d+/\d+|\d*\.\d+|\d+)", s)
-    if match:
-        try:
-            return float(
-                sum(
-                    fractions.Fraction(part)
-                    for part in match.group(1).replace("-", " ").split()
-                )
-            )
-        except (ValueError, ZeroDivisionError):
-            pass
-    word_map = {"a": 1, "an": 1, "half": 0.5, "quarter": 0.25, "couple": 2}
-    for word, value in word_map.items():
-        if re.search(rf"\b{word}\b", s):
-            return value
-    return None
-
-
-def get_weight_deterministic(raw: str) -> float | None:
-    match = re.search(
-        r"([\d\s\./-]+?)\s*(ounces?|oz\.?|pounds?|lb\.?|grams?|kg|g)(?![a-z])",
-        str(raw).lower(),
-    )
-    if not match:
-        return None
-    qty = parse_qty_local(match.group(1))
-    if qty is None:
-        return None
-    unit = match.group(2).replace(".", "").rstrip("s")
-    unit_map = {
-        "oz": 28.35,
-        "ounce": 28.35,
-        "lb": 453.59,
-        "pound": 453.59,
-        "kg": 1000,
-        "g": 1,
-        "gram": 1,
-    }
-    return qty * unit_map.get(unit, 1)
-
-
-class ParsedIngredient:
-    def __init__(self, raw_text: str):
-        self.raw = str(raw_text)
-        self.lower = self.raw.lower()
-        clean = re.sub(r"http\S+", "", self.lower)
-        clean = re.sub(r"www\.\S+", "", clean)
-        self.clean_lower = clean
-        self.grams_explicit = get_weight_deterministic(self.clean_lower)
-        self.qty = parse_qty_local(self.clean_lower)
-        self.unit = normalize_unit(self.clean_lower)
-        self.is_cooked = any(
-            w in self.lower
-            for w in ["cooked", "boiled", "steamed", "leftover", "roasted", "baked"]
-        )
-        self.is_dry_raw = any(
-            w in self.lower for w in ["dry", "raw", "uncooked", "fresh"]
-        )
-
-
-def clean_search_text(raw: str) -> str:
-    clean_search = str(raw).lower()
-    clean_search = re.sub(r"http\S+", "", clean_search)
-    clean_search = re.sub(r"www\.\S+", "", clean_search)
-    clean_search = re.sub(r"\bnone\b", " ", clean_search)
-    clean_search = re.sub(r"\([^)]*\)", " ", clean_search)
-    clean_search = re.sub(r"^[a-z ]+?: *", "", clean_search)
-    clean_search = re.sub(r"\b\d*\s*ounces?,?\s*(weight|fluid)\b", " ", clean_search)
-    clean_search = clean_search.split(",")[0]
-    clean_search = re.split(r"\bor\b", clean_search)[0]
-    clean_search = re.split(r"\bif\b", clean_search)[0]
-    clean_search = re.split(r"\bfor\b", clean_search)[0]
-    clean_search = re.sub(r"[\d\./-]+", " ", clean_search)
-    clean_search = re.sub(r"\bx\b", " ", clean_search)
-    clean_search = clean_search.replace("msg", "monosodium glutamate")
-    clean_search = re.sub(r"[-\s]+", " ", clean_search).strip()
-    clean_search = clean_search.strip(" (:,;-")
-    return clean_search if clean_search.strip() else ""
+    catalog = CatalogIndex(by_id=by_id, rows=rows)
+    catalog.inverted = build_inverted_index(rows)
+    return catalog
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_MATCH_SKIP = {"a", "an", "and", "or", "of", "the", "with", "for", "in", "to", "on"}
 
 
-def _tokens(text: str) -> set[str]:
-    return set(_TOKEN_RE.findall(str(text or "").lower()))
+def _tokens(text: str) -> list[str]:
+    return _TOKEN_RE.findall(str(text or "").lower())
 
 
 def _stems(token: str) -> set[str]:
@@ -370,21 +268,104 @@ def _stems(token: str) -> set[str]:
     return out
 
 
-def _tokens_covered(needed: set[str], haystack: set[str]) -> bool:
-    if not needed:
-        return False
-    stems: set[str] = set()
-    for token in haystack:
-        stems |= _stems(token)
-    return all(_stems(token) & stems for token in needed)
+def parse_query(query: str) -> list[str]:
+    """Lowercase, tokenize, drop join words, keep first-seen order."""
+    raw = _tokens(query)
+    kept = [token for token in raw if token not in _MATCH_SKIP]
+    source = kept or raw
+    seen: set[str] = set()
+    out: list[str] = []
+    for token in source:
+        if token in seen:
+            continue
+        seen.add(token)
+        out.append(token)
+    return out
 
 
-def _row_matches_query(query: str, row: CatalogIngredient) -> bool:
-    natural = (row.natural_name or "").lower()
-    name = (row.name or "").lower()
-    if query in natural or query in name:
-        return True
-    return _tokens_covered(_tokens(query), _tokens(natural) | _tokens(name))
+def _index_tokens(row: CatalogIngredient) -> list[str]:
+    tokens: list[str] = []
+    for text in (row.natural_name, row.name):
+        tokens.extend(token for token in _tokens(text) if token not in _MATCH_SKIP)
+    return tokens
+
+
+def build_inverted_index(rows: list[CatalogIngredient]) -> InvertedIndex:
+    postings: dict[str, list[int]] = {}
+    tfs: list[dict[str, int]] = []
+    dls: list[int] = []
+    for index, row in enumerate(rows):
+        tokens = _index_tokens(row)
+        tf: dict[str, int] = {}
+        for token in tokens:
+            for stem in _stems(token):
+                tf[stem] = tf.get(stem, 0) + 1
+        tfs.append(tf)
+        dls.append(max(len(tokens), 1))
+        for stem in tf:
+            postings.setdefault(stem, []).append(index)
+    n_docs = len(rows)
+    avg_dl = (sum(dls) / n_docs) if n_docs else 1.0
+    return InvertedIndex(
+        postings=postings,
+        tf=tfs,
+        dl=dls,
+        avg_dl=avg_dl or 1.0,
+        n_docs=n_docs,
+    )
+
+
+def _ensure_inverted(catalog: CatalogIndex) -> InvertedIndex:
+    if catalog.inverted is None or catalog.inverted.n_docs != len(catalog.rows):
+        catalog.inverted = build_inverted_index(catalog.rows)
+    return catalog.inverted
+
+
+def _df_for_stems(index: InvertedIndex, stems: set[str]) -> int:
+    seen: set[int] = set()
+    for stem in stems:
+        seen.update(index.postings.get(stem, ()))
+    return len(seen)
+
+
+def _bm25_idf(n_docs: int, df: int) -> float:
+    return math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+
+
+def _bm25_tf(tf: float, dl: float, avg_dl: float) -> float:
+    denom = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (dl / avg_dl))
+    if denom <= 0:
+        return 0.0
+    return (tf * (_BM25_K1 + 1.0)) / denom
+
+
+def _candidate_docs(index: InvertedIndex, query_tokens: list[str]) -> list[int]:
+    seen: set[int] = set()
+    docs: list[int] = []
+    for token in query_tokens:
+        for stem in _stems(token):
+            for doc_id in index.postings.get(stem, ()):
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
+                docs.append(doc_id)
+    return docs
+
+
+def _score_doc(
+    index: InvertedIndex,
+    doc_id: int,
+    term_stats: list[tuple[set[str], float]],
+) -> float:
+    tf_map = index.tf[doc_id]
+    dl = index.dl[doc_id]
+    score = 0.0
+    for stems, idf in term_stats:
+        tf = max((tf_map.get(stem, 0) for stem in stems), default=0)
+        if tf <= 0:
+            continue
+        score += idf * _bm25_tf(tf, dl, index.avg_dl)
+    return score
 
 
 def search_catalog_ilike(
@@ -392,22 +373,36 @@ def search_catalog_ilike(
     query: str,
     limit: int = SEARCH_LIMIT,
 ) -> list[CatalogIngredient]:
-    q = str(query or "").lower().strip()
-    if not q:
+    """Parse → tokenize → inverted-index candidates → BM25 rank → top hits."""
+    query_tokens = parse_query(query)
+    if not query_tokens:
         return []
-    hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    kept = hits[: max(0, limit)]
+    index = _ensure_inverted(catalog)
+    candidates = _candidate_docs(index, query_tokens)
+    term_stats = [
+        (_stems(token), _bm25_idf(index.n_docs, _df_for_stems(index, _stems(token))))
+        for token in query_tokens
+    ]
+    ranked = sorted(
+        (
+            (_score_doc(index, doc_id, term_stats), doc_id)
+            for doc_id in candidates
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )
+    kept = [catalog.rows[doc_id] for _score, doc_id in ranked[: max(0, limit)]]
     logger.info(
-        "catalog search %r -> %s hits (kept %s): %s",
-        q,
-        len(hits),
+        "catalog search %r tokens=%s candidates=%s kept=%s: %s",
+        query,
+        query_tokens,
+        len(candidates),
         len(kept),
         _food_labels(kept) or "(none)",
     )
     return kept
 
 
-def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
+def normalize_phrases(phrases: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for raw in phrases:
@@ -417,29 +412,7 @@ def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
         seen.add(phrase)
         out.append(phrase)
     out.sort(key=len, reverse=True)
-    if not out and fallback:
-        out = [fallback]
     return out
-
-
-def apply_state_correction(
-    parsed: ParsedIngredient, mapped_db_name: str, grams: float, category: str
-) -> float:
-    db_lower = str(mapped_db_name).lower()
-    is_db_dry = any(word in db_lower for word in ["dry", "raw", "uncooked"])
-    if parsed.is_cooked and is_db_dry:
-        if category == "grain":
-            if "rice" in parsed.lower:
-                return grams * 0.33
-            if "oat" in parsed.lower:
-                return grams * 0.20
-            return grams * 0.40
-        if "bean" in parsed.lower or "lentil" in parsed.lower:
-            return grams * 0.35
-    is_db_cooked = "cooked" in db_lower or "roasted" in db_lower
-    if category == "meat" and parsed.is_dry_raw and is_db_cooked:
-        return grams * 0.75
-    return grams
 
 
 def apply_adaptive_clamps(
@@ -493,19 +466,6 @@ def portion_grams(portion: dict[str, Any]) -> float:
     return float(raw)
 
 
-def find_portion(portions: list[dict[str, Any]], unit: str | None) -> dict[str, Any] | None:
-    wanted = str(unit or "").strip().lower()
-    if not wanted:
-        return None
-    aliases = {"grams": "g", "gram": "g", "tsps": "tsp", "tbsps": "tbsp", "cups": "cup"}
-    wanted = aliases.get(wanted, wanted)
-    for item in portions:
-        label = portion_label(item).lower()
-        if label == wanted or wanted in label.split(","):
-            return item
-    return None
-
-
 def find_portion_by_sequence(
     portions: list[dict[str, Any]], sequence_number: int | None
 ) -> dict[str, Any] | None:
@@ -521,76 +481,38 @@ def find_portion_by_sequence(
 
 
 def grams_from_portion(
-    parsed: ParsedIngredient,
     portion: dict[str, Any] | None,
+    *,
+    quantity: float = 1.0,
+    total_grams: float | None = None,
 ) -> tuple[float, float, str] | None:
-    """Return (grams, quantity, unit). Explicit weights skip USDA portions."""
-    if parsed.grams_explicit is not None:
-        grams = float(parsed.grams_explicit)
+    """Return (grams, quantity, unit). total_grams wins when the unit LLM set a mass."""
+    if total_grams is not None:
+        grams = float(total_grams)
         return grams, grams, "g"
-    qty = parsed.qty if parsed.qty is not None else 1.0
     if portion is None:
         return None
+    qty = float(quantity) if quantity else 1.0
     amount = float(portion.get("amount") or 1.0) or 1.0
     grams = qty * (portion_grams(portion) / amount)
-    return grams, float(qty), portion_label(portion)
+    return grams, qty, portion_label(portion)
 
 
-def _line_qty(parsed: ParsedIngredient) -> float:
-    return float(parsed.qty) if parsed.qty is not None else 1.0
-
-
-def _implied_grams(parsed: ParsedIngredient, portion: dict[str, Any]) -> float:
+def _implied_grams(quantity: float, portion: dict[str, Any]) -> float:
     amount = float(portion.get("amount") or 1.0) or 1.0
-    return _line_qty(parsed) * (portion_grams(portion) / amount)
+    qty = float(quantity) if quantity else 1.0
+    return qty * (portion_grams(portion) / amount)
 
 
-def _typical_piece_grams(parsed: ParsedIngredient, category: str | None = None) -> float:
-    defaults = CATEGORY_DEFAULTS.get(str(category or ""), DEFAULT_PROPS)
-    piece = defaults.get("piece", DEFAULT_PROPS["piece"])
-    return float(piece) * _line_qty(parsed)
-
-
-def _portion_name_overlap(parsed: ParsedIngredient, portion: dict[str, Any]) -> int:
-    line_tokens = _tokens(clean_search_text(parsed.raw))
-    return len(line_tokens & _tokens(portion_label(portion)))
-
-
-def heuristic_pick_portion(
-    parsed: ParsedIngredient,
-    portions: list[dict[str, Any]],
-    typical_grams: float | None = None,
-) -> dict[str, Any] | None:
-    if parsed.grams_explicit is not None or not portions:
-        return None
-    if parsed.unit:
-        hit = find_portion(portions, parsed.unit)
-        if hit is not None:
-            return hit
-    target = (
-        float(typical_grams)
-        if typical_grams is not None
-        else _typical_piece_grams(parsed)
-    )
-
-    def sort_key(item: dict[str, Any]) -> tuple[int, float, int]:
-        implied = _implied_grams(parsed, item)
-        seq = int(item.get("sequence_number") or 0)
-        return (-_portion_name_overlap(parsed, item), abs(implied - target), seq)
-
-    return min(portions, key=sort_key)
-
-
-def _format_portion(item: dict[str, Any], *, qty: float) -> str:
+def _format_portion(item: dict[str, Any]) -> str:
     amount = float(item.get("amount") or 1.0) or 1.0
     gram_weight = portion_grams(item)
-    implied = qty * (gram_weight / amount)
     return (
         f"sequence_number={item.get('sequence_number')} "
         f"amount={item.get('amount')} "
         f"gram_weight={gram_weight} "
         f"modifier={portion_label(item)!r} "
-        f"implied_grams={round(implied, 1)}"
+        f"grams_per_amount={round(gram_weight / amount, 1)}"
     )
 
 
@@ -626,32 +548,17 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
-        parsed = ParsedIngredient(str(job["raw"]))
-        qty = _line_qty(parsed)
-        unit_note = parsed.unit or "none"
-        if parsed.grams_explicit is not None:
-            weight_note = f"explicit_grams={parsed.grams_explicit}"
-        else:
-            weight_note = "no explicit weight (count or volume)"
         lines = [
             f"LINE {job['line_index']}: {job['raw']!r}",
-            f"  parsed: qty={qty} unit={unit_note} {weight_note}",
             f"  id={ingredient.id} name={ingredient.name!r}",
-            "  portions (implied_grams = qty * gram_weight / amount for THIS line):",
+            "  portions (grams_per_amount = gram_weight / amount):",
         ]
         if ingredient.portions:
-            lines.extend(
-                f"    {_format_portion(item, qty=qty)}" for item in ingredient.portions
-            )
+            lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
         else:
             lines.append("    none")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
-
-
-def fallback_phrases(raw: str) -> list[str]:
-    cleaned = clean_search_text(raw)
-    return [cleaned] if cleaned else []
 
 
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
@@ -667,35 +574,16 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     out: list[list[str]] = []
     for index, raw in enumerate(lines):
         llm_phrases = [str(p) for p in (by_index.get(index) or [])]
-        fallback = fallback_phrases(raw)
-        used = normalize_phrases(llm_phrases, fallback[0] if fallback else "")
-        source = "llm" if normalize_phrases(llm_phrases, "") else "fallback"
+        used = normalize_phrases(llm_phrases)
         logger.info(
-            "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+            "split line=%s raw=%r llm_phrases=%s used=%s",
             index,
             raw,
             llm_phrases,
-            fallback,
-            source,
             used,
         )
         out.append(used)
     return out
-
-
-def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    """Longest phrase with hits: first catalog candidate."""
-    picks: list[Optional[int]] = []
-    for job in jobs:
-        chosen: CatalogIngredient | None = None
-        for group in job["phrases"]:
-            candidates: list[CatalogIngredient] = group["candidates"]
-            if not candidates:
-                continue
-            chosen = candidates[0]
-            break
-        picks.append(None if chosen is None else chosen.id)
-    return picks
 
 
 def _candidate_chunks(
@@ -812,18 +700,7 @@ def tournament_pick_id(
             len(chunks),
             len(chunk),
         )
-        try:
-            node_picks = judge_batch([_bracket_job(raw, phrase, chunk, index)])
-        except Exception:
-            logger.exception(
-                "tournament %r phrase=%r node=%s/%s LLM failed",
-                raw,
-                phrase,
-                index + 1,
-                len(chunks),
-            )
-            picks.append(None)
-            continue
+        node_picks = judge_batch([_bracket_job(raw, phrase, chunk, index)])
         picks.append(node_picks[0] if node_picks else None)
     winners: list[CatalogIngredient] = []
     seen: set[int] = set()
@@ -869,15 +746,7 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                 phrase,
                 len(candidates),
             )
-            try:
-                chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
-            except Exception:
-                logger.exception(
-                    "judge line=%s phrase=%r tournament failed",
-                    job["line_index"],
-                    phrase,
-                )
-                chosen = None
+            chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
             if chosen is not None:
                 by_id = {row.id: row for row in candidates}
                 logger.info(
@@ -891,25 +760,6 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
         if chosen is None:
             logger.info("judge line=%s raw=%r failed all phrases", job["line_index"], raw)
         picks.append(chosen)
-    return picks
-
-
-def heuristic_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    picks: list[Optional[int]] = []
-    for job in jobs:
-        parsed = ParsedIngredient(str(job["raw"]))
-        ingredient: CatalogIngredient = job["ingredient"]
-        typical = _typical_piece_grams(parsed, category_for_mapped_id(ingredient.id))
-        portion = heuristic_pick_portion(
-            parsed, ingredient.portions, typical_grams=typical
-        )
-        if portion is None:
-            picks.append(None)
-            continue
-        try:
-            picks.append(int(portion["sequence_number"]))
-        except (TypeError, ValueError, KeyError):
-            picks.append(None)
     return picks
 
 
@@ -930,7 +780,17 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
         item = by_index.get(job["line_index"])
-        if item is None or item.sequence_number < 0:
+        if item is not None:
+            try:
+                job["quantity"] = float(item.quantity or 1.0)
+            except (TypeError, ValueError):
+                job["quantity"] = 1.0
+            try:
+                grams = float(item.total_grams)
+            except (TypeError, ValueError):
+                grams = -1
+            job["total_grams"] = grams if grams >= 0 else None
+        if item is None or (item.sequence_number < 0 and job.get("total_grams") is None):
             logger.info(
                 "unit line=%s raw=%r food=%s pick=reject rationale=%r",
                 job["line_index"],
@@ -941,19 +801,20 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             picks.append(None)
             continue
         portion = find_portion_by_sequence(ingredient.portions, item.sequence_number)
+        qty = float(job.get("quantity") or 1.0)
         logger.info(
-            "unit line=%s raw=%r food=%s seq=%s portion=%r implied_grams=%s rationale=%r",
+            "unit line=%s raw=%r food=%s seq=%s qty=%s total_grams=%s portion=%r implied_grams=%s rationale=%r",
             job["line_index"],
             job["raw"],
             _food_label(ingredient),
             item.sequence_number,
+            qty,
+            job.get("total_grams"),
             portion_label(portion) if portion else None,
-            round(_implied_grams(ParsedIngredient(str(job["raw"])), portion), 1)
-            if portion
-            else None,
+            round(_implied_grams(qty, portion), 1) if portion else None,
             item.rationale,
         )
-        picks.append(item.sequence_number)
+        picks.append(item.sequence_number if item.sequence_number >= 0 else None)
     return picks
 
 
@@ -1000,44 +861,27 @@ def map_ingredient_lines(
 
     try:
         phrase_lists = splitter(cleaned)
-    except Exception:
-        logger.exception("Ingredient phrase split failed; using regex fallback")
-        phrase_lists = [fallback_phrases(raw) for raw in cleaned]
-        for index, raw in enumerate(cleaned):
-            logger.info(
-                "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
-                index,
-                raw,
-                phrase_lists[index],
-                phrase_lists[index],
-            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ingredient split failed: {exc}",
+        ) from exc
     while len(phrase_lists) < len(cleaned):
-        raw = cleaned[len(phrase_lists)]
-        filled = fallback_phrases(raw)
-        logger.info(
-            "split line=%s raw=%r llm_phrases=[] fallback=%s source=fallback used=%s",
-            len(phrase_lists),
-            raw,
-            filled,
-            filled,
-        )
-        phrase_lists.append(filled)
+        phrase_lists.append([])
 
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
-        fallback = fallback_phrases(raw)
         llm_or_split = list(phrase_lists[index] or [])
-        phrases = normalize_phrases(llm_or_split, fallback[0] if fallback else "")
+        phrases = normalize_phrases(llm_or_split)
         if splitter is not llm_split_phrases:
-            source = "llm" if normalize_phrases(llm_or_split, "") else "fallback"
             logger.info(
-                "split line=%s raw=%r llm_phrases=%s fallback=%s source=%s used=%s",
+                "split line=%s raw=%r llm_phrases=%s used=%s",
                 index,
                 raw,
                 llm_or_split,
-                fallback,
-                source,
                 phrases,
             )
         groups = []
@@ -1055,9 +899,13 @@ def map_ingredient_lines(
 
     try:
         mapped_ids = judge(jobs)
-    except Exception:
-        logger.exception("Ingredient judge LLM failed; using longest-phrase heuristic")
-        mapped_ids = heuristic_judge_lines(jobs)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ingredient judge failed: {exc}",
+        ) from exc
     while len(mapped_ids) < len(jobs):
         mapped_ids.append(None)
 
@@ -1067,7 +915,6 @@ def map_ingredient_lines(
 
     for job, mapped_id in zip(jobs, mapped_ids):
         raw = str(job["raw"])
-        parsed = ParsedIngredient(raw)
         allowed = _allowed_ids(job)
         ingredient = allowed.get(int(mapped_id)) if mapped_id is not None else None
         resolved_ingredients.append(ingredient)
@@ -1081,28 +928,34 @@ def map_ingredient_lines(
             raw,
             _food_label(ingredient),
         )
-        if parsed.grams_explicit is not None:
-            continue
         unit_jobs.append(
             {
                 "line_index": job["line_index"],
                 "raw": raw,
                 "ingredient": ingredient,
+                "quantity": 1.0,
+                "total_grams": None,
             }
         )
 
     sequence_by_line: dict[int, Optional[int]] = {}
+    unit_job_by_line: dict[int, dict[str, Any]] = {}
     if unit_jobs:
         try:
             sequences = unit_picker(unit_jobs)
-        except Exception:
-            logger.exception("Ingredient unit LLM failed; using portion heuristic")
-            sequences = heuristic_unit_lines(unit_jobs)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Ingredient unit failed: {exc}",
+            ) from exc
         while len(sequences) < len(unit_jobs):
             sequences.append(None)
         sequence_by_line = {
             job["line_index"]: seq for job, seq in zip(unit_jobs, sequences)
         }
+        unit_job_by_line = {job["line_index"]: job for job in unit_jobs}
 
     ner_out: list[str] = []
     pending: list[dict[str, Any]] = []
@@ -1111,18 +964,20 @@ def map_ingredient_lines(
         raw = str(job["raw"])
         if ingredient is None:
             continue
-        parsed = ParsedIngredient(raw)
+        unit_job = unit_job_by_line.get(job["line_index"], {})
+        quantity = float(unit_job.get("quantity") or 1.0)
+        total_grams = unit_job.get("total_grams")
         portion = None
-        grams_path = "explicit_grams"
-        if parsed.grams_explicit is None:
+        grams_path = "unit_llm"
+        if total_grams is None:
             sequence_number = sequence_by_line.get(job["line_index"])
             portion = find_portion_by_sequence(ingredient.portions, sequence_number)
-            if portion is not None:
-                grams_path = "unit_llm"
-            else:
-                portion = heuristic_pick_portion(parsed, ingredient.portions)
-                grams_path = "unit_heuristic" if portion is not None else "unresolved"
-        resolved = grams_from_portion(parsed, portion)
+            grams_path = "unit_llm" if portion is not None else "unresolved"
+        else:
+            grams_path = "unit_llm_grams"
+        resolved = grams_from_portion(
+            portion, quantity=quantity, total_grams=total_grams
+        )
         if resolved is None:
             logger.info(
                 "map line=%s raw=%r food=%s grams_path=%s grams=unresolved",
@@ -1135,10 +990,8 @@ def map_ingredient_lines(
             continue
         grams, quantity, stored_unit = resolved
         category = category_for_mapped_id(ingredient.id)
-        grams_before_clamp = grams
-        grams = apply_state_correction(parsed, ingredient.name, grams, category)
         logger.info(
-            "map line=%s raw=%r food=%s grams_path=%s qty=%s unit=%r grams=%s state_correction=%s",
+            "map line=%s raw=%r food=%s grams_path=%s qty=%s unit=%r grams=%s",
             job["line_index"],
             raw,
             _food_label(ingredient),
@@ -1146,7 +999,6 @@ def map_ingredient_lines(
             quantity,
             stored_unit,
             grams,
-            grams != grams_before_clamp,
         )
         ner_out.append(_chosen_phrase(job, ingredient.id) or ingredient.natural_name)
         pending.append(

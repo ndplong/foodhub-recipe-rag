@@ -764,9 +764,12 @@ Pick the same edible food, not a related byproduct or a different part. Match na
 ])
 
 ingredient_unit_judge_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each LINE, think about the written amount, then pick one sequence_number from that line's portions.
+    ("system", """For each LINE, read the written amount yourself (do not trust a pre-parsed qty/unit). Then pick:
+- quantity: the numeric amount on the line (1 if it is only a count with no number)
+- sequence_number: one USDA portion for that amount
+- total_grams: if the line already states a mass (g, gram, kg, oz, lb), convert that mass to grams and set sequence_number=-1; otherwise total_grams=-1
 
-implied_grams is already qty × gram_weight / amount for this line. Match a named unit or piece when present. If the line is only a count, pick a single-item portion with a realistic kitchen weight — not a bulk or scale-weight portion unless the line named that weight. If none fit, sequence_number=-1.
+grams_per_amount is gram_weight / amount. If using a portion, implied grams = quantity × grams_per_amount. Match a named unit or piece when present. If the line is only a count, pick a single-item portion with a realistic kitchen weight — not a bulk or scale-weight portion unless the line named that weight. If no portion fits and there is no stated mass, sequence_number=-1 and total_grams=-1.
 
 {portion_body}
 """),
