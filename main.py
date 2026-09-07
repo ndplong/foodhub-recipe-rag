@@ -122,6 +122,7 @@ class RecipeUpsertResponse(BaseModel):
     ner: list[str] = []
     estimated_servings: Optional[int] = None
     mapped_ingredients: list[MappedIngredientPayload] = []
+    nutritions: Optional[dict] = None
 
 
 class MealDaySuggestRequest(BaseModel):

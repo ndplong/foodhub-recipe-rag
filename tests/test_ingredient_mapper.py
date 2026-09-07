@@ -156,6 +156,51 @@ def test_judge_reject_raises_when_require_all():
     raise AssertionError("unmapped line should 400")
 
 
+def test_judge_exception_falls_back_to_heuristic():
+    catalog = _catalog(_chicken_rows())
+
+    def split_fn(_lines):
+        return [["fried chicken wing", "chicken wing", "chicken"]]
+
+    def judge_fn(_jobs):
+        raise RuntimeError("structured output failed")
+
+    _lines, ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 fried chicken wing"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == WING.id
+    assert mapped[0]["total_grams"] == 107.0
+    assert ner == ["chicken wing"]
+
+
+def test_build_recipe_nutrition_scales_per_100g():
+    from rag.ingredient_mapper import build_recipe_nutrition
+
+    rice = CatalogIngredient(
+        id=900001,
+        name="Rice",
+        natural_name="white rice",
+        nutrition={"Calories (kcal)": 130, "Protein (g)": 2.7},
+    )
+    catalog = _catalog([rice])
+    mapped = [{"mapped_id": 900001, "mapped_name": "Rice", "total_grams": 200}]
+    result = build_recipe_nutrition(
+        mapped,
+        servings=2,
+        catalog=catalog,
+        display_ingredients=["250 gram rice"],
+    )
+    assert result is not None
+    assert result["total"]["Calories (kcal)"] == 260.0
+    assert result["per_serving"]["Calories (kcal)"] == 130.0
+    assert result["ingredients"][0]["grams"] == 200.0
+    assert result["ingredients"][0]["display_string"] == "250 gram rice"
+
+
 def test_textrag_category_drop_counts_liquids_as_solid():
     items = [
         {"mapped_id": 1, "mapped_name": "broth", "total_grams": 240, "category": "produce_medium"},

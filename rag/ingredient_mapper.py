@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import fractions
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,8 +34,17 @@ from rag.ingredient_units import (
     SOLID_GRAMS_PER_SERVING,
 )
 
+logger = logging.getLogger(__name__)
+
 SEARCH_LIMIT = 5
 _BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
+_CSV_META_COLUMNS = {
+    "id",
+    "name",
+    "natural name",
+    "dietary_tags",
+    "portions",
+}
 
 UNIT_NORMALIZATION = {
     r"\b(c|c\.|cups?)\b": "cup",
@@ -103,6 +113,7 @@ class CatalogIngredient:
     natural_name: str
     unit_conversions: dict = field(default_factory=dict)
     portions: list[dict[str, Any]] = field(default_factory=list)
+    nutrition: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -125,13 +136,13 @@ class PhraseSplitResult(BaseModel):
 
 class LineJudgePick(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
-    mapped_id: Optional[int] = Field(
-        default=None,
-        description="Chosen USDA id from that line's candidate lists, or null to reject all.",
+    mapped_id: int = Field(
+        default=-1,
+        description="Chosen USDA id from that line's candidate lists, or -1 to reject all.",
     )
-    unit: Optional[str] = Field(
-        default=None,
-        description="Exact portion.unit string of the chosen candidate, or g when the line has grams.",
+    unit: str = Field(
+        default="",
+        description="Exact portion.unit of the chosen candidate, or empty if rejected.",
     )
 
 
@@ -187,6 +198,20 @@ def _parse_portions_cell(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _nutrition_from_row(row: dict) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, raw in row.items():
+        if str(key or "").strip().lower() in _CSV_META_COLUMNS:
+            continue
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            out[str(key)] = float(raw)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 @lru_cache(maxsize=1)
 def load_catalog_index() -> CatalogIndex:
     path = Path(INGREDIENTS_CSV)
@@ -194,6 +219,7 @@ def load_catalog_index() -> CatalogIndex:
     by_lower: dict[str, list[CatalogIngredient]] = {}
     rows: list[CatalogIngredient] = []
     if not path.is_file():
+        logger.warning("Ingredients CSV missing at %s", path)
         return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
     csv.field_size_limit(10**7)
     with path.open(encoding="utf-8", newline="") as handle:
@@ -212,6 +238,7 @@ def load_catalog_index() -> CatalogIndex:
                 name=name,
                 natural_name=natural,
                 portions=_parse_portions_cell(row.get("portions")),
+                nutrition=_nutrition_from_row(row),
             )
             by_id[fdc_id] = item
             rows.append(item)
@@ -438,9 +465,13 @@ def grams_from_pick(
     if parsed.grams_explicit is not None:
         return float(parsed.grams_explicit)
     portion = find_portion(ingredient.portions, unit)
+    if portion is None and parsed.unit:
+        portion = find_portion(ingredient.portions, parsed.unit)
     if portion is None and str(unit or "").strip().lower() in {"g", "gram", "grams"}:
         qty = parsed.qty if parsed.qty is not None else 1.0
         return float(qty)
+    if portion is None and ingredient.portions:
+        portion = ingredient.portions[0]
     if portion is None:
         return None
     qty = parsed.qty if parsed.qty is not None else 1.0
@@ -496,8 +527,51 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     by_index = {item.line_index: item.phrases for item in result.lines}
     out: list[list[str]] = []
     for index, raw in enumerate(lines):
-        out.append(normalize_phrases(by_index.get(index) or [], fallback_phrases(raw)[0] if fallback_phrases(raw) else ""))
+        fallback = fallback_phrases(raw)
+        out.append(normalize_phrases(by_index.get(index) or [], fallback[0] if fallback else ""))
     return out
+
+
+def heuristic_judge_lines(
+    jobs: list[dict[str, Any]],
+) -> list[tuple[Optional[int], Optional[str]]]:
+    """Longest phrase with hits: first non-branded candidate, first matching portion."""
+    picks: list[tuple[Optional[int], Optional[str]]] = []
+    for job in jobs:
+        parsed = ParsedIngredient(str(job["raw"]))
+        chosen: CatalogIngredient | None = None
+        for group in job["phrases"]:
+            candidates: list[CatalogIngredient] = group["candidates"]
+            if not candidates:
+                continue
+            chosen = next(
+                (
+                    row
+                    for row in candidates
+                    if not _is_branded(row.natural_name) and not _is_branded(row.name)
+                ),
+                candidates[0],
+            )
+            break
+        if chosen is None:
+            picks.append((None, None))
+            continue
+        unit = ""
+        if parsed.grams_explicit is not None:
+            unit = "g"
+        elif chosen.portions:
+            portion = None
+            if parsed.unit:
+                portion = find_portion(chosen.portions, parsed.unit)
+            if portion is None:
+                portion = find_portion(chosen.portions, "piece") or find_portion(
+                    chosen.portions, "cup"
+                )
+            if portion is None:
+                portion = chosen.portions[0]
+            unit = str(portion["unit"])
+        picks.append((chosen.id, unit or None))
+    return picks
 
 
 def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[tuple[Optional[int], Optional[str]]]:
@@ -514,10 +588,11 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[tuple[Optional[int], Opt
     picks: list[tuple[Optional[int], Optional[str]]] = []
     for job in jobs:
         item = by_index.get(job["line_index"])
-        if item is None:
+        if item is None or item.mapped_id < 0:
             picks.append((None, None))
             continue
-        picks.append((item.mapped_id, item.unit))
+        unit = str(item.unit or "").strip() or None
+        picks.append((item.mapped_id, unit))
     return picks
 
 
@@ -564,6 +639,7 @@ def map_ingredient_lines(
     try:
         phrase_lists = splitter(cleaned)
     except Exception:
+        logger.exception("Ingredient phrase split failed; using regex fallback")
         phrase_lists = [fallback_phrases(raw) for raw in cleaned]
     while len(phrase_lists) < len(cleaned):
         phrase_lists.append(fallback_phrases(cleaned[len(phrase_lists)]))
@@ -571,7 +647,10 @@ def map_ingredient_lines(
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
-        phrases = normalize_phrases(phrase_lists[index], fallback_phrases(raw)[0] if fallback_phrases(raw) else "")
+        fallback = fallback_phrases(raw)
+        phrases = normalize_phrases(
+            phrase_lists[index], fallback[0] if fallback else ""
+        )
         groups = []
         for phrase in phrases:
             if phrase not in phrase_cache:
@@ -582,7 +661,8 @@ def map_ingredient_lines(
     try:
         picks = judge(jobs)
     except Exception:
-        picks = [(None, None) for _ in jobs]
+        logger.exception("Ingredient judge LLM failed; using longest-phrase heuristic")
+        picks = heuristic_judge_lines(jobs)
     while len(picks) < len(jobs):
         picks.append((None, None))
 
@@ -627,3 +707,58 @@ def map_ingredient_lines(
 
     mapped, servings = apply_adaptive_clamps(pending, estimated_servings)
     return cleaned, ner_out, mapped, servings
+
+
+def scale_nutrition(nutrition_per_100g: dict | None, grams: float) -> dict[str, float]:
+    multiplier = float(grams) / 100.0
+    result: dict[str, float] = {}
+    for key, raw in (nutrition_per_100g or {}).items():
+        try:
+            result[str(key)] = round(float(raw) * multiplier, 2)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def build_recipe_nutrition(
+    mapped: list[dict[str, Any]],
+    *,
+    servings: Optional[int],
+    catalog: CatalogIndex,
+    display_ingredients: Optional[list[str]] = None,
+) -> dict[str, Any] | None:
+    if not mapped:
+        return None
+    portion_servings = servings if servings and servings > 0 else 1
+    lines: list[dict[str, Any]] = []
+    totals: dict[str, float] = {}
+    for index, item in enumerate(mapped):
+        try:
+            mapped_id = int(item.get("mapped_id"))
+        except (TypeError, ValueError):
+            continue
+        ingredient = catalog.by_id.get(mapped_id)
+        if ingredient is None:
+            continue
+        grams = float(item.get("total_grams") or 0)
+        scaled = scale_nutrition(ingredient.nutrition, grams)
+        display = (
+            display_ingredients[index]
+            if display_ingredients and index < len(display_ingredients)
+            else ingredient.natural_name or ingredient.name
+        )
+        lines.append(
+            {
+                "display_string": display,
+                "grams": round(grams, 2),
+                "nutrition": scaled,
+            }
+        )
+        for key, value in scaled.items():
+            totals[key] = round(totals.get(key, 0.0) + value, 2)
+    if not lines:
+        return None
+    per_serving = {
+        key: round(value / portion_servings, 2) for key, value in totals.items()
+    }
+    return {"per_serving": per_serving, "total": totals, "ingredients": lines}
