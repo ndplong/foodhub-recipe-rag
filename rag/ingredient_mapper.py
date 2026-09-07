@@ -420,26 +420,6 @@ def _row_matches_query(query: str, row: CatalogIngredient) -> bool:
     return _tokens_covered(_tokens(query), _tokens(natural) | _tokens(name))
 
 
-def _search_rank(query: str, row: CatalogIngredient) -> tuple:
-    q = query.lower().strip()
-    natural = (row.natural_name or "").lower()
-    name = (row.name or "").lower()
-    q_tokens = _tokens(q)
-    head = name.split(",", 1)[0]
-    extra_head = len(_tokens(head) - q_tokens)
-    extra = len((_tokens(natural) | _tokens(name)) - q_tokens)
-    branded = 1 if (_is_branded(natural) or _is_branded(name)) and not _is_branded(q) else 0
-    return (
-        0 if natural == q else 1,
-        extra_head,
-        0 if q in natural else 1,
-        branded,
-        extra,
-        len(natural),
-        len(name),
-    )
-
-
 def search_catalog_ilike(
     catalog: CatalogIndex,
     query: str,
@@ -449,7 +429,6 @@ def search_catalog_ilike(
     if not q:
         return []
     hits = [row for row in catalog.rows if _row_matches_query(q, row)]
-    hits.sort(key=lambda row: _search_rank(q, row))
     return hits[: max(0, limit)]
 
 
