@@ -266,8 +266,12 @@ def parse_query(query: str) -> list[str]:
     """Lowercase, drop parentheticals, tokenize, drop join words, keep first-seen order."""
     text = _PAREN_RE.sub(" ", str(query or ""))
     raw = _tokens(text)
-    kept = [token for token in raw if token not in _MATCH_SKIP]
-    source = kept or raw
+    kept = [
+        token
+        for token in raw
+        if token not in _MATCH_SKIP and not token.isdigit()
+    ]
+    source = kept or [token for token in raw if not token.isdigit()] or raw
     seen: set[str] = set()
     out: list[str] = []
     for token in source:
@@ -275,6 +279,42 @@ def parse_query(query: str) -> list[str]:
             continue
         seen.add(token)
         out.append(token)
+    return out
+
+
+def _token_in_index(index: InvertedIndex, token: str) -> bool:
+    return any(stem in index.postings for stem in _stems(token))
+
+
+def _decompound_token(index: InvertedIndex, token: str) -> list[str] | None:
+    """
+    Split a rare closed compound into two indexed parts (lemongrass → lemon grass).
+    Only when the closed form is scarce in the catalog — avoids breaking coconut/drumstick.
+    """
+    token = str(token or "").lower()
+    if len(token) < 8:
+        return None
+    closed_df = _df_for_stems(index, _stems(token))
+    if closed_df > 2:
+        return None
+    for cut in range(3, len(token) - 2):
+        left, right = token[:cut], token[cut:]
+        if _token_in_index(index, left) and _token_in_index(index, right):
+            return [left, right]
+    return None
+
+
+def expand_query_tokens(index: InvertedIndex, query_tokens: list[str]) -> list[str]:
+    """Expand closed compounds using the inverted index only (no food word lists)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in query_tokens:
+        parts = _decompound_token(index, token) or [token]
+        for part in parts:
+            if part in seen:
+                continue
+            seen.add(part)
+            out.append(part)
     return out
 
 
@@ -510,10 +550,11 @@ def search_catalog_ilike(
     limit: int = SEARCH_LIMIT,
 ) -> list[CatalogIngredient]:
     """Parse → tokenize → inverted-index candidates → coverage + BM25 rank → top hits."""
-    query_tokens = parse_query(query)
-    if not query_tokens:
+    raw_tokens = parse_query(query)
+    if not raw_tokens:
         return []
     index = _ensure_inverted(catalog)
+    query_tokens = expand_query_tokens(index, raw_tokens)
     candidates = _candidate_docs(index, query_tokens)
     term_stats = [
         (_stems(token), _bm25_idf(index.n_docs, _df_for_stems(index, _stems(token))))
@@ -532,9 +573,10 @@ def search_catalog_ilike(
             - _extra_token_penalty(index, row, query_tokens)
         )
         scored.append((coverage, score, doc_id))
-    # Multi-token queries: if any hit covers 2+ tokens, drop single-token noise.
-    max_cov = max((item[0] for item in scored), default=0)
-    min_cov = 2 if len(query_tokens) >= 2 and max_cov >= 2 else 1
+    # Multi-token: require ≥2 hits when ≥2 query tokens exist in the index
+    # (even if nothing reaches that coverage → empty = honest miss).
+    indexable = sum(1 for token in query_tokens if _token_in_index(index, token))
+    min_cov = 2 if len(query_tokens) >= 2 and indexable >= 2 else 1
     filtered = [item for item in scored if item[0] >= min_cov]
     ranked = sorted(filtered, key=lambda item: (-item[0], -item[1], item[2]))
     kept = [catalog.rows[doc_id] for _cov, _score, doc_id in ranked[: max(0, limit)]]
@@ -561,6 +603,104 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
         seen.add(phrase)
         out.append(phrase)
     out.sort(key=len, reverse=True)
+    return out
+
+
+def _phrase_fit_score(phrases: list[str], raw: str) -> float:
+    """Fraction of phrase tokens that appear on the raw line (stem-aware)."""
+    line_tokens = parse_query(raw)
+    if not phrases or not line_tokens:
+        return 0.0
+    scores: list[float] = []
+    for phrase in phrases:
+        phrase_tokens = parse_query(phrase)
+        if not phrase_tokens:
+            continue
+        hit = 0
+        for token in phrase_tokens:
+            stems = _stems(token)
+            if any(stems & _stems(line_token) for line_token in line_tokens):
+                hit += 1
+        scores.append(hit / len(phrase_tokens))
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def _fallback_phrases_from_line(raw: str) -> list[str]:
+    tokens = parse_query(raw)
+    if not tokens:
+        return []
+    phrases = [" ".join(tokens)]
+    if len(tokens) >= 2:
+        phrases.append(" ".join(tokens[-2:]))
+    phrases.append(tokens[-1])
+    return normalize_phrases(phrases)
+
+
+def align_phrase_splits(
+    lines: list[str],
+    split_lines: list[PhraseSplitLine],
+) -> list[list[str]]:
+    """
+    Map LLM phrase groups onto raw lines by content fit.
+
+    Models often shift line_index (phrases for line N land on N-1). Prefer
+    groups whose tokens actually appear on the line; fall back to line tokens.
+    """
+    groups: list[list[str]] = [
+        normalize_phrases([str(p) for p in item.phrases]) for item in split_lines
+    ]
+    n = len(lines)
+    out: list[list[str]] = [[] for _ in range(n)]
+    if not groups:
+        return [_fallback_phrases_from_line(raw) for raw in lines]
+
+    # Prefer declared line_index when it fits; collect leftovers for reassignment.
+    unused: list[list[str]] = []
+    claimed: set[int] = set()
+    for item, phrases in zip(split_lines, groups):
+        if not phrases:
+            continue
+        idx = int(item.line_index)
+        if 0 <= idx < n and idx not in claimed and _phrase_fit_score(phrases, lines[idx]) >= 0.8:
+            out[idx] = phrases
+            claimed.add(idx)
+        else:
+            unused.append(phrases)
+
+    # Also try leftover groups / never-claimed groups by best fit.
+    for phrases in unused:
+        best_idx = -1
+        best_score = 0.79
+        for idx, raw in enumerate(lines):
+            if idx in claimed:
+                continue
+            score = _phrase_fit_score(phrases, raw)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        if best_idx >= 0:
+            out[best_idx] = phrases
+            claimed.add(best_idx)
+
+    # Positional rescue: same-length responses that still left gaps.
+    if len(groups) == n:
+        for idx, raw in enumerate(lines):
+            if out[idx]:
+                continue
+            candidate = groups[idx]
+            if candidate and _phrase_fit_score(candidate, raw) >= 0.8:
+                out[idx] = candidate
+
+    for idx, raw in enumerate(lines):
+        if not out[idx]:
+            out[idx] = _fallback_phrases_from_line(raw)
+        # Drop phrases that still do not belong on this line.
+        kept = [
+            phrase
+            for phrase in out[idx]
+            if _phrase_fit_score([phrase], raw) >= 0.8
+        ]
+        out[idx] = kept or _fallback_phrases_from_line(raw)
     return out
 
 
@@ -724,6 +864,18 @@ _UNIT_ALIASES: dict[str, set[str]] = {
     "grams": {"g", "gram", "grams"},
 }
 
+# Household volume → teaspoons (measurement math only).
+_VOLUME_TO_TSP: dict[str, float] = {
+    "tsp": 1.0,
+    "teaspoon": 1.0,
+    "teaspoons": 1.0,
+    "tbsp": 3.0,
+    "tablespoon": 3.0,
+    "tablespoons": 3.0,
+    "cup": 48.0,
+    "cups": 48.0,
+}
+
 
 def _unit_forms(token: str) -> set[str]:
     token = str(token or "").lower()
@@ -731,6 +883,16 @@ def _unit_forms(token: str) -> set[str]:
     forms |= _stems(token)
     forms |= _UNIT_ALIASES.get(token, set())
     return forms
+
+
+def _volume_unit_token(text: str) -> Optional[str]:
+    for token in _tokens(_PAREN_RE.sub(" ", text)):
+        if token in _VOLUME_TO_TSP:
+            return token
+        for alias, forms in _UNIT_ALIASES.items():
+            if alias in _VOLUME_TO_TSP and token in forms:
+                return alias
+    return None
 
 
 def _portion_overlap(raw: str, portion: dict[str, Any]) -> int:
@@ -746,6 +908,67 @@ def _portion_overlap(raw: str, portion: dict[str, Any]) -> int:
         if line_forms & _unit_forms(token):
             score += 1
     return score
+
+
+def repair_unit_choice(
+    raw: str,
+    ingredient: CatalogIngredient,
+    sequence_number: int,
+    quantity: float,
+) -> tuple[int, float]:
+    """
+    Prefer a USDA portion whose modifier matches the line's unit.
+    If the line names a volume unit absent from portions (tbsp vs tsp/cup only),
+    pick the closest volume portion and scale quantity by teaspoon equivalents.
+    """
+    portions = list(ingredient.portions or [])
+    if sequence_number < 0 or not portions:
+        return sequence_number, quantity
+    chosen = find_portion_by_sequence(portions, sequence_number)
+    line_volume = _volume_unit_token(raw)
+    best = max(
+        portions,
+        key=lambda item: (
+            _portion_overlap(raw, item),
+            -abs(int(item.get("sequence_number") or 0) - sequence_number),
+        ),
+    )
+    if chosen is None or (
+        _portion_overlap(raw, chosen) == 0 and _portion_overlap(raw, best) > 0
+    ):
+        sequence_number = int(best.get("sequence_number") or sequence_number)
+        chosen = best
+        quantity = float(quantity)
+
+    if line_volume is None:
+        return sequence_number, quantity
+
+    # Line has a volume word: ensure we use a volume portion and convert scale.
+    volume_portions = [
+        item for item in portions if _volume_unit_token(portion_label(item))
+    ]
+    if not volume_portions:
+        return sequence_number, quantity
+
+    def volume_key(item: dict[str, Any]) -> tuple[int, float, int]:
+        overlap = _portion_overlap(raw, item)
+        portion_volume = _volume_unit_token(portion_label(item)) or line_volume
+        ratio = abs(
+            math.log(
+                max(_VOLUME_TO_TSP[line_volume], 1e-6)
+                / max(_VOLUME_TO_TSP.get(portion_volume, 1.0), 1e-6)
+            )
+        )
+        return (-overlap, ratio, int(item.get("sequence_number") or 0))
+
+    target = min(volume_portions, key=volume_key)
+    target_seq = int(target.get("sequence_number") or sequence_number)
+    target_volume = _volume_unit_token(portion_label(target))
+    if target_volume and target_volume != line_volume:
+        quantity = float(quantity) * (
+            _VOLUME_TO_TSP[line_volume] / _VOLUME_TO_TSP[target_volume]
+        )
+    return target_seq, quantity
 
 
 def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
@@ -782,20 +1005,19 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
         PhraseSplitResult, method="json_schema", strict=True
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
-    by_index = {item.line_index: item.phrases for item in result.lines}
-    out: list[list[str]] = []
+    by_index = {
+        int(item.line_index): [str(p) for p in item.phrases] for item in result.lines
+    }
+    aligned = align_phrase_splits(lines, list(result.lines))
     for index, raw in enumerate(lines):
-        llm_phrases = [str(p) for p in (by_index.get(index) or [])]
-        used = normalize_phrases(llm_phrases)
         logger.info(
             "split line=%s raw=%r llm_phrases=%s used=%s",
             index,
             raw,
-            llm_phrases,
-            used,
+            by_index.get(index, []),
+            aligned[index] if index < len(aligned) else [],
         )
-        out.append(used)
-    return out
+    return aligned
 
 
 def _candidate_chunks(
@@ -882,13 +1104,15 @@ def tournament_pick_id(
         logger.info("tournament %r phrase=%r empty candidates", raw, phrase)
         return None
     if len(candidates) == 1:
+        # Still ask the judge — a lone weak hit (e.g. dish containing the word) may be reject.
         logger.info(
-            "tournament %r phrase=%r single candidate %s",
+            "tournament %r phrase=%r single candidate %s call=1",
             raw,
             phrase,
             _food_label(candidates[0]),
         )
-        return candidates[0].id
+        node_picks = judge_batch([_bracket_job(raw, phrase, candidates, 0)])
+        return node_picks[0] if node_picks else None
     by_id = {row.id: row for row in candidates}
     chunks = _candidate_chunks(candidates, width)
     logger.info(
@@ -1016,30 +1240,34 @@ def llm_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             )
             picks.append(None)
             continue
-        portion = find_portion_by_sequence(ingredient.portions, item.sequence_number)
-        if item.sequence_number >= 0 and portion is None:
+        seq = int(item.sequence_number)
+        qty = float(job.get("quantity") or 1.0)
+        if seq >= 0:
+            seq, qty = repair_unit_choice(str(job["raw"]), ingredient, seq, qty)
+            job["quantity"] = qty
+        portion = find_portion_by_sequence(ingredient.portions, seq)
+        if seq >= 0 and portion is None:
             logger.info(
                 "unit line=%s raw=%r food=%s seq=%s missing portion",
                 job["line_index"],
                 job["raw"],
                 _food_label(ingredient),
-                item.sequence_number,
+                seq,
             )
             picks.append(None)
             continue
-        qty = float(job.get("quantity") or 1.0)
         logger.info(
             "unit line=%s raw=%r food=%s seq=%s qty=%s total_grams=%s portion=%r implied_grams=%s",
             job["line_index"],
             job["raw"],
             _food_label(ingredient),
-            item.sequence_number,
+            seq,
             qty,
             job.get("total_grams"),
             portion_label(portion) if portion else None,
             round(_implied_grams(qty, portion), 1) if portion else None,
         )
-        picks.append(item.sequence_number if item.sequence_number >= 0 else None)
+        picks.append(seq if seq >= 0 else None)
     return picks
 
 

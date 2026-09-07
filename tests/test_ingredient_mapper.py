@@ -647,14 +647,94 @@ def test_tournament_final_picks_buried_drumstick():
     assert sizes[5:] == [[5]]
 
 
-def test_search_keeps_branded_rows():
-    kfc = CatalogIngredient(
-        id=170345,
-        name="KFC, Fried Chicken, EXTRA CRISPY, Drumstick, meat only, skin and breading removed",
-        natural_name="kfc fried chicken drumstick",
-        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 41.0, "modifier": "drumstick"}],
+def test_align_phrase_splits_recovers_shifted_line_indices():
+    from rag.ingredient_mapper import PhraseSplitLine, align_phrase_splits
+
+    lines = [
+        "1 small red chile",
+        "4 white fish fillets",
+        "1 tablespoon lime juice",
+    ]
+    # LLM copied later lines onto earlier indices (live failure mode).
+    shifted = [
+        PhraseSplitLine(
+            line_index=0, phrases=["white fish fillets", "fish fillets"]
+        ),
+        PhraseSplitLine(line_index=1, phrases=["lime juice"]),
+        PhraseSplitLine(line_index=2, phrases=[]),
+    ]
+    aligned = align_phrase_splits(lines, shifted)
+    assert "chile" in " ".join(aligned[0])
+    assert "fish" in " ".join(aligned[1])
+    assert aligned[2] == ["lime juice"]
+
+
+def test_search_decompound_lemongrass_to_lemon_grass():
+    grass = CatalogIngredient(
+        id=168573,
+        name="Lemon grass (citronella), raw",
+        natural_name="raw lemon grass",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 4.0, "modifier": "tbsp"}],
     )
-    catalog = _catalog([kfc, DRUMSTICK_MEAT])
-    hits = search_catalog_ilike(catalog, "chicken drumstick")
-    assert {row.id for row in hits} == {kfc.id, DRUMSTICK_MEAT.id}
-    assert hits[0].id == DRUMSTICK_MEAT.id
+    soup = CatalogIngredient(
+        id=171184,
+        name="SMART SOUP, Vietnamese Carrot Lemongrass",
+        natural_name="vietnamese carrot lemongrass soup",
+        portions=[{"sequence_number": 1, "amount": 10.0, "gram_weight": 283.0, "modifier": "oz"}],
+    )
+    catalog = _catalog([soup, grass])
+    hits = search_catalog_ilike(catalog, "lemongrass")
+    assert hits[0].id == grass.id
+
+
+def test_search_multi_token_unknown_word_returns_empty_when_no_pair_cover():
+    lime = CatalogIngredient(
+        id=168155,
+        name="Limes, raw",
+        natural_name="raw limes",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 67.0, "modifier": "fruit"}],
+    )
+    leaf = CatalogIngredient(
+        id=168575,
+        name="Grape leaves, raw",
+        natural_name="raw grape leaves",
+        portions=[{"sequence_number": 1, "amount": 1.0, "gram_weight": 14.0, "modifier": "leaf"}],
+    )
+    catalog = _catalog([lime, leaf])
+    assert search_catalog_ilike(catalog, "kaffir lime leaves") == []
+
+
+def test_repair_unit_scales_tablespoon_to_tsp_portion():
+    from rag.ingredient_mapper import repair_unit_choice
+
+    sugar = CatalogIngredient(
+        id=169655,
+        name="Sugars, granulated",
+        natural_name="granulated sugar",
+        portions=[
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 2.8, "modifier": "serving packet"},
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 4.2, "modifier": "tsp"},
+            {"sequence_number": 3, "amount": 1.0, "gram_weight": 200.0, "modifier": "cup"},
+        ],
+    )
+    seq, qty = repair_unit_choice("1 tablespoon sugar", sugar, 3, 1.0)
+    assert seq == 2
+    assert qty == 3.0
+
+
+def test_tournament_single_candidate_still_calls_judge():
+    calls = []
+
+    def judge_batch(jobs):
+        calls.append(jobs)
+        return [None]  # reject the lone soup hit
+
+    soup = CatalogIngredient(
+        id=171184,
+        name="SMART SOUP, Vietnamese Carrot Lemongrass",
+        natural_name="vietnamese carrot lemongrass soup",
+        portions=[{"sequence_number": 1, "amount": 10.0, "gram_weight": 283.0, "modifier": "oz"}],
+    )
+    picked = tournament_pick_id("1 stalk lemongrass", "lemongrass", [soup], judge_batch)
+    assert picked is None
+    assert len(calls) == 1

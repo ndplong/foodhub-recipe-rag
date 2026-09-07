@@ -748,14 +748,15 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 ])
 
 ingredient_phrase_split_prompt = ChatPromptTemplate.from_messages([
-    ("system", """For each numbered line, list nested food-name phrases longest to shortest. Lowercase, no quantities or units. Do not invent words.
+    ("system", """For each numbered line, emit one object with that exact line_index and nested food-name phrases longest to shortest. Lowercase, no quantities or units. Do not invent words. Phrases may use only words from that same line — never copy another line's food.
 
-Keep cooking-state and part words that belong to the food on the longest phrase. Drop parenthetical prep notes — they are not food names. Peel to shorter food heads; never emit orphan part words alone.
+Keep cooking-state and part words that belong to the food on the longest phrase. Drop parenthetical prep notes — they are not food names. Peel to shorter food heads; never emit orphan part words alone. For "A or B", list the full alternative phrase then each side.
 
 Examples:
 - "250 gram cooked rice" → cooked rice; rice
 - "1 chicken drumstick with meat, skin and bone" → chicken drumstick with meat, skin and bone; chicken drumstick; drumstick; chicken
 - "2 tablespoon Butter (softened)" → butter
+- "1 cup chicken stock or 1 cup fish stock" → chicken stock or fish stock; chicken stock; fish stock
 
 {numbered_lines}
 """),
