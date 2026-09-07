@@ -52,7 +52,11 @@ def _chicken_rows() -> list[CatalogIngredient]:
 
 def _catalog(rows: list[CatalogIngredient]) -> CatalogIndex:
     by_id = {row.id: row for row in rows}
-    return CatalogIndex(by_id=by_id, rows=rows)
+    by_lower: dict[str, list[CatalogIngredient]] = {}
+    for row in rows:
+        for label in (row.natural_name.lower(), row.name.lower()):
+            by_lower.setdefault(label, []).append(row)
+    return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
 
 
 def test_ilike_skips_fried_phrase_and_finds_chicken_wing():

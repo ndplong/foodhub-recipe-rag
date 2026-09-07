@@ -1,10 +1,10 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Cascade: LLM splits each line into longest→shortest phrases by dropping the
-last token each time, ILIKE-search the CSV catalog, then a tournament LLM
-judge (≤10 candidates per node) picks a food id. A second batched LLM picks
-a USDA foodPortion (sequenceNumber / modifier / amount / gramWeight) for that
-food. Explicit g/oz/lb weights skip the unit LLM and use grams directly.
+Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
+the CSV catalog, then a tournament LLM judge (≤10 candidates per node) picks
+a food id. A second batched LLM picks a USDA foodPortion (sequenceNumber /
+modifier / amount / gramWeight) for that food. Explicit g/oz/lb weights skip
+the unit LLM and use grams directly.
 """
 
 from __future__ import annotations
@@ -119,6 +119,7 @@ class CatalogIngredient:
     id: int
     name: str
     natural_name: str
+    unit_conversions: dict = field(default_factory=dict)
     portions: list[dict[str, Any]] = field(default_factory=list)
     nutrition: dict[str, float] = field(default_factory=dict)
 
@@ -126,16 +127,14 @@ class CatalogIngredient:
 @dataclass
 class CatalogIndex:
     by_id: dict[int, CatalogIngredient]
+    by_lower: dict[str, list[CatalogIngredient]]
     rows: list[CatalogIngredient]
 
 
 class PhraseSplitLine(BaseModel):
     line_index: int = Field(description="0-based index of the raw ingredient line.")
     phrases: list[str] = Field(
-        description=(
-            "Food-name phrases longest to shortest: first the line with only "
-            "quantity and unit removed, then drop the last token each time."
-        )
+        description="Food-name phrases longest to shortest, no quantities or units."
     )
 
 
@@ -180,7 +179,7 @@ def recipe_data_root() -> Path:
 
 
 def _load_json(name: str) -> Any:
-    path = Path(DATA_ROOT) / name
+    path = recipe_data_root() / name
     if not path.is_file():
         return {}
     with path.open(encoding="utf-8") as handle:
@@ -267,10 +266,11 @@ def _nutrition_from_row(row: dict) -> dict[str, float]:
 def load_catalog_index() -> CatalogIndex:
     path = Path(INGREDIENTS_CSV)
     by_id: dict[int, CatalogIngredient] = {}
+    by_lower: dict[str, list[CatalogIngredient]] = {}
     rows: list[CatalogIngredient] = []
     if not path.is_file():
         logger.warning("Ingredients CSV missing at %s", path)
-        return CatalogIndex(by_id=by_id, rows=rows)
+        return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
     csv.field_size_limit(10**7)
     with path.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
@@ -292,7 +292,9 @@ def load_catalog_index() -> CatalogIndex:
             )
             by_id[fdc_id] = item
             rows.append(item)
-    return CatalogIndex(by_id=by_id, rows=rows)
+            for label in (natural.lower(), name.lower()):
+                by_lower.setdefault(label, []).append(item)
+    return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
 
 
 def normalize_unit(text: str) -> str | None:
@@ -453,7 +455,7 @@ def search_catalog_ilike(
     return kept
 
 
-def normalize_phrases(phrases: list[str]) -> list[str]:
+def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for raw in phrases:
@@ -463,6 +465,8 @@ def normalize_phrases(phrases: list[str]) -> list[str]:
         seen.add(phrase)
         out.append(phrase)
     out.sort(key=len, reverse=True)
+    if not out and fallback:
+        out = [fallback]
     return out
 
 
@@ -646,6 +650,10 @@ def _food_labels(rows: list[CatalogIngredient]) -> str:
     return "; ".join(_food_label(row) for row in rows)
 
 
+def _format_candidate(row: CatalogIngredient) -> str:
+    return f"    id={row.id} natural_name={row.natural_name!r} name={row.name!r}"
+
+
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
@@ -657,7 +665,7 @@ def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
                 lines.append(f"  phrase {phrase!r}: no matches (skip)")
                 continue
             lines.append(f"  phrase {phrase!r}:")
-            lines.extend(f"    {_food_label(row)} name={row.name!r}" for row in candidates)
+            lines.extend(_format_candidate(row) for row in candidates)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -689,6 +697,11 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def fallback_phrases(raw: str) -> list[str]:
+    cleaned = clean_search_text(raw)
+    return [cleaned] if cleaned else []
+
+
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_phrase_split_prompt
@@ -699,10 +712,11 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
     by_index = {item.line_index: item.phrases for item in result.lines}
-    return [
-        normalize_phrases(by_index.get(index) or [])
-        for index in range(len(lines))
-    ]
+    out: list[list[str]] = []
+    for index, raw in enumerate(lines):
+        fallback = fallback_phrases(raw)
+        out.append(normalize_phrases(by_index.get(index) or [], fallback[0] if fallback else ""))
+    return out
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -760,17 +774,45 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     picks: list[Optional[int]] = []
     for job in jobs:
         item = by_index.get(job["line_index"])
-        phrase = job["phrases"][0]["phrase"] if job["phrases"] else ""
-        mapped_id = None if item is None or item.mapped_id < 0 else int(item.mapped_id)
-        chosen = _allowed_ids(job).get(mapped_id) if mapped_id is not None else None
+        candidates: list[CatalogIngredient] = []
+        if job["phrases"]:
+            candidates = list(job["phrases"][0]["candidates"])
+        if item is None or item.mapped_id < 0:
+            logger.info(
+                "judge node line=%s raw=%r phrase=%r n=%s pick=reject rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                job["phrases"][0]["phrase"] if job["phrases"] else "",
+                len(candidates),
+                getattr(item, "rationale", "") if item is not None else "",
+                _food_labels(candidates) or "(none)",
+            )
+            picks.append(None)
+            continue
+        allowed = _allowed_ids(job)
+        mapped_id = int(item.mapped_id)
+        chosen = allowed.get(mapped_id)
+        if chosen is None:
+            logger.info(
+                "judge node line=%s raw=%r pick=%s not in node candidates rationale=%r candidates=%s",
+                job["line_index"],
+                job["raw"],
+                mapped_id,
+                item.rationale,
+                _food_labels(candidates) or "(none)",
+            )
+            picks.append(None)
+            continue
         logger.info(
-            "judge node line=%s phrase=%r pick=%s rationale=%r",
+            "judge node line=%s raw=%r phrase=%r n=%s pick=%s rationale=%r",
             job["line_index"],
-            phrase,
-            _food_label(chosen) if chosen else "reject",
-            item.rationale if item is not None else "",
+            job["raw"],
+            job["phrases"][0]["phrase"] if job["phrases"] else "",
+            len(candidates),
+            _food_label(chosen),
+            item.rationale,
         )
-        picks.append(chosen.id if chosen else None)
+        picks.append(mapped_id)
     return picks
 
 
@@ -783,16 +825,24 @@ def tournament_pick_id(
 ) -> Optional[int]:
     """Reduce catalog hits to one id. Each LLM node sees at most `width` foods."""
     if not candidates:
+        logger.info("tournament %r phrase=%r empty candidates", raw, phrase)
         return None
     if len(candidates) == 1:
+        logger.info(
+            "tournament %r phrase=%r single candidate %s",
+            raw,
+            phrase,
+            _food_label(candidates[0]),
+        )
         return candidates[0].id
     by_id = {row.id: row for row in candidates}
     chunks = _candidate_chunks(candidates, width)
     logger.info(
-        "tournament %r phrase=%r n=%s sizes=%s",
+        "tournament %r phrase=%r round n=%s nodes=%s sizes=%s",
         raw,
         phrase,
         len(candidates),
+        len(chunks),
         [len(chunk) for chunk in chunks],
     )
     batch_jobs = [
@@ -815,6 +865,12 @@ def tournament_pick_id(
     if not winners:
         return None
     if len(winners) == 1 or len(chunks) == 1:
+        logger.info(
+            "tournament %r phrase=%r decided %s",
+            raw,
+            phrase,
+            _food_label(winners[0]),
+        )
         return winners[0].id
     return tournament_pick_id(raw, phrase, winners, judge_batch, width=width)
 
@@ -824,13 +880,15 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     for job in jobs:
         chosen: Optional[int] = None
         raw = str(job["raw"])
+        logger.info("judge line=%s raw=%r", job["line_index"], raw)
         for group in job["phrases"]:
             candidates: list[CatalogIngredient] = group["candidates"]
             phrase = str(group["phrase"])
             if not candidates:
+                logger.info("judge line=%s phrase=%r no catalog hits, skip", job["line_index"], phrase)
                 continue
             logger.info(
-                "judge line=%s phrase=%r hits=%s",
+                "judge line=%s try phrase=%r hits=%s",
                 job["line_index"],
                 phrase,
                 len(candidates),
@@ -845,6 +903,9 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                     _food_label(by_id[chosen]) if chosen in by_id else str(chosen),
                 )
                 break
+            logger.info("judge line=%s phrase=%r rejected, try shorter", job["line_index"], phrase)
+        if chosen is None:
+            logger.info("judge line=%s raw=%r failed all phrases", job["line_index"], raw)
         picks.append(chosen)
     return picks
 
@@ -956,15 +1017,18 @@ def map_ingredient_lines(
     try:
         phrase_lists = splitter(cleaned)
     except Exception:
-        logger.exception("Ingredient phrase split failed")
-        raise
+        logger.exception("Ingredient phrase split failed; using regex fallback")
+        phrase_lists = [fallback_phrases(raw) for raw in cleaned]
     while len(phrase_lists) < len(cleaned):
-        phrase_lists.append([])
+        phrase_lists.append(fallback_phrases(cleaned[len(phrase_lists)]))
 
     phrase_cache: dict[str, list[CatalogIngredient]] = {}
     jobs: list[dict[str, Any]] = []
     for index, raw in enumerate(cleaned):
-        phrases = normalize_phrases(phrase_lists[index])
+        fallback = fallback_phrases(raw)
+        phrases = normalize_phrases(
+            phrase_lists[index], fallback[0] if fallback else ""
+        )
         groups = []
         for phrase in phrases:
             if phrase not in phrase_cache:
@@ -987,18 +1051,26 @@ def map_ingredient_lines(
         mapped_ids.append(None)
 
     unit_jobs: list[dict[str, Any]] = []
+    unit_job_indexes: list[int] = []
     resolved_ingredients: list[CatalogIngredient | None] = []
     failed: list[str] = []
 
-    for job, mapped_id in zip(jobs, mapped_ids):
+    for index, (job, mapped_id) in enumerate(zip(jobs, mapped_ids)):
         raw = str(job["raw"])
         parsed = ParsedIngredient(raw)
         allowed = _allowed_ids(job)
         ingredient = allowed.get(int(mapped_id)) if mapped_id is not None else None
         resolved_ingredients.append(ingredient)
         if ingredient is None:
+            logger.info("map line=%s raw=%r food=unmapped", job["line_index"], raw)
             failed.append(raw)
             continue
+        logger.info(
+            "map line=%s raw=%r food=%s",
+            job["line_index"],
+            raw,
+            _food_label(ingredient),
+        )
         if parsed.grams_explicit is not None:
             continue
         unit_jobs.append(
@@ -1008,6 +1080,7 @@ def map_ingredient_lines(
                 "ingredient": ingredient,
             }
         )
+        unit_job_indexes.append(index)
 
     sequence_by_line: dict[int, Optional[int]] = {}
     if unit_jobs:
