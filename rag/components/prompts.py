@@ -431,6 +431,13 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       User: "mix in a handful of kale"
       ✓ ONE {{"action": "add", ...kale...}} modification only.
       ✗ WRONG: also substituting or removing an unrelated ingredient (e.g. sugar) nobody asked to touch.
+    
+    Example — CORRECT for a partial swap (half and half):
+      User: "Use half the chicken and make up the rest with tofu."
+      ✓ MUST output TWO modifications in the array:
+      {{"action": "reduce", "old_ingredient_index": <chicken's index>}}
+      AND
+      {{"action": "add", "old_ingredient_index": null, "new_ingredient_query": "tofu"}}
 
     RULES:
     - 'old_ingredient_index': the bracketed integer from CURRENT INGREDIENTS, required for remove/
