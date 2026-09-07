@@ -1,57 +1,41 @@
 """Map free-text English ingredient lines to USDA catalog + grams.
 
-Matches foodhub_textrag dataProcessing (git 5ca90a0): lookup by aligned NER
-keys, unit_cache.json densities, then adaptive serving clamps.
+Cascade: LLM splits each line into longest→shortest phrases, ILIKE-search
+the CSV catalog (limit 5), then one batched LLM judge picks an id + USDA
+portion (or rejects and falls through to a shorter phrase).
 
-recipe_data caches used at map time:
-  manual_overrides.json  — hand aliases → USDA id (wins)
-  ner_to_id_cache.json   — TextRAG ID_MAP_FILE
-  unit_cache.json        — TextRAG REGISTRY_FILE (cup/piece/category)
-
-spaCy and the LLM density prompt are not used.
-Cache misses fall back to local Qdrant hybrid search on the ingredients collection.
-portion_cache.json is not used.
+Grams come from the chosen foodPortion (qty × grams/amount), or from an
+explicit gram/oz/lb weight on the line. ner_to_id_cache and Qdrant are
+not used. unit_cache.json is only used for culinary category clamps.
 """
 
 from __future__ import annotations
 
 import csv
 import fractions
-import itertools
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Optional
 
 from fastapi import HTTPException, status
+from pydantic import BaseModel, Field
 
 from config import DATA_ROOT, INGREDIENTS_CSV
 from rag.aisle import aisle_for_mapped_id
-from rag.ingredient_qdrant import (
-    lookup_ingredient_id,
-    lookup_ingredient_ids,
-)
-from rag.ingredient_tokens import name_covers_query
 from rag.ingredient_units import (
-    CATEGORY_DEFAULTS,
     CATEGORY_MAX_PER_SERVING,
-    DEFAULT_PROPS,
     LIQUID_CATEGORIES,
     MAX_ESTIMATED_SERVINGS,
     SOLID_GRAMS_PER_SERVING,
 )
 
-STANDARD_ABSOLUTE_WEIGHTS = {
-    "dash": 0.6,
-    "pinch": 0.3,
-    "smidgen": 0.1,
-    "drop": 0.05,
-    "stick": 113.4,
-}
+SEARCH_LIMIT = 5
+_BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
 
-# dataProcessing/nlp_utils.py UNIT_NORMALIZATION (5ca90a0)
 UNIT_NORMALIZATION = {
     r"\b(c|c\.|cups?)\b": "cup",
     r"\b(tbsp|tbsp\.|tbs|tablespoons?)\b": "tablespoon",
@@ -83,19 +67,6 @@ UNIT_NORMALIZATION = {
     r"\b(smidgen|smidgens)\b": "smidgen",
 }
 
-VOLUME_MULTIPLIERS = {
-    "cup": 1.0,
-    "tablespoon": 0.0625,
-    "teaspoon": 0.02083,
-    "quart": 4.0,
-    "pint": 2.0,
-    "fluid_ounce": 0.125,
-    "liter": 4.22675,
-    "gallon": 16.0,
-    "milliliter": 0.00422675,
-}
-
-# dataProcessing/nlp_utils.py NOISE_WORDS (5ca90a0)
 NOISE_WORDS = [
     r"of", r"and", r"with", r"your", r"favorite", r"very", r"plus", r"amount", r"about",
     r"big", r"small", r"large", r"medium", r"extra", r"additional", r"approx",
@@ -124,21 +95,6 @@ NOISE_WORDS = [
 
 NOISE_PATTERN = re.compile(r"\b(" + "|".join(NOISE_WORDS) + r")\b", flags=re.IGNORECASE)
 
-TOOL_KEYWORDS = ["mixer", "bowl", "pan", "scraper", "oven", "attachment", "skillet", "foil"]
-_TOOL_NER_PATTERN = re.compile(
-    r"\b(" + "|".join(re.escape(word) for word in TOOL_KEYWORDS) + r")\b",
-    flags=re.IGNORECASE,
-)
-
-_GARBAGE_NER = {"a", "an", "the", "hi", "no", "yes", "and", "or", "with", "for", "some", "few", "any", "favorite"}
-
-
-class IngredientLike(Protocol):
-    id: int
-    name: str
-    natural_name: str
-    unit_conversions: dict
-
 
 @dataclass
 class CatalogIngredient:
@@ -146,6 +102,7 @@ class CatalogIngredient:
     name: str
     natural_name: str
     unit_conversions: dict = field(default_factory=dict)
+    portions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -155,22 +112,35 @@ class CatalogIndex:
     rows: list[CatalogIngredient]
 
 
+class PhraseSplitLine(BaseModel):
+    line_index: int = Field(description="0-based index of the raw ingredient line.")
+    phrases: list[str] = Field(
+        description="Food-name phrases longest to shortest, no quantities or units."
+    )
+
+
+class PhraseSplitResult(BaseModel):
+    lines: list[PhraseSplitLine]
+
+
+class LineJudgePick(BaseModel):
+    line_index: int = Field(description="0-based index of the raw ingredient line.")
+    mapped_id: Optional[int] = Field(
+        default=None,
+        description="Chosen USDA id from that line's candidate lists, or null to reject all.",
+    )
+    unit: Optional[str] = Field(
+        default=None,
+        description="Exact portion.unit string of the chosen candidate, or g when the line has grams.",
+    )
+
+
+class LineJudgeResult(BaseModel):
+    lines: list[LineJudgePick]
+
+
 def recipe_data_root() -> Path:
     return Path(DATA_ROOT)
-
-
-def _parse_id_map(raw: Any) -> dict[str, int]:
-    result: dict[str, int] = {}
-    if not isinstance(raw, dict):
-        return result
-    for key, value in raw.items():
-        if value is None or value is False:
-            continue
-        try:
-            result[str(key).lower().strip()] = int(value)
-        except (TypeError, ValueError):
-            continue
-    return result
 
 
 def _load_json(name: str) -> Any:
@@ -183,17 +153,38 @@ def _load_json(name: str) -> Any:
 
 @lru_cache(maxsize=1)
 def load_unit_cache() -> dict:
-    """NER/id → cup/piece/category densities. TextRAG REGISTRY_FILE (unit_cache.json)."""
     raw = _load_json("unit_cache.json")
     return raw if isinstance(raw, dict) else {}
 
 
-@lru_cache(maxsize=1)
-def load_id_map() -> dict[str, int]:
-    """Alias → USDA id. Overrides win, then ner_to_id_cache (TextRAG ID_MAP_FILE)."""
-    cache = _parse_id_map(_load_json("ner_to_id_cache.json"))
-    cache.update(_parse_id_map(_load_json("manual_overrides.json")))
-    return cache
+def _parse_portions_cell(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    else:
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        unit = str(item.get("unit") or "").strip()
+        if not unit:
+            continue
+        try:
+            grams = float(item.get("grams"))
+            amount = float(item.get("amount") or 1.0)
+        except (TypeError, ValueError):
+            continue
+        if grams <= 0 or amount <= 0:
+            continue
+        out.append({"unit": unit, "amount": amount, "grams": grams})
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -216,7 +207,12 @@ def load_catalog_index() -> CatalogIndex:
                 continue
             name = (row.get("Name") or "").strip() or f"ingredient {fdc_id}"
             natural = (row.get("Natural Name") or "").strip() or name
-            item = CatalogIngredient(id=fdc_id, name=name, natural_name=natural)
+            item = CatalogIngredient(
+                id=fdc_id,
+                name=name,
+                natural_name=natural,
+                portions=_parse_portions_cell(row.get("portions")),
+            )
             by_id[fdc_id] = item
             rows.append(item)
             for label in (natural.lower(), name.lower()):
@@ -297,7 +293,6 @@ class ParsedIngredient:
 
 
 def clean_search_text(raw: str) -> str:
-    """NER fallback from a raw line. dataProcessing/parsing.py without spaCy lemma."""
     clean_search = str(raw).lower()
     clean_search = re.sub(r"http\S+", "", clean_search)
     clean_search = re.sub(r"www\.\S+", "", clean_search)
@@ -318,129 +313,51 @@ def clean_search_text(raw: str) -> str:
     return clean_search if clean_search.strip() else ""
 
 
-def _is_garbage_ner(ner_str: str, raw_str: str) -> bool:
-    if not ner_str or len(ner_str) <= 2:
-        return True
-    if len(ner_str.split()) > 6:
-        return True
-    if ner_str in _GARBAGE_NER:
-        return True
-    if any(char.isdigit() for char in ner_str):
-        return True
-    if any(char in ner_str for char in ["$", "=", "+", "@", "#", "(", ")", '"']):
-        return True
-    if _TOOL_NER_PATTERN.search(ner_str):
-        return True
-    if not any(word in raw_str for word in ner_str.split()):
-        return True
-    if ner_str.endswith(":"):
-        return True
-    return False
+def _is_branded(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in _BRAND_MARKERS)
 
 
-_TRAILING_CUT_WORDS = {
-    "fillet",
-    "fillets",
-    "cube",
-    "cubes",
-    "slice",
-    "slices",
-    "strip",
-    "strips",
-    "chunk",
-    "chunks",
-    "ring",
-    "rings",
-    "wedge",
-    "wedges",
-    "cutlet",
-    "cutlets",
-    "steak",
-    "steaks",
-}
+def _search_rank(query: str, row: CatalogIngredient) -> tuple[int, int, int, int, int]:
+    q = query.lower().strip()
+    natural = (row.natural_name or "").lower()
+    name = (row.name or "").lower()
+    exact = 0 if natural == q else 1
+    name_only = 0 if q in natural else 1
+    branded = 1 if (_is_branded(natural) or _is_branded(name)) and not _is_branded(q) else 0
+    return (exact, name_only, branded, len(natural), len(name))
 
 
-def cache_aligned_key(key: str) -> str:
-    """Map a raw/NER phrase onto a cache key by dropping modifiers, not the food.
-
-    `kaffir lime leaves` → `lime leaves`, `white fish fillets` → `white fish`.
-    Do not turn `chicken wing` into `chicken`.
-    """
-    id_map = load_id_map()
-    key = str(key or "").lower().strip()
-    if not key:
-        return key
-    if key in id_map:
-        return key
-    tokens = [token for token in re.split(r"[^a-z0-9]+", key) if token]
-    if not tokens:
-        return key
-
-    trimmed = list(tokens)
-    while len(trimmed) > 1 and trimmed[-1] in _TRAILING_CUT_WORDS:
-        trimmed.pop()
-        candidate = " ".join(trimmed)
-        if candidate in id_map:
-            return candidate
-
-    for start in range(len(trimmed)):
-        candidate = " ".join(trimmed[start:])
-        if candidate in id_map:
-            return candidate
-    return key
+def search_catalog_ilike(
+    catalog: CatalogIndex,
+    query: str,
+    limit: int = SEARCH_LIMIT,
+) -> list[CatalogIngredient]:
+    q = str(query or "").lower().strip()
+    if not q:
+        return []
+    hits = [
+        row
+        for row in catalog.rows
+        if q in (row.natural_name or "").lower() or q in (row.name or "").lower()
+    ]
+    hits.sort(key=lambda row: _search_rank(q, row))
+    return hits[: max(0, limit)]
 
 
-def align_ingredients(raws: list[str], ners: list[str] | None) -> list[tuple[str, str]]:
-    """Pair each raw line with a NER lookup key (dataProcessing/parsing.py)."""
-    pairs: list[tuple[str, str]] = []
-    for raw, ner in itertools.zip_longest(raws, ners or [], fillvalue=""):
-        raw_str = str(raw).lower()
-        ner_str = str(ner).strip().lower()
-        if _is_garbage_ner(ner_str, raw_str):
-            ner_str = clean_search_text(raw)
-        ner_str = cache_aligned_key(ner_str)
-        pairs.append((str(raw), ner_str))
-    return pairs
-
-
-def resolve_textrag_props(clean_key: str, ing_id: Any, registry: dict) -> dict:
-    """Density merge from dataProcessing/utils.resolve_props (5ca90a0).
-
-    Category is intentionally dropped after merging CATEGORY_DEFAULTS, so
-    assemble_recipe treated almost every line as produce_medium for servings
-    and CATEGORY_MAX_PER_SERVING clamps. Cup/piece weights still use the
-    real culinary category defaults.
-    """
-    props = registry.get(clean_key) or registry.get(str(ing_id))
-    if not props:
-        return dict(DEFAULT_PROPS)
-
-    category = props.get("category")
-    if category in CATEGORY_DEFAULTS:
-        merged = CATEGORY_DEFAULTS[category].copy()
-        merged.update({k: v for k, v in props.items() if k != "category"})
-        return merged
-    return dict(props)
-
-
-def compute_grams(parsed: ParsedIngredient, props: dict) -> float:
-    if parsed.grams_explicit is not None:
-        return float(parsed.grams_explicit)
-    if parsed.qty is None:
-        return float(props.get("unquantified") or DEFAULT_PROPS["unquantified"])
-    unit = parsed.unit
-    if unit in STANDARD_ABSOLUTE_WEIGHTS:
-        return parsed.qty * STANDARD_ABSOLUTE_WEIGHTS[unit]
-    if unit in VOLUME_MULTIPLIERS:
-        cup = float(props.get("cup") or DEFAULT_PROPS["cup"])
-        return parsed.qty * VOLUME_MULTIPLIERS[unit] * cup
-    if unit and unit in props:
-        try:
-            return parsed.qty * float(props[unit])
-        except (TypeError, ValueError):
-            pass
-    piece = float(props.get("piece") or DEFAULT_PROPS["piece"])
-    return parsed.qty * max(piece, 10.0)
+def normalize_phrases(phrases: list[str], fallback: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in phrases:
+        phrase = re.sub(r"\s+", " ", str(raw or "").lower()).strip()
+        if not phrase or phrase in seen:
+            continue
+        seen.add(phrase)
+        out.append(phrase)
+    out.sort(key=len, reverse=True)
+    if not out and fallback:
+        out = [fallback]
+    return out
 
 
 def apply_state_correction(
@@ -467,7 +384,6 @@ def apply_adaptive_clamps(
     items: list[dict[str, Any]],
     estimated_servings: Optional[int] = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Servings + per-category gram caps from dataProcessing/utils.py."""
     solid_weight = sum(
         float(item.get("total_grams") or 0)
         for item in items
@@ -495,97 +411,129 @@ def apply_adaptive_clamps(
     return mapped, servings
 
 
-def _lookup_by_id(mapped_id: int, catalog: CatalogIndex):
-    return catalog.by_id.get(mapped_id)
-
-
-def props_for_ingredient(search_key: str, ingredient: IngredientLike) -> dict:
-    """Grams table: unit_cache.json (by NER key or USDA id), else catalog conversions."""
+def category_for_mapped_id(ing_id: int) -> str:
     registry = load_unit_cache()
-    key = search_key.lower().strip()
-    if key in registry or str(ingredient.id) in registry:
-        return resolve_textrag_props(key, ingredient.id, registry)
-    conversions = ingredient.unit_conversions or {}
-    if conversions:
-        return resolve_textrag_props(key, ingredient.id, {str(ingredient.id): conversions})
-    return dict(DEFAULT_PROPS)
+    props = registry.get(str(ing_id)) or {}
+    category = props.get("category")
+    return str(category) if category else "produce_medium"
 
 
-def _normalize_match_tokens(text: str) -> list[str]:
-    tokens = re.findall(r"[a-z]+", str(text).lower())
-    out: list[str] = []
-    for token in tokens:
-        if token in {"and", "or", "the", "a", "an", "with"}:
-            continue
-        if len(token) > 3 and token.endswith("s"):
-            token = token[:-1]
-        out.append(token)
-    return out
+def find_portion(portions: list[dict[str, Any]], unit: str | None) -> dict[str, Any] | None:
+    wanted = str(unit or "").strip().lower()
+    if not wanted:
+        return None
+    aliases = {"grams": "g", "gram": "g", "tsps": "tsp", "tbsps": "tbsp", "cups": "cup"}
+    wanted = aliases.get(wanted, wanted)
+    for item in portions:
+        if str(item.get("unit") or "").strip().lower() == wanted:
+            return item
+    return None
 
 
-def _fuzzy_rank(ingredient: IngredientLike, key: str) -> tuple[int, int, int]:
-    query = _normalize_match_tokens(key)
-    query_set = set(query)
-    name = _normalize_match_tokens(ingredient.natural_name or "")
-    extra = len(set(name) - query_set)
-    missing = len(query_set - set(name))
-    length_gap = abs(len(ingredient.natural_name or "") - len(key))
-    return (missing, extra, length_gap)
+def grams_from_pick(
+    parsed: ParsedIngredient,
+    ingredient: CatalogIngredient,
+    unit: str | None,
+) -> float | None:
+    if parsed.grams_explicit is not None:
+        return float(parsed.grams_explicit)
+    portion = find_portion(ingredient.portions, unit)
+    if portion is None and str(unit or "").strip().lower() in {"g", "gram", "grams"}:
+        qty = parsed.qty if parsed.qty is not None else 1.0
+        return float(qty)
+    if portion is None:
+        return None
+    qty = parsed.qty if parsed.qty is not None else 1.0
+    amount = float(portion.get("amount") or 1.0) or 1.0
+    return qty * (float(portion["grams"]) / amount)
 
 
-def _ingredient_tokens(ingredient: IngredientLike) -> set[str]:
-    return set(_normalize_match_tokens(ingredient.natural_name)) | set(
-        _normalize_match_tokens(ingredient.name)
+def _format_portion(item: dict[str, Any]) -> str:
+    return f"{item['unit']} amount={item['amount']} grams={item['grams']}"
+
+
+def _format_candidate(row: CatalogIngredient) -> str:
+    if row.portions:
+        portion_text = "; ".join(_format_portion(p) for p in row.portions)
+    else:
+        portion_text = "none (only unit g is valid if the line has an explicit gram weight)"
+    return (
+        f"    id={row.id} natural_name={row.natural_name!r} "
+        f"name={row.name!r} portions=[{portion_text}]"
     )
 
 
-def _exact_from_catalog(catalog: CatalogIndex, key: str) -> CatalogIngredient | None:
-    hits = catalog.by_lower.get(key) or []
-    if not hits:
-        return None
-    return min(hits, key=lambda row: len(row.natural_name or ""))
+def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
+    blocks: list[str] = []
+    for job in jobs:
+        lines = [f"LINE {job['line_index']}: {job['raw']!r}"]
+        for group in job["phrases"]:
+            phrase = group["phrase"]
+            candidates: list[CatalogIngredient] = group["candidates"]
+            if not candidates:
+                lines.append(f"  phrase {phrase!r}: no matches (skip)")
+                continue
+            lines.append(f"  phrase {phrase!r}:")
+            lines.extend(_format_candidate(row) for row in candidates)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
-def _fuzzy_from_catalog(catalog: CatalogIndex, key: str) -> CatalogIngredient | None:
-    tokens = _normalize_match_tokens(key)
-    if not tokens:
-        return None
-    candidates = [
-        row
-        for row in catalog.rows
-        if all(token in _ingredient_tokens(row) for token in tokens)
-    ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda row: _fuzzy_rank(row, key))
+def fallback_phrases(raw: str) -> list[str]:
+    cleaned = clean_search_text(raw)
+    return [cleaned] if cleaned else []
 
 
-def match_ingredient(
-    search_key: str,
-    catalog: CatalogIndex,
-) -> IngredientLike | None:
-    key = search_key.lower().strip()
-    if not key:
-        return None
+def llm_split_phrases(lines: list[str]) -> list[list[str]]:
+    from rag.components.models import small_llm
+    from rag.components.prompts import ingredient_phrase_split_prompt
 
-    cached_id = load_id_map().get(key)
-    if cached_id:
-        row = _lookup_by_id(cached_id, catalog)
-        if row is not None:
-            return row
+    numbered = "\n".join(f"{index}: {line}" for index, line in enumerate(lines))
+    chain = ingredient_phrase_split_prompt | small_llm.with_structured_output(
+        PhraseSplitResult, method="json_schema", strict=True
+    )
+    result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
+    by_index = {item.line_index: item.phrases for item in result.lines}
+    out: list[list[str]] = []
+    for index, raw in enumerate(lines):
+        out.append(normalize_phrases(by_index.get(index) or [], fallback_phrases(raw)[0] if fallback_phrases(raw) else ""))
+    return out
 
-    qdrant_id = lookup_ingredient_id(key)
-    if qdrant_id:
-        row = _lookup_by_id(qdrant_id, catalog)
-        if row is not None and name_covers_query(
-            key, row.name, row.natural_name or ""
-        ):
-            return row
 
-    exact = _exact_from_catalog(catalog, key)
-    if exact is not None:
-        return exact
-    return _fuzzy_from_catalog(catalog, key)
+def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[tuple[Optional[int], Optional[str]]]:
+    from rag.components.models import small_llm
+    from rag.components.prompts import ingredient_cascade_judge_prompt
+
+    chain = ingredient_cascade_judge_prompt | small_llm.with_structured_output(
+        LineJudgeResult, method="json_schema", strict=True
+    )
+    result: LineJudgeResult = chain.invoke(
+        {"candidate_body": format_judge_prompt_body(jobs)}
+    )
+    by_index = {item.line_index: item for item in result.lines}
+    picks: list[tuple[Optional[int], Optional[str]]] = []
+    for job in jobs:
+        item = by_index.get(job["line_index"])
+        if item is None:
+            picks.append((None, None))
+            continue
+        picks.append((item.mapped_id, item.unit))
+    return picks
+
+
+def _allowed_ids(job: dict[str, Any]) -> dict[int, CatalogIngredient]:
+    found: dict[int, CatalogIngredient] = {}
+    for group in job["phrases"]:
+        for row in group["candidates"]:
+            found[row.id] = row
+    return found
+
+
+def _chosen_phrase(job: dict[str, Any], mapped_id: int) -> str:
+    for group in job["phrases"]:
+        if any(row.id == mapped_id for row in group["candidates"]):
+            return str(group["phrase"])
+    return ""
 
 
 def map_ingredient_lines(
@@ -594,7 +542,12 @@ def map_ingredient_lines(
     ner: Optional[list[str]] = None,
     catalog: Optional[CatalogIndex] = None,
     require_all: bool = True,
+    split_fn: Optional[Callable[[list[str]], list[list[str]]]] = None,
+    judge_fn: Optional[
+        Callable[[list[dict[str, Any]]], list[tuple[Optional[int], Optional[str]]]]
+    ] = None,
 ) -> tuple[list[str], list[str], list[dict[str, Any]], int]:
+    del ner  # kept for callers; cascade does not use dataset NER as an id source
     cleaned = [str(line).strip() for line in lines if str(line).strip()]
     if not cleaned:
         raise HTTPException(
@@ -605,32 +558,53 @@ def map_ingredient_lines(
     if catalog is None:
         catalog = load_catalog_index()
 
-    aligned = align_ingredients(cleaned, ner)
-    missing = [
-        key
-        for _raw, key in aligned
-        if key and key not in load_id_map()
-    ]
-    if missing:
-        lookup_ingredient_ids(missing)
+    splitter = split_fn or llm_split_phrases
+    judge = judge_fn or llm_judge_lines
+
+    try:
+        phrase_lists = splitter(cleaned)
+    except Exception:
+        phrase_lists = [fallback_phrases(raw) for raw in cleaned]
+    while len(phrase_lists) < len(cleaned):
+        phrase_lists.append(fallback_phrases(cleaned[len(phrase_lists)]))
+
+    phrase_cache: dict[str, list[CatalogIngredient]] = {}
+    jobs: list[dict[str, Any]] = []
+    for index, raw in enumerate(cleaned):
+        phrases = normalize_phrases(phrase_lists[index], fallback_phrases(raw)[0] if fallback_phrases(raw) else "")
+        groups = []
+        for phrase in phrases:
+            if phrase not in phrase_cache:
+                phrase_cache[phrase] = search_catalog_ilike(catalog, phrase)
+            groups.append({"phrase": phrase, "candidates": phrase_cache[phrase]})
+        jobs.append({"line_index": index, "raw": raw, "phrases": groups})
+
+    try:
+        picks = judge(jobs)
+    except Exception:
+        picks = [(None, None) for _ in jobs]
+    while len(picks) < len(jobs):
+        picks.append((None, None))
 
     failed: list[str] = []
     ner_out: list[str] = []
     pending: list[dict[str, Any]] = []
 
-    for raw, search_key in aligned:
+    for job, (mapped_id, unit) in zip(jobs, picks):
+        raw = str(job["raw"])
         parsed = ParsedIngredient(raw)
-        ingredient = match_ingredient(search_key, catalog)
+        allowed = _allowed_ids(job)
+        ingredient = allowed.get(int(mapped_id)) if mapped_id is not None else None
         if ingredient is None:
             failed.append(raw)
             continue
-
-        props = props_for_ingredient(search_key, ingredient)
-        grams = compute_grams(parsed, props)
-        # TextRAG assemble_recipe: category after resolve_props drop → produce_medium.
-        category = str(props.get("category") or "produce_medium")
+        grams = grams_from_pick(parsed, ingredient, unit)
+        if grams is None:
+            failed.append(raw)
+            continue
+        category = category_for_mapped_id(ingredient.id)
         grams = apply_state_correction(parsed, ingredient.name, grams, category)
-        ner_out.append(search_key)
+        ner_out.append(_chosen_phrase(job, ingredient.id) or ingredient.natural_name)
         pending.append(
             {
                 "mapped_id": ingredient.id,

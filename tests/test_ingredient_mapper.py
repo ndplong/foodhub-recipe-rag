@@ -1,65 +1,159 @@
-"""Mapper should reproduce TextRAG recipes.csv (NER key + clamps)."""
+"""Cascade mapper: LLM phrases, ILIKE top-5, judge id+portion (or reject)."""
 
 from __future__ import annotations
 
-import csv
-import json
+from fastapi import HTTPException
 
 from rag.ingredient_mapper import (
-    align_ingredients,
+    CatalogIndex,
+    CatalogIngredient,
     apply_adaptive_clamps,
-    load_catalog_index,
-    load_id_map,
     map_ingredient_lines,
-    recipe_data_root,
+    search_catalog_ilike,
 )
 
-RECIPE_7401_LINES = [
-    "1 cup chicken stock or 1 cup fish stock",
-    "2 cups coconut milk",
-    "1 tablespoon fish sauce",
-    "1 tablespoon sugar",
-    "4 kaffir lime leaves",
-    "1 stalk lemongrass",
-    "1 small red chile",
-    "4 white fish fillets",
-    "1 tablespoon lime juice",
-]
+WING = CatalogIngredient(
+    id=172390,
+    name="Chicken, broilers or fryers, wing, meat and skin, raw",
+    natural_name="raw chicken wings",
+    portions=[
+        {"unit": "package", "amount": 1.0, "grams": 1150.0},
+        {"unit": "oz", "amount": 4.0, "grams": 113.0},
+        {"unit": "piece", "amount": 1.0, "grams": 107.0},
+    ],
+)
 
-RECIPE_7401_NER = [
-    "chicken",
-    "coconut milk",
-    "fish sauce",
-    "sugar",
-    "lime leaves",
-    "stalk lemongrass",
-    "red chile",
-    "white fish",
-    "lime juice",
-]
+RICE = CatalogIngredient(
+    id=900001,
+    name="Rice, white, long-grain, regular, raw",
+    natural_name="white rice",
+    portions=[{"unit": "cup", "amount": 1.0, "grams": 185.0}],
+)
 
 
-def _csv_recipe(recipe_id: str) -> dict:
-    path = recipe_data_root() / "recipes.csv"
-    csv.field_size_limit(10**7)
-    with path.open(encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if str(row.get("id")) == recipe_id:
-                return row
-    raise AssertionError(f"recipe {recipe_id} not in recipes.csv")
+def _chicken_rows() -> list[CatalogIngredient]:
+    rows = [WING]
+    for index in range(5):
+        rows.append(
+            CatalogIngredient(
+                id=200 + index,
+                name=f"Chicken, broilers or fryers, meat only, variant {index}",
+                natural_name="chicken" if index == 0 else f"chicken meat {index}",
+                portions=[{"unit": "piece", "amount": 1.0, "grams": 90.0 + index}],
+            )
+        )
+    return rows
 
 
-def test_align_keeps_dataset_ner_for_chicken_stock():
-    pairs = align_ingredients(RECIPE_7401_LINES, RECIPE_7401_NER)
-    assert [ner for _, ner in pairs] == RECIPE_7401_NER
-    assert pairs[0][1] == "chicken"
+def _catalog(rows: list[CatalogIngredient]) -> CatalogIndex:
+    by_id = {row.id: row for row in rows}
+    by_lower: dict[str, list[CatalogIngredient]] = {}
+    for row in rows:
+        for label in (row.natural_name.lower(), row.name.lower()):
+            by_lower.setdefault(label, []).append(row)
+    return CatalogIndex(by_id=by_id, by_lower=by_lower, rows=rows)
 
 
-def test_align_falls_back_to_cleaned_raw_without_ner():
-    pairs = align_ingredients(RECIPE_7401_LINES, [])
-    assert pairs[0][1] == "chicken stock"
-    assert pairs[4][1] == "lime leaves"
-    assert pairs[7][1] == "white fish"
+def test_ilike_skips_fried_phrase_and_finds_chicken_wing():
+    catalog = _catalog(_chicken_rows())
+    assert search_catalog_ilike(catalog, "fried chicken wing") == []
+    wing_hits = search_catalog_ilike(catalog, "chicken wing")
+    assert [row.id for row in wing_hits] == [WING.id]
+    chicken_hits = search_catalog_ilike(catalog, "chicken")
+    assert len(chicken_hits) == 5
+    assert chicken_hits[0].natural_name == "chicken"
+
+
+def test_fried_chicken_wing_accepts_piece_portion():
+    catalog = _catalog(_chicken_rows())
+
+    def split_fn(lines):
+        assert lines == ["1 fried chicken wing"]
+        return [["fried chicken wing", "chicken wing", "chicken"]]
+
+    def judge_fn(jobs):
+        phrases = [group["phrase"] for group in jobs[0]["phrases"]]
+        assert phrases == ["fried chicken wing", "chicken wing", "chicken"]
+        assert jobs[0]["phrases"][0]["candidates"] == []
+        assert [row.id for row in jobs[0]["phrases"][1]["candidates"]] == [WING.id]
+        return [(WING.id, "piece")]
+
+    _lines, ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 fried chicken wing"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        estimated_servings=1,
+    )
+    assert ner == ["chicken wing"]
+    assert mapped[0]["mapped_id"] == WING.id
+    assert mapped[0]["total_grams"] == 107.0
+    assert mapped[0]["grams_per_serving"] == 107.0
+
+
+def test_reject_wing_falls_through_to_chicken():
+    catalog = _catalog(_chicken_rows())
+
+    def split_fn(_lines):
+        return [["fried chicken wing", "chicken wing", "chicken"]]
+
+    def judge_fn(jobs):
+        chicken_ids = {row.id for row in jobs[0]["phrases"][2]["candidates"]}
+        assert 200 in chicken_ids
+        return [(200, "piece")]
+
+    _lines, ner, mapped, _servings = map_ingredient_lines(
+        lines=["1 fried chicken wing"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == 200
+    assert mapped[0]["total_grams"] == 90.0
+    assert ner == ["chicken"]
+
+
+def test_explicit_grams_ignore_portion_weight():
+    catalog = _catalog([RICE])
+
+    def split_fn(_lines):
+        return [["rice"]]
+
+    def judge_fn(_jobs):
+        return [(RICE.id, "cup")]
+
+    _lines, _ner, mapped, _servings = map_ingredient_lines(
+        lines=["250 gram rice"],
+        catalog=catalog,
+        split_fn=split_fn,
+        judge_fn=judge_fn,
+        estimated_servings=1,
+    )
+    assert mapped[0]["mapped_id"] == RICE.id
+    assert mapped[0]["total_grams"] == 250.0
+
+
+def test_judge_reject_raises_when_require_all():
+    catalog = _catalog(_chicken_rows())
+
+    def split_fn(_lines):
+        return [["fried chicken wing", "chicken wing", "chicken"]]
+
+    def judge_fn(_jobs):
+        return [(None, None)]
+
+    try:
+        map_ingredient_lines(
+            lines=["1 frying pan"],
+            catalog=catalog,
+            split_fn=split_fn,
+            judge_fn=judge_fn,
+        )
+    except HTTPException as exc:
+        assert exc.status_code == 400
+        return
+    raise AssertionError("unmapped line should 400")
 
 
 def test_textrag_category_drop_counts_liquids_as_solid():
@@ -72,105 +166,3 @@ def test_textrag_category_drop_counts_liquids_as_solid():
     assert servings == 2
     assert mapped[0]["total_grams"] == 240.0
     assert mapped[0]["grams_per_serving"] == 120.0
-
-
-def test_recipe_7401_matches_csv():
-    row = _csv_recipe("7401")
-    expected = json.loads(row["mapped_ingredients"])
-    catalog = load_catalog_index()
-    id_map = load_id_map()
-    for key in RECIPE_7401_NER:
-        assert key in id_map, f"missing cache entry for {key!r}"
-
-    _lines, ner, mapped, servings = map_ingredient_lines(
-        lines=RECIPE_7401_LINES,
-        ner=RECIPE_7401_NER,
-        catalog=catalog,
-    )
-
-    assert ner == RECIPE_7401_NER
-    assert servings == int(row["estimated_servings"])
-    assert [item["mapped_id"] for item in mapped] == [item["mapped_id"] for item in expected]
-    assert [item["mapped_name"] for item in mapped] == [item["mapped_name"] for item in expected]
-    assert [item["total_grams"] for item in mapped] == [item["total_grams"] for item in expected]
-    assert [item["grams_per_serving"] for item in mapped] == [
-        item["grams_per_serving"] for item in expected
-    ]
-
-
-def test_recipe_7401_without_ner_sends_cache_keys():
-    catalog = load_catalog_index()
-    _lines, ner, mapped, _servings = map_ingredient_lines(
-        lines=RECIPE_7401_LINES,
-        catalog=catalog,
-    )
-    assert ner[4] == "lime leaves"
-    assert ner[7] == "white fish"
-    assert mapped[4]["mapped_id"] == 168155
-    assert mapped[7]["mapped_id"] == 173711
-
-
-def test_smoked_paprika_aligns_to_paprika_cache():
-    catalog = load_catalog_index()
-    paprika_id = load_id_map()["paprika"]
-    _lines, ner, mapped, _servings = map_ingredient_lines(
-        lines=["1 tablespoon smoked paprika"],
-        ner=["smoked paprika"],
-        catalog=catalog,
-    )
-    assert ner[0] == "paprika"
-    assert mapped[0]["mapped_id"] == paprika_id
-
-
-def test_qdrant_miss_skips_fuzzy(monkeypatch):
-    from fastapi import HTTPException
-
-    catalog = load_catalog_index()
-    assert "roasting pan" not in load_id_map()
-
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_ids",
-        lambda queries: {},
-    )
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_id",
-        lambda query: None,
-    )
-
-    try:
-        map_ingredient_lines(
-            lines=["1 roasting pan"],
-            ner=["roasting pan"],
-            catalog=catalog,
-        )
-    except HTTPException as exc:
-        assert exc.status_code == 400
-        return
-    raise AssertionError("roasting pan should not map to a food")
-
-
-def test_qdrant_frog_legs_is_rejected_for_chicken_wing(monkeypatch):
-    catalog = load_catalog_index()
-    frog = catalog.by_id[168148]
-    assert "frog" in frog.name.lower()
-    assert "chicken wing" not in load_id_map()
-
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_ids",
-        lambda queries: {str(q).lower(): frog.id for q in queries},
-    )
-    monkeypatch.setattr(
-        "rag.ingredient_mapper.lookup_ingredient_id",
-        lambda query: frog.id,
-    )
-
-    _lines, ner, mapped, _servings = map_ingredient_lines(
-        lines=["1 chicken wing", "250 gram rice"],
-        catalog=catalog,
-    )
-    assert ner[0] == "chicken wing"
-    assert mapped[0]["mapped_id"] != frog.id
-    assert "wing" in mapped[0]["mapped_name"].lower()
-    assert "chicken" in mapped[0]["mapped_name"].lower()
-    assert mapped[1]["mapped_id"] == 168875
-    assert mapped[1]["total_grams"] == 250.0
