@@ -7,7 +7,10 @@ from fastapi import HTTPException
 from rag.ingredient_mapper import (
     CatalogIndex,
     CatalogIngredient,
+    ParsedIngredient,
     apply_adaptive_clamps,
+    format_unit_prompt_body,
+    heuristic_pick_portion,
     heuristic_unit_lines,
     map_ingredient_lines,
     search_catalog_ilike,
@@ -336,3 +339,52 @@ def test_textrag_category_drop_counts_liquids_as_solid():
     assert servings == 2
     assert mapped[0]["total_grams"] == 240.0
     assert mapped[0]["grams_per_serving"] == 120.0
+
+
+def test_unit_prompt_body_shows_implied_grams_for_line_qty():
+    skin = CatalogIngredient(
+        id=172855,
+        name="Chicken, skin (drumsticks and thighs), raw",
+        natural_name="chicken skin",
+        portions=[
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 453.6, "modifier": "lb"},
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 146.0, "modifier": "drumstick"},
+        ],
+    )
+    body = format_unit_prompt_body(
+        [{"line_index": 0, "raw": "1 chicken drumstick", "ingredient": skin}]
+    )
+    assert "parsed: qty=1.0 unit=none no explicit weight (count or volume)" in body
+    assert "modifier='lb' implied_grams=453.6" in body
+    assert "modifier='drumstick' implied_grams=146.0" in body
+
+
+def test_heuristic_count_skips_lb_and_prefers_named_cut():
+    parsed = ParsedIngredient("1 chicken drumstick")
+    picked = heuristic_pick_portion(
+        parsed,
+        [
+            {"sequence_number": 1, "amount": 1.0, "gram_weight": 453.6, "modifier": "lb"},
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 28.35, "modifier": "oz"},
+            {"sequence_number": 3, "amount": 1.0, "gram_weight": 146.0, "modifier": "drumstick with skin"},
+        ],
+    )
+    assert picked is not None
+    assert picked["modifier"] == "drumstick with skin"
+    assert picked["gram_weight"] == 146.0
+
+
+def test_heuristic_count_picks_piece_closest_to_typical_grams():
+    parsed = ParsedIngredient("1 chicken wing")
+    picked = heuristic_pick_portion(
+        parsed,
+        [
+            {"sequence_number": 1, "amount": 4.0, "gram_weight": 113.0, "modifier": "oz"},
+            {"sequence_number": 2, "amount": 1.0, "gram_weight": 107.0, "modifier": "piece"},
+            {"sequence_number": 3, "amount": 1.0, "gram_weight": 1150.0, "modifier": "package"},
+        ],
+        typical_grams=100.0,
+    )
+    assert picked is not None
+    assert picked["modifier"] == "piece"
+    assert picked["gram_weight"] == 107.0

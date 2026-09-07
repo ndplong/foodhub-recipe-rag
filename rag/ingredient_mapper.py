@@ -26,7 +26,9 @@ from pydantic import BaseModel, Field
 from config import DATA_ROOT, INGREDIENTS_CSV
 from rag.aisle import aisle_for_mapped_id
 from rag.ingredient_units import (
+    CATEGORY_DEFAULTS,
     CATEGORY_MAX_PER_SERVING,
+    DEFAULT_PROPS,
     LIQUID_CATEGORIES,
     MAX_ESTIMATED_SERVINGS,
     SOLID_GRAMS_PER_SERVING,
@@ -571,8 +573,30 @@ def grams_from_portion(
     return grams, float(qty), portion_label(portion)
 
 
+def _line_qty(parsed: ParsedIngredient) -> float:
+    return float(parsed.qty) if parsed.qty is not None else 1.0
+
+
+def _implied_grams(parsed: ParsedIngredient, portion: dict[str, Any]) -> float:
+    amount = float(portion.get("amount") or 1.0) or 1.0
+    return _line_qty(parsed) * (portion_grams(portion) / amount)
+
+
+def _typical_piece_grams(parsed: ParsedIngredient, category: str | None = None) -> float:
+    defaults = CATEGORY_DEFAULTS.get(str(category or ""), DEFAULT_PROPS)
+    piece = defaults.get("piece", DEFAULT_PROPS["piece"])
+    return float(piece) * _line_qty(parsed)
+
+
+def _portion_name_overlap(parsed: ParsedIngredient, portion: dict[str, Any]) -> int:
+    line_tokens = _tokens(clean_search_text(parsed.raw))
+    return len(line_tokens & _tokens(portion_label(portion)))
+
+
 def heuristic_pick_portion(
-    parsed: ParsedIngredient, portions: list[dict[str, Any]]
+    parsed: ParsedIngredient,
+    portions: list[dict[str, Any]],
+    typical_grams: float | None = None,
 ) -> dict[str, Any] | None:
     if parsed.grams_explicit is not None or not portions:
         return None
@@ -580,21 +604,30 @@ def heuristic_pick_portion(
         hit = find_portion(portions, parsed.unit)
         if hit is not None:
             return hit
-    ranked = sorted(portions, key=lambda item: int(item.get("sequence_number") or 0))
-    skip = {"oz", "ounce", "g", "gram", "grams", "package"}
-    for item in ranked:
-        if portion_label(item).lower() in skip:
-            continue
-        return item
-    return ranked[0]
+    target = (
+        float(typical_grams)
+        if typical_grams is not None
+        else _typical_piece_grams(parsed)
+    )
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, float, int]:
+        implied = _implied_grams(parsed, item)
+        seq = int(item.get("sequence_number") or 0)
+        return (-_portion_name_overlap(parsed, item), abs(implied - target), seq)
+
+    return min(portions, key=sort_key)
 
 
-def _format_portion(item: dict[str, Any]) -> str:
+def _format_portion(item: dict[str, Any], *, qty: float) -> str:
+    amount = float(item.get("amount") or 1.0) or 1.0
+    gram_weight = portion_grams(item)
+    implied = qty * (gram_weight / amount)
     return (
         f"sequence_number={item.get('sequence_number')} "
         f"amount={item.get('amount')} "
-        f"gram_weight={item.get('gram_weight', item.get('grams'))} "
-        f"modifier={portion_label(item)!r}"
+        f"gram_weight={gram_weight} "
+        f"modifier={portion_label(item)!r} "
+        f"implied_grams={round(implied, 1)}"
     )
 
 
@@ -622,13 +655,23 @@ def format_unit_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
         ingredient: CatalogIngredient = job["ingredient"]
+        parsed = ParsedIngredient(str(job["raw"]))
+        qty = _line_qty(parsed)
+        unit_note = parsed.unit or "none"
+        if parsed.grams_explicit is not None:
+            weight_note = f"explicit_grams={parsed.grams_explicit}"
+        else:
+            weight_note = "no explicit weight (count or volume)"
         lines = [
             f"LINE {job['line_index']}: {job['raw']!r}",
+            f"  parsed: qty={qty} unit={unit_note} {weight_note}",
             f"  id={ingredient.id} name={ingredient.name!r}",
-            "  portions:",
+            "  portions (implied_grams = qty * gram_weight / amount for THIS line):",
         ]
         if ingredient.portions:
-            lines.extend(f"    {_format_portion(item)}" for item in ingredient.portions)
+            lines.extend(
+                f"    {_format_portion(item, qty=qty)}" for item in ingredient.portions
+            )
         else:
             lines.append("    none")
         blocks.append("\n".join(lines))
@@ -705,7 +748,10 @@ def heuristic_unit_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     for job in jobs:
         parsed = ParsedIngredient(str(job["raw"]))
         ingredient: CatalogIngredient = job["ingredient"]
-        portion = heuristic_pick_portion(parsed, ingredient.portions)
+        typical = _typical_piece_grams(parsed, category_for_mapped_id(ingredient.id))
+        portion = heuristic_pick_portion(
+            parsed, ingredient.portions, typical_grams=typical
+        )
         if portion is None:
             picks.append(None)
             continue
