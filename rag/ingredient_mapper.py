@@ -636,6 +636,10 @@ def _food_labels(rows: list[CatalogIngredient]) -> str:
     return "; ".join(_food_label(row) for row in rows)
 
 
+def _format_candidate(row: CatalogIngredient) -> str:
+    return f"    id={row.id} natural_name={row.natural_name!r} name={row.name!r}"
+
+
 def format_judge_prompt_body(jobs: list[dict[str, Any]]) -> str:
     blocks: list[str] = []
     for job in jobs:
