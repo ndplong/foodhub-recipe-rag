@@ -430,6 +430,8 @@ def apply_adaptive_clamps(
             {
                 "mapped_id": item["mapped_id"],
                 "mapped_name": item["mapped_name"],
+                "quantity": item.get("quantity"),
+                "unit": item.get("unit") or "",
                 "total_grams": round(grams, 2),
                 "grams_per_serving": round(grams / servings, 2),
                 "aisle": aisle_for_mapped_id(item.get("mapped_id")),
@@ -461,22 +463,24 @@ def grams_from_pick(
     parsed: ParsedIngredient,
     ingredient: CatalogIngredient,
     unit: str | None,
-) -> float | None:
+) -> tuple[float, float, str] | None:
+    """Return (grams, quantity, unit) used for this line, or None if unresolvable."""
+    qty = parsed.qty if parsed.qty is not None else 1.0
     if parsed.grams_explicit is not None:
-        return float(parsed.grams_explicit)
+        grams = float(parsed.grams_explicit)
+        return grams, grams, "g"
     portion = find_portion(ingredient.portions, unit)
     if portion is None and parsed.unit:
         portion = find_portion(ingredient.portions, parsed.unit)
     if portion is None and str(unit or "").strip().lower() in {"g", "gram", "grams"}:
-        qty = parsed.qty if parsed.qty is not None else 1.0
-        return float(qty)
+        return float(qty), float(qty), "g"
     if portion is None and ingredient.portions:
         portion = ingredient.portions[0]
     if portion is None:
         return None
-    qty = parsed.qty if parsed.qty is not None else 1.0
     amount = float(portion.get("amount") or 1.0) or 1.0
-    return qty * (float(portion["grams"]) / amount)
+    grams = qty * (float(portion["grams"]) / amount)
+    return grams, float(qty), str(portion["unit"])
 
 
 def _format_portion(item: dict[str, Any]) -> str:
@@ -678,10 +682,11 @@ def map_ingredient_lines(
         if ingredient is None:
             failed.append(raw)
             continue
-        grams = grams_from_pick(parsed, ingredient, unit)
-        if grams is None:
+        resolved = grams_from_pick(parsed, ingredient, unit)
+        if resolved is None:
             failed.append(raw)
             continue
+        grams, quantity, stored_unit = resolved
         category = category_for_mapped_id(ingredient.id)
         grams = apply_state_correction(parsed, ingredient.name, grams, category)
         ner_out.append(_chosen_phrase(job, ingredient.id) or ingredient.natural_name)
@@ -689,6 +694,8 @@ def map_ingredient_lines(
             {
                 "mapped_id": ingredient.id,
                 "mapped_name": ingredient.name,
+                "quantity": round(quantity, 4),
+                "unit": stored_unit,
                 "total_grams": grams,
                 "category": category,
             }

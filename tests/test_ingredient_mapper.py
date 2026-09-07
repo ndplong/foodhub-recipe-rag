@@ -89,6 +89,8 @@ def test_fried_chicken_wing_accepts_piece_portion():
     assert mapped[0]["mapped_id"] == WING.id
     assert mapped[0]["total_grams"] == 107.0
     assert mapped[0]["grams_per_serving"] == 107.0
+    assert mapped[0]["quantity"] == 1.0
+    assert mapped[0]["unit"] == "piece"
 
 
 def test_reject_wing_falls_through_to_chicken():
@@ -132,6 +134,8 @@ def test_explicit_grams_ignore_portion_weight():
     )
     assert mapped[0]["mapped_id"] == RICE.id
     assert mapped[0]["total_grams"] == 250.0
+    assert mapped[0]["quantity"] == 250.0
+    assert mapped[0]["unit"] == "g"
 
 
 def test_judge_reject_raises_when_require_all():

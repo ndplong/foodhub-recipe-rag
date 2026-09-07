@@ -159,6 +159,8 @@ def _to_recipe_item(hit: dict[str, Any]) -> dict[str, Any]:
             {
                 "mapped_id": int(mapped_id),
                 "mapped_name": str(item.get("mapped_name") or ""),
+                "quantity": item.get("quantity"),
+                "unit": str(item.get("unit") or ""),
                 "total_grams": float(item.get("total_grams") or 0),
                 "grams_per_serving": float(item.get("grams_per_serving") or 0),
                 "aisle": item.get("aisle") or None,
