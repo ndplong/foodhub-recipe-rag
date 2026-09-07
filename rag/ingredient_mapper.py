@@ -44,14 +44,6 @@ if not any(isinstance(handler, logging.StreamHandler) for handler in logger.hand
     logger.addHandler(_stream)
 
 SEARCH_LIMIT = 10
-TOURNAMENT_WIDTH = 10
-_BRAND_MARKERS = ("kfc", "popeyes", "cracker barrel", "mcdonald")
-_SEARCH_STOP = {"and", "or", "the", "a", "an", "with", "of", "for", "in", "to"}
-_TOKEN_ALIASES = {
-    "chile": ("chile", "chili", "chilli"),
-    "chili": ("chile", "chili", "chilli"),
-    "chilli": ("chile", "chili", "chilli"),
-}
 _CSV_META_COLUMNS = {
     "id",
     "name",
@@ -394,11 +386,6 @@ def clean_search_text(raw: str) -> str:
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def _is_branded(text: str) -> bool:
-    lowered = str(text or "").lower()
-    return any(marker in lowered for marker in _BRAND_MARKERS)
-
-
 def _tokens(text: str) -> set[str]:
     return set(_TOKEN_RE.findall(str(text or "").lower()))
 
@@ -415,7 +402,7 @@ def _query_tokens(query: str) -> list[str]:
     tokens: list[str] = []
     seen: set[str] = set()
     for token in _TOKEN_RE.findall(str(query or "").lower()):
-        if token in _SEARCH_STOP or len(token) < 2 or token in seen:
+        if not token or token in seen:
             continue
         seen.add(token)
         tokens.append(token)
@@ -423,14 +410,10 @@ def _query_tokens(query: str) -> list[str]:
 
 
 def _token_hit(token: str, hay_tokens: set[str], hay_text: str) -> bool:
-    variants = _TOKEN_ALIASES.get(token, (token,))
-    for variant in variants:
-        stems = _stems(variant)
-        if any(_stems(item) & stems for item in hay_tokens):
-            return True
-        if variant in hay_text:
-            return True
-    return False
+    stems = _stems(token)
+    if any(_stems(item) & stems for item in hay_tokens):
+        return True
+    return token in hay_text
 
 
 def _row_search_score(query: str, row: CatalogIngredient) -> float:
@@ -483,14 +466,6 @@ def search_catalog_ilike(
         score = _row_search_score(q, row)
         if score > 0:
             scored.append((score, row))
-    if scored and not _is_branded(q):
-        generic = [
-            item
-            for item in scored
-            if not _is_branded(item[1].natural_name) and not _is_branded(item[1].name)
-        ]
-        if generic:
-            scored = generic
     scored.sort(key=lambda item: (-item[0], item[1].id))
     kept = [row for _score, row in scored[: max(0, limit)]]
     logger.info(
@@ -754,6 +729,39 @@ def fallback_phrases(raw: str) -> list[str]:
     return [cleaned] if cleaned else []
 
 
+def _phrase_fits_line(phrases: list[str], raw: str) -> bool:
+    line_tokens = set(_query_tokens(re.sub(r"\d+", " ", str(raw or ""))))
+    phrase_tokens: set[str] = set()
+    for phrase in phrases:
+        phrase_tokens |= set(_query_tokens(phrase))
+    return bool(line_tokens and phrase_tokens and (line_tokens & phrase_tokens))
+
+
+def _assign_split_phrases(result: PhraseSplitResult, lines: list[str]) -> list[list[str]]:
+    n = len(lines)
+    by_index: dict[int, list[str]] = {}
+    leftover: list[list[str]] = []
+    for item in result.lines:
+        phrases = [str(p) for p in (item.phrases or [])]
+        idx = int(item.line_index)
+        if 0 <= idx < n and idx not in by_index:
+            by_index[idx] = phrases
+        else:
+            leftover.append(phrases)
+    out: list[list[str]] = []
+    leftover_i = 0
+    for index in range(n):
+        if index in by_index:
+            out.append(by_index[index])
+            continue
+        if leftover_i < len(leftover):
+            out.append(leftover[leftover_i])
+            leftover_i += 1
+            continue
+        out.append([])
+    return out
+
+
 def llm_split_phrases(lines: list[str]) -> list[list[str]]:
     from rag.components.models import mapping_llm
     from rag.components.prompts import ingredient_phrase_split_prompt
@@ -763,11 +771,19 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
         PhraseSplitResult, method="json_schema", strict=True
     )
     result: PhraseSplitResult = chain.invoke({"numbered_lines": numbered})
-    by_index = {item.line_index: item.phrases for item in result.lines}
+    assigned = _assign_split_phrases(result, lines)
     out: list[list[str]] = []
     for index, raw in enumerate(lines):
-        llm_phrases = [str(p) for p in (by_index.get(index) or [])]
+        llm_phrases = assigned[index] if index < len(assigned) else []
         fallback = fallback_phrases(raw)
+        if llm_phrases and not _phrase_fits_line(llm_phrases, raw):
+            logger.info(
+                "split line=%s raw=%r discarded_mismatched_llm=%s",
+                index,
+                raw,
+                llm_phrases,
+            )
+            llm_phrases = []
         used = normalize_phrases(llm_phrases, fallback[0] if fallback else "")
         source = "llm" if normalize_phrases(llm_phrases, "") else "fallback"
         logger.info(
@@ -784,7 +800,7 @@ def llm_split_phrases(lines: list[str]) -> list[list[str]]:
 
 
 def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
-    """Longest phrase with hits: first non-branded candidate."""
+    """Longest phrase with hits: first catalog candidate."""
     picks: list[Optional[int]] = []
     for job in jobs:
         chosen: CatalogIngredient | None = None
@@ -792,34 +808,10 @@ def heuristic_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
             candidates: list[CatalogIngredient] = group["candidates"]
             if not candidates:
                 continue
-            chosen = next(
-                (
-                    row
-                    for row in candidates
-                    if not _is_branded(row.natural_name) and not _is_branded(row.name)
-                ),
-                candidates[0],
-            )
+            chosen = candidates[0]
             break
         picks.append(None if chosen is None else chosen.id)
     return picks
-
-
-def _candidate_chunks(
-    candidates: list[CatalogIngredient], width: int = TOURNAMENT_WIDTH
-) -> list[list[CatalogIngredient]]:
-    width = max(1, int(width))
-    return [candidates[index : index + width] for index in range(0, len(candidates), width)]
-
-
-def _bracket_job(
-    raw: str, phrase: str, candidates: list[CatalogIngredient], line_index: int
-) -> dict[str, Any]:
-    return {
-        "line_index": line_index,
-        "raw": raw,
-        "phrases": [{"phrase": phrase, "candidates": candidates}],
-    }
 
 
 def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -880,63 +872,33 @@ def _llm_judge_batch(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
     return picks
 
 
-def tournament_pick_id(
+def llm_pick_id(
     raw: str,
     phrase: str,
     candidates: list[CatalogIngredient],
-    judge_batch: Callable[[list[dict[str, Any]]], list[Optional[int]]],
-    width: int = TOURNAMENT_WIDTH,
+    line_index: int,
+    judge_batch: Callable[[list[dict[str, Any]]], list[Optional[int]]] | None = None,
 ) -> Optional[int]:
-    """Reduce catalog hits to one id. Each LLM node sees at most `width` foods."""
+    """Pick one id from the reranked top-10 list. No multi-round tournament."""
     if not candidates:
-        logger.info("tournament %r phrase=%r empty candidates", raw, phrase)
+        logger.info("judge line=%s phrase=%r empty candidates", line_index, phrase)
         return None
     if len(candidates) == 1:
         logger.info(
-            "tournament %r phrase=%r single candidate %s",
-            raw,
+            "judge line=%s phrase=%r single candidate %s",
+            line_index,
             phrase,
             _food_label(candidates[0]),
         )
         return candidates[0].id
-    by_id = {row.id: row for row in candidates}
-    chunks = _candidate_chunks(candidates, width)
-    logger.info(
-        "tournament %r phrase=%r round n=%s nodes=%s sizes=%s",
-        raw,
-        phrase,
-        len(candidates),
-        len(chunks),
-        [len(chunk) for chunk in chunks],
-    )
-    batch_jobs = [
-        _bracket_job(raw, phrase, chunk, index) for index, chunk in enumerate(chunks)
-    ]
-    picks = judge_batch(batch_jobs)
-    winners: list[CatalogIngredient] = []
-    seen: set[int] = set()
-    for mapped_id in picks:
-        if mapped_id is None or mapped_id not in by_id or mapped_id in seen:
-            continue
-        seen.add(mapped_id)
-        winners.append(by_id[mapped_id])
-    logger.info(
-        "tournament %r phrase=%r winners=%s",
-        raw,
-        phrase,
-        _food_labels(winners) or "(none)",
-    )
-    if not winners:
-        return None
-    if len(winners) == 1 or len(chunks) == 1:
-        logger.info(
-            "tournament %r phrase=%r decided %s",
-            raw,
-            phrase,
-            _food_label(winners[0]),
-        )
-        return winners[0].id
-    return tournament_pick_id(raw, phrase, winners, judge_batch, width=width)
+    batch = judge_batch or _llm_judge_batch
+    job = {
+        "line_index": line_index,
+        "raw": raw,
+        "phrases": [{"phrase": phrase, "candidates": candidates}],
+    }
+    picks = batch([job])
+    return picks[0] if picks else None
 
 
 def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
@@ -957,7 +919,7 @@ def llm_judge_lines(jobs: list[dict[str, Any]]) -> list[Optional[int]]:
                 phrase,
                 len(candidates),
             )
-            chosen = tournament_pick_id(raw, phrase, candidates, _llm_judge_batch)
+            chosen = llm_pick_id(raw, phrase, candidates, job["line_index"])
             if chosen is not None:
                 by_id = {row.id: row for row in candidates}
                 logger.info(
