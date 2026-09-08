@@ -153,18 +153,34 @@ DISPLAY_MACRO_KEYS = [
 ]
 
 def has_ingredient_modification_intent(state: SystemState) -> bool:
-    # 1. Dietary, exclusions, or macro targets
+    """True when the turn needs an actual ingredient-level change — from this
+    turn's extraction, a standing profile diet, or the turn classifier itself —
+    not just a servings/selection request that scale_servings_node already
+    handles deterministically."""
     if state.get("diet") or state.get("excluded_ingredients"):
         return True
     if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
         return True
 
-    # 2. If turn action is explicitly "modify" and target_servings was NOT the sole change
+    profile_diet = state.get("user_profile", {}).get("diet")
+    if profile_diet and profile_diet != "None":
+        return True
+
     action = state.get("turn_action")
+    if action != "modify":
+        return False
+
     target_servings = state.get("target_servings")
-    
-    if action == "modify":
-        # If the turn asked for a modification and didn't exclusively request a servings change
+    if not target_servings:
+        return True
+
+    latest_text = ""
+    for m in reversed(state.get("messages") or []):
+        if isinstance(m, HumanMessage):
+            latest_text = (m.content or "").strip()
+            break
+    current_ingredients = state.get("current_recipe_ingredients") or []
+    if current_ingredients and find_likely_target_indices(latest_text, current_ingredients):
         return True
 
     return False
