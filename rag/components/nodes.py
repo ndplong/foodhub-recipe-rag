@@ -1789,6 +1789,7 @@ def apply_modification_node(state: SystemState):
             print(f"--- SAFETY NET: no substitute found for '{ing_name}', leaving as-is — validate_recipe_node will reject ---")
 
     # PROCESS REMOVALS AND REDUCTIONS BY INDEX
+    substitute_slot_by_index = {}
     substitute_indices = {mod.old_ingredient_index for mod in mod_result.modifications if mod.action == "substitute" and mod.old_ingredient_index is not None}
     for idx, ing in enumerate(current_ingredients):
         mod = mods_by_index.get(idx)
@@ -1800,6 +1801,8 @@ def apply_modification_node(state: SystemState):
                 continue
             elif mod.action == "substitute":
                 removed_raw_phrases.append(ing.get("display_string") or ing.get("name"))
+                updated_ingredients.append(None)   # placeholder — filled in during pass 2
+                substitute_slot_by_index[idx] = len(updated_ingredients) - 1
                 continue
             elif mod.action == "reduce":
                 if idx in substitute_indices:
@@ -1942,7 +1945,7 @@ def apply_modification_node(state: SystemState):
                 existing["is_modified"] = True
             else:
                 new_nutrition = calculate_nutrition(new_item["metadata"], float(mod.estimated_grams))
-                updated_ingredients.append({
+                new_ing_dict = {
                     "name": new_item["name"],
                     "natural_name": new_item["metadata"].get("NaturalName", new_item["name"]),
                     "is_modified": True,
@@ -1950,8 +1953,16 @@ def apply_modification_node(state: SystemState):
                     "weight_grams": mod.estimated_grams,
                     "nutrition": new_nutrition,
                     "base_metadata": new_item["metadata"],
-                })
-                resolved_ingredient_index[resolved_key] = len(updated_ingredients) - 1
+                }
+                if mod.action == "substitute" and mod.old_ingredient_index in substitute_slot_by_index:
+                    slot = substitute_slot_by_index[mod.old_ingredient_index]
+                    updated_ingredients[slot] = new_ing_dict
+                    resolved_ingredient_index[resolved_key] = slot
+                else:
+                    updated_ingredients.append(new_ing_dict)
+                    resolved_ingredient_index[resolved_key] = len(updated_ingredients) - 1
+
+    updated_ingredients = [ing for ing in updated_ingredients if ing is not None]
 
     grand_totals = {}
     for ing in updated_ingredients:
