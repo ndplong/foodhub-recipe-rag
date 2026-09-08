@@ -2167,6 +2167,13 @@ def generate_response_node(state: SystemState):
             "reply_language": reply_language,
         })
 
+        if len(steps_response.ingredients or []) != len(current_ingredients):
+            print(
+                f"--- STEPS: ingredient count mismatch (LLM={len(steps_response.ingredients or [])}, "
+                f"actual={len(current_ingredients)}) — discarding LLM ingredient list ---"
+            )
+            steps_response.ingredients = []
+
         # 1. Deterministic pass — cheap, catches direct named mentions
         current_names = [ing.get("name", "") for ing in current_ingredients]
         stale_issues = _find_stale_references(
