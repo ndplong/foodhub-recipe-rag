@@ -414,10 +414,21 @@ def _key_lemmas(text: str) -> set[str]:
         and len(tok.lemma_) > 2
     }
 
+def _identity_lemmas(text: str) -> set[str]:
+    """Broader than _key_lemmas — includes adjectives so near-duplicate ingredient
+    names like 'sugar' vs 'brown sugar' don't collapse to the same set. Used ONLY
+    to decide whether a removed ingredient is genuinely still present elsewhere,
+    never for step-word matching."""
+    doc = nlp(text.lower(), disable=["parser", "ner"])
+    return {
+        tok.lemma_ for tok in doc
+        if tok.pos_ in ("NOUN", "PROPN", "ADJ") and tok.is_alpha
+        and tok.lemma_ not in GENERIC_INGREDIENT_WORDS
+        and len(tok.lemma_) > 2
+    }
+
 def _find_stale_references(steps: list[str], removed_raw_phrases: list[str], current_names: list[str]) -> list[str]:
-    current_lemmas = set()
-    for name in current_names:
-        current_lemmas |= _key_lemmas(name or "")
+    current_identity_sets = [_identity_lemmas(name or "") for name in current_names]
 
     step_docs = list(nlp.pipe([s.lower() for s in steps], disable=["parser", "ner"]))
 
@@ -425,7 +436,13 @@ def _find_stale_references(steps: list[str], removed_raw_phrases: list[str], cur
     for phrase in removed_raw_phrases or []:
         if not phrase:
             continue
-        phrase_lemmas = _key_lemmas(phrase) - current_lemmas  # skip if still present elsewhere in the recipe
+        # Only treat the removed ingredient as "still present elsewhere" if some
+        # current ingredient's full descriptive lemma set (nouns+adjectives) is an
+        # EXACT match — a shared head noun (sugar vs. brown sugar) is not enough.
+        phrase_identity = _identity_lemmas(phrase)
+        if phrase_identity and any(phrase_identity == ing_set for ing_set in current_identity_sets):
+            continue
+        phrase_lemmas = _key_lemmas(phrase)
         if not phrase_lemmas:
             continue
         for i, doc in enumerate(step_docs):

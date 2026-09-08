@@ -576,6 +576,10 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     - Prefer raw/whole ingredients over highly processed ones unless specified.
     - STRICT ESCAPE HATCH: If none of a query's options are a recognizable culinary ingredient a home cook would use, output -1 for that query.
     - Return exactly one integer per query, in the same order as the queries given.
+    - FUNCTIONAL FIT: The candidate must perform the actual role implied by the query (sweetener, thickener,
+      binder, leavening agent, etc.), not just share one surface property mentioned in it (e.g. matching
+      "low-calorie" alone isn't enough if the candidate can't sweeten/thicken/bind as needed). If no option
+      passes this, output -1 for that query.
 
     CULINARY SAFETY GUARD:
     - If NONE of the provided options make sense as a culinary equivalent (e.g., the user wants "tamari" and the search returns "tamarinds" or "tamales"), you MUST reject the options by setting best_index to -1. Do NOT force a match if it will ruin the dish.
