@@ -247,12 +247,10 @@ class ModificationStrategy(BaseModel):
 class ModificationStrategyOptions(BaseModel):
     options: List[ModificationStrategy] = Field(
         description=(
-            "1-3 approaches to fulfill the user's modification request. Return EXACTLY 1 option when the "
-            "request has only one sensible interpretation — a plain removal, a plain reduction, or a "
-            "fully-specified substitute (e.g. 'swap butter for olive oil'). Return 2-3 DISTINCT options "
-            "only when there's a genuine fork in approach (e.g. a diet conversion or macro target can "
-            "often be hit multiple structurally different ways). When you do return more than one, they "
-            "must differ meaningfully in action, not just in which replacement ingredient is picked."
+            "1-3 approaches to fulfill the request. Return EXACTLY 1 for a single sensible interpretation "
+            "(plain removal/reduction, or a fully-specified substitute). Return 2-3 when real alternatives "
+            "exist, differing in action or ingredient category (tofu vs. mushroom vs. lentils) — never "
+            "just in wording for the same underlying substitute."
         )
     )
 

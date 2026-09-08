@@ -653,6 +653,36 @@ def _search_all_option_ingredients(
 
     return cache, availability_by_label
 
+def _dedup_strategy_options(options: list, ingredient_search_cache: dict):
+    """Collapse strategies that make the identical underlying edit but were phrased
+    differently by the LLM (e.g. 'plant-based alternative' vs 'vegetarian binder' for
+    the same substitution). Identity is resolved via the DB ingredient each option's
+    new_ingredient_query actually matched, not the raw wording, so paraphrases collapse
+    even when the exact query text differs. Returns (kept_options, dropped_as_duplicate),
+    where dropped_as_duplicate is a list of (strategy, kept_label) tuples.
+    """
+    def _edit_identity(mod) -> tuple:
+        if mod.action in ("add", "substitute") and mod.new_ingredient_query:
+            key = mod.new_ingredient_query.strip().lower()
+            hits = ingredient_search_cache.get(key) or []
+            resolved = hits[0]["metadata"].get("ID") if hits else None
+            target = f"id:{resolved}" if resolved is not None else f"q:{key}"
+        else:
+            target = None
+        return (mod.action, mod.old_ingredient_index, target)
+
+    seen = {}
+    kept, dropped = [], []
+    for strat in options:
+        signature = frozenset(_edit_identity(m) for m in strat.modifications)
+        if signature in seen:
+            print(f"--- DEDUP: dropping '{strat.label}' — same edit as '{seen[signature]}' ---")
+            dropped.append((strat, seen[signature]))
+            continue
+        seen[signature] = strat.label
+        kept.append(strat)
+    return kept, dropped
+
 def _candidates_display(candidates: list) -> str:
     if not candidates:
         return "(none)"
@@ -1508,6 +1538,9 @@ def propose_modifications_node(state: SystemState):
         strategies_result, current_ingredients, ctx["requested_diet"], rejected_by_query
     )
 
+    deduped_strats, duplicate_strats = _dedup_strategy_options(strategies_result.options, ingredient_search_cache)
+    strategies_result.options = deduped_strats
+
     diagnostic_lines = []
     for label, avail_str in availability_by_label.items():
         diagnostic_lines.append(f"[{label}]\n{avail_str}")
@@ -1519,7 +1552,10 @@ def propose_modifications_node(state: SystemState):
     search_diagnostics_str = "\n".join(diagnostic_lines) if diagnostic_lines else "(no ingredient searches performed)"
 
     validated_options = []
-    dropped_options = []
+    dropped_options = [
+        {"label": s.label, "rationale": s.rationale, "issue": f"Duplicate of '{keep}'"}
+        for s, keep in duplicate_strats
+    ]
     batch_inputs = []
 
     for strat in strategies_result.options:
