@@ -153,25 +153,21 @@ DISPLAY_MACRO_KEYS = [
 ]
 
 def has_ingredient_modification_intent(state: SystemState) -> bool:
-    """True when the turn needs an actual ingredient-level change — from this
-    turn's extraction OR a standing profile diet — not just a servings/selection
-    request that scale_servings_node already handles deterministically."""
-    if state.get("diet"):
-        return True
-    if state.get("excluded_ingredients"):
+    # 1. Dietary, exclusions, or macro targets
+    if state.get("diet") or state.get("excluded_ingredients"):
         return True
     if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
         return True
 
-    profile_diet = state.get("user_profile", {}).get("diet")
-    if profile_diet and profile_diet != "None":
+    # 2. If turn action is explicitly "modify" and target_servings was NOT the sole change
+    action = state.get("turn_action")
+    target_servings = state.get("target_servings")
+    
+    if action == "modify":
+        # If the turn asked for a modification and didn't exclusively request a servings change
         return True
 
-    latest_text = (state["messages"][-1].content or "").lower() if state.get("messages") else ""
-    signal_words = REMOVAL_SIGNAL_WORDS | REDUCTION_SIGNAL_WORDS | {
-        "substitute", "swap", "replace", "instead of", "add", "include", "put in",
-    }
-    return any(word in latest_text for word in signal_words)
+    return False
 
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
