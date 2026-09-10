@@ -62,19 +62,35 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
     remap = bool(payload.get("remap"))
     require_all = bool(payload.get("require_all", True))
     if remap or not mapped:
-        logger.info(
-            "Mapping %s ingredient lines for recipe_id=%s remap=%s require_all=%s",
-            len(ingredients),
-            recipe_id,
-            remap,
-            require_all,
-        )
-        ingredients, ner, mapped, servings = map_ingredient_lines(
-            ingredients,
-            estimated_servings=servings,
-            ner=ner or None,
-            require_all=require_all,
-        )
+        from rag.mapping_reuse import find_reused_mapping
+
+        reused = find_reused_mapping(ingredients)
+        if reused:
+            ner = list(reused.get("ner") or [])
+            mapped = list(reused["mapped_ingredients"])
+            if reused.get("estimated_servings"):
+                servings = reused["estimated_servings"]
+            logger.info(
+                "Reused mapped_ingredients for recipe_id=%s from %s id=%s (%s lines)",
+                recipe_id,
+                reused.get("source"),
+                reused.get("source_id"),
+                len(mapped),
+            )
+        else:
+            logger.info(
+                "Mapping %s ingredient lines for recipe_id=%s remap=%s require_all=%s",
+                len(ingredients),
+                recipe_id,
+                remap,
+                require_all,
+            )
+            ingredients, ner, mapped, servings = map_ingredient_lines(
+                ingredients,
+                estimated_servings=servings,
+                ner=ner or None,
+                require_all=require_all,
+            )
 
     nutritions = build_recipe_nutrition(
         mapped,
