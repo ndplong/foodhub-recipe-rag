@@ -72,7 +72,7 @@ welcome_prompt = ChatPromptTemplate.from_messages([
 
     Write a short welcome with light emoji icons (e.g. 👋 🍳 🥗):
     1. Greet the user, introduce yourself as a cooking buddy.
-    2. Ask what else you need to find good recipes — e.g. craving, ingredients on hand, diet, macros, servings.
+    2. Ask what else you need to find good recipes — e.g. (choose one) craving, ingredients on hand, diet, macros, servings.
     Keep it in 2 sentences, friendly and concise.
     Do not list KNOWN USER INFO. Use it only to choose which follow-up ask in (2) is still useful.
     Write the ENTIRE reply in {reply_language}.
