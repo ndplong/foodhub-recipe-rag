@@ -173,7 +173,7 @@ class RecipeConstraints(BaseModel):
             "NOT a diet request unless the user separately states the diet. Otherwise, null."
         ),
     )
-    excluded_ingredients: List[str] = Field(
+    excluded_ingredients: Optional[List[str]] = Field(
         default_factory=list,
         description=(
             "Ingredients the user explicitly wants excluded. "
