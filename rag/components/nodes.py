@@ -1103,6 +1103,9 @@ def bind_selected_recipe_node(state: SystemState):
         "mode": "modify" if state.get("turn_action") == "modify" else "detail",
         "modification_retry_count": 0,
         "validation_passed": None,
+        "applied_modifications": [],
+        "removed_raw_phrases": [],
+        "substitution_map": {},
     }
 
 
@@ -1717,7 +1720,7 @@ def apply_modification_node(state: SystemState):
         valid_modifications.append(mod)
     mod_result.modifications = valid_modifications
 
-    substitution_map = {}
+    substitution_map = dict(state.get("substitution_map") or {})
     for mod in mod_result.modifications:
         if mod.action == "substitute" and mod.old_ingredient_index is not None:
             old_ing = current_ingredients[mod.old_ingredient_index]
@@ -1727,8 +1730,8 @@ def apply_modification_node(state: SystemState):
             }
 
     updated_ingredients = []
-    applied_mods = []
-    removed_raw_phrases = []
+    applied_mods = list(state.get("applied_modifications") or [])
+    removed_raw_phrases = list(state.get("removed_raw_phrases") or [])  
     failed_searches = []
     new_rejected_ids = {}
     resolution_log = []
