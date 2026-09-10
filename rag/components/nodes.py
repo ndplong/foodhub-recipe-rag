@@ -2279,6 +2279,7 @@ def generate_response_node(state: SystemState):
         chain = generation_prompt_title | small_llm
         response = chain.invoke({
             "recipe_name": recipe_name,
+            "recipe_id": current_recipe.get("recipe_id", ""),
             "servings": current_recipe.get("estimated_servings", 1),
             "full_nutrition_context": full_nutrition_context,
             "ingredient_list_str": original_ingredient_list_str,
