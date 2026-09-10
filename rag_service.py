@@ -49,68 +49,6 @@ def _known_info(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _map_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
-    servings = recipe.get("estimated_servings")
-    if servings is None:
-        servings = recipe.get("Estimated Servings")
-    if servings is not None:
-        try:
-            servings = int(servings)
-            if servings <= 0:
-                servings = None
-        except (TypeError, ValueError):
-            servings = None
-
-    mapped = []
-    for item in recipe.get("mapped_ingredients") or []:
-        if not isinstance(item, dict):
-            continue
-        mapped_id = item.get("mapped_id")
-        if mapped_id is None:
-            continue
-        mapped.append(
-            {
-                "mapped_id": int(mapped_id),
-                "mapped_name": str(item.get("mapped_name") or ""),
-                "total_grams": float(item.get("total_grams") or 0),
-                "grams_per_serving": float(item.get("grams_per_serving") or 0),
-                "aisle": item.get("aisle") or None,
-            }
-        )
-
-    recipe_id = recipe.get("recipe_id")
-    if recipe_id is not None:
-        recipe_id = str(recipe_id)
-
-    return {
-        "recipe_id": recipe_id,
-        "title": recipe.get("RecipeName") or recipe.get("title") or "Untitled recipe",
-        "ingredients": recipe.get("ingredients") or [],
-        "directions": recipe.get("directions") or [],
-        "ner": recipe.get("ner") or [],
-        "estimated_servings": servings,
-        "mapped_ingredients": mapped,
-        "dietary_restrictions": recipe.get("dietary_restrictions") or [],
-    }
-
-
-def _recipes_for_response(state: dict[str, Any]) -> list[dict[str, Any]]:
-    phase = state.get("phase") or ""
-    candidates = state.get("candidate_recipes") or []
-    current = state.get("current_recipe") or {}
-
-    if phase in ("await_selection", "suggest_candidates") and candidates:
-        return [_map_recipe(r) for r in candidates if isinstance(r, dict)]
-
-    if current and (current.get("RecipeName") or current.get("title")):
-        return [_map_recipe(current)]
-
-    if candidates:
-        return [_map_recipe(r) for r in candidates if isinstance(r, dict)]
-
-    return []
-
-
 def _last_ai_text(state: dict[str, Any]) -> str:
     messages = state.get("messages") or []
     for msg in reversed(messages):
@@ -208,7 +146,6 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         "reply": reply,
         "phase": "gather",
         "known_info": known,
-        "recipes": [],
         **_context_payload(state),
     }
 
@@ -231,7 +168,6 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
                 "session_id": thread_id,
                 "reply": "That option isn't available anymore — here are the current choices again.",
                 "phase": "await_modification_selection",
-                "recipes": _recipes_for_response(stale),
                 "options": pending_options or None,
                 **_context_payload(stale),
             }
@@ -259,7 +195,6 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         "session_id": thread_id,
         "reply": reply,
         "phase": state.get("phase") or "gather",
-        "recipes": _recipes_for_response(state),
         "options": state.get("pending_modification_options") or None,
         **_context_payload(state),
     }

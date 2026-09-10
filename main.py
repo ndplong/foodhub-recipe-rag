@@ -77,7 +77,6 @@ class ChatResponse(BaseModel):
     session_id: str
     reply: str
     phase: str = "gather"
-    recipes: list[RecipeItem] = []
     options: Optional[list[dict]] = None
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
@@ -88,7 +87,6 @@ class WelcomeResponse(BaseModel):
     reply: str
     phase: str = "gather"
     known_info: dict = {}
-    recipes: list[RecipeItem] = []
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
 
