@@ -75,6 +75,7 @@ welcome_prompt = ChatPromptTemplate.from_messages([
     2. Clearly list what you ALREADY know from the profile (or say you don't have preferences yet).
     3. Ask what else you need to find good recipes — e.g. craving, ingredients on hand, diet, macros, servings.
     Keep it friendly and concise. Do not invent profile facts.
+    Do NOT mention the user's primary goal / fitness goal, even if you know it.
     Do NOT use labels like "PART 1" / "PART 2".
 
     === CURRENT SESSION CONSTRAINTS ===

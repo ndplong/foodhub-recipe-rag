@@ -115,8 +115,6 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     known_lines = []
     if known["dietary_restrictions"]:
         known_lines.append(f"- Dietary restrictions: {', '.join(known['dietary_restrictions'])}")
-    if known["primary_goal"]:
-        known_lines.append(f"- Primary goal: {known['primary_goal']}")
     if known["ingredients"]:
         known_lines.append(f"- Available ingredients: {', '.join(known['ingredients'])}")
     known_info_str = "\n".join(known_lines) if known_lines else "(No preferences provided yet.)"
