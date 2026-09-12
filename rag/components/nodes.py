@@ -1208,6 +1208,11 @@ def calculate_nutrition_node(state: SystemState):
 
     print("--- NODE: INITIALIZING NUTRITION Calculation ---")
 
+    # Keep prior mods: never rebuild a working list from the pristine recipe blob.
+    if state.get("current_recipe_ingredients"):
+        print("--- NUTRITION: preserving existing current_recipe_ingredients ---")
+        return {}
+
     recipes = state.get("retrieved_recipes") or []
     bound = state.get("current_recipe") or {}
     if bound and bound.get("RecipeName"):
@@ -2002,13 +2007,31 @@ def apply_modification_node(state: SystemState):
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-    servings = state.get("current_recipe", {}).get("estimated_servings", 1)
+    servings = state.get("current_recipe", {}).get("estimated_servings", 1) or 1
     final_totals = {
         "total": {k: round(v, 2) for k, v in grand_totals.items()},
         "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()},
     }
 
+    # Sync the bound recipe blob so a later nutrition rebuild cannot restore removed items.
+    recipe = dict(state.get("current_recipe") or {})
+    recipe["ingredients"] = [
+        ing.get("display_string") or ing.get("natural_name") or ing.get("name") or ""
+        for ing in updated_ingredients
+    ]
+    recipe["mapped_ingredients"] = [
+        {
+            "mapped_id": (ing.get("base_metadata") or {}).get("ID"),
+            "mapped_name": ing.get("name"),
+            "grams_per_serving": ing.get("weight_grams"),
+            "total_grams": round((ing.get("weight_grams") or 0) * servings, 2),
+            "aisle": (ing.get("base_metadata") or {}).get("aisle"),
+        }
+        for ing in updated_ingredients
+    ]
+
     return {
+        "current_recipe": recipe,
         "current_recipe_ingredients": updated_ingredients,
         "total_nutrition": final_totals,
         "applied_modifications": applied_mods,
