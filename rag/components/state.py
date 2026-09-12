@@ -25,7 +25,6 @@ TurnActionLiteral = Literal[
     "discuss",
     "new_search",
     "select_modification",
-    "revert_recipe",
 ]
 
 # Subset the LLM is actually allowed to choose from — "select_modification" is a
@@ -60,7 +59,6 @@ class SystemState(MessagesState):
     candidate_recipes: List[dict]
     current_recipe: dict
     current_recipe_ingredients: List[dict]
-    original_recipe: Optional[dict]  # pristine snapshot at first bind; used for revert
     total_nutrition: dict
     applied_modifications: Optional[List[str]]
     removed_raw_phrases: Optional[List[str]]

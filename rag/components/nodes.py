@@ -1,5 +1,3 @@
-import copy
-
 from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
 from .models import (
     small_llm,
@@ -197,37 +195,6 @@ def _same_recipe(a: dict | None, b: dict | None) -> bool:
     an = (a.get("RecipeName") or a.get("title") or "").strip().lower()
     bn = (b.get("RecipeName") or b.get("title") or "").strip().lower()
     return bool(an) and an == bn
-
-
-_REVERT_PHRASES = (
-    "original version",
-    "original recipe",
-    "original one",
-    "orginal version",  # common typo
-    "orginal recipe",
-    "back to the original",
-    "back to the orginal",
-    "return to the original",
-    "return back to the original",
-    "return back to the orginal",
-    "revert",
-    "reset the recipe",
-    "undo all",
-    "without modifications",
-    "bản gốc",
-    "cong thuc goc",
-    "công thức gốc",
-    "trả lại bản gốc",
-    "tra lai ban goc",
-    "về bản gốc",
-)
-
-
-def _is_revert_request(text: str) -> bool:
-    t = (text or "").strip().lower()
-    if not t:
-        return False
-    return any(p in t for p in _REVERT_PHRASES)
 
 
 def strip_quantity(display_str: str) -> str:
@@ -864,17 +831,6 @@ def classify_turn_node(state: SystemState):
 
     latest_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
 
-    if has_bound and _is_revert_request(latest_text):
-        print("--- TURN ACTION: revert_recipe (restore original snapshot) ---")
-        return {
-            "turn_action": "revert_recipe",
-            "mode": "detail",
-            "ready_for_rag": True,
-            "selected_name_or_index": None,
-            "clarifying_question": None,
-            "pending_modification_options": [],
-        }
-
     if phase == "await_modification_selection" and state.get("pending_modification_options"):
         resolved_option = _resolve_modification_choice(
             state["pending_modification_options"], latest_text
@@ -978,7 +934,6 @@ def classify_turn_node(state: SystemState):
             "candidate_recipes": [],
             "current_recipe": {},
             "current_recipe_ingredients": [],
-            "original_recipe": {},
             "total_nutrition": {},
             "applied_modifications": [],
             "removed_raw_phrases": [],
@@ -1137,41 +1092,6 @@ def bind_selected_recipe_node(state: SystemState):
     print("--- NODE: BIND SELECTED RECIPE ---")
     candidates = state.get("candidate_recipes") or []
     bound = state.get("current_recipe") or {}
-
-    # Explicit revert: restore pristine snapshot captured at first bind.
-    if state.get("turn_action") == "revert_recipe":
-        original = state.get("original_recipe") or {}
-        if not (original.get("RecipeName") or original.get("title")):
-            # Fallback: same dish from the candidate shortlist (still pristine).
-            original = next((c for c in candidates if _same_recipe(c, bound)), None) or {}
-        if not (original.get("RecipeName") or original.get("title")):
-            print("--- REVERT FAILED: no original_recipe snapshot ---")
-            return {
-                "turn_action": "gather_more",
-                "mode": "clarify",
-                "clarifying_question": (
-                    "I don't have the original version saved anymore. "
-                    "Pick the dish from the list again and I can reload it."
-                ),
-                "phase": "await_selection" if candidates else "gather",
-            }
-        print(f"--- REVERT: restoring original '{original.get('RecipeName')}' ---")
-        return {
-            "current_recipe": copy.deepcopy(original),
-            "current_recipe_ingredients": [],
-            "total_nutrition": {},
-            "retrieved_recipes": [copy.deepcopy(original)],
-            "applied_modifications": [],
-            "removed_raw_phrases": [],
-            "substitution_map": {},
-            "modification_context": {},
-            "modification_retry_count": 0,
-            "validation_passed": None,
-            "pending_modification_options": [],
-            "mode": "detail",
-            "phase": "modify",
-        }
-
     selected = _resolve_candidate(candidates, state.get("selected_name_or_index"))
 
     # modify with already-bound recipe and no new selection
@@ -1221,7 +1141,6 @@ def bind_selected_recipe_node(state: SystemState):
     others = [r for r in candidates if r is not selected and r.get("recipe_id") != selected.get("recipe_id")]
     return {
         "current_recipe": selected,
-        "original_recipe": copy.deepcopy(selected),
         "current_recipe_ingredients": [],
         "total_nutrition": {},
         "retrieved_recipes": [selected] + others,
