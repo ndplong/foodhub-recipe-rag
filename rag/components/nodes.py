@@ -1246,12 +1246,17 @@ def select_recipe_node(state: SystemState):
     """Legacy name — reorders candidates without collapsing to one recipe."""
     return reorder_candidates_node(state)
 
+def _nutrition_from_per_serving_grams(grand_totals: dict, servings: int) -> dict:
+    """grand_totals comes from grams_per_serving (already 1 person) — do not divide again."""
+    servings = max(int(servings or 1), 1)
+    per_serving = {key: round(value, 2) for key, value in grand_totals.items()}
+    return {
+        "per_serving": per_serving,
+        "total": {key: round(value * servings, 2) for key, value in grand_totals.items()},
+    }
+
 def calculate_nutrition_node(state: SystemState):
-    """
-    1. Extracts recipe metadata.
-    2. Uses LLM to estimate ALL ingredient weights based on instructions.
-    3. Fetches nutrition and calculates totals.
-    """
+    """Scale USDA nutrients by mapped grams_per_serving (already one person)."""
 
     print("--- NODE: INITIALIZING NUTRITION Calculation ---")
 
@@ -1274,7 +1279,7 @@ def calculate_nutrition_node(state: SystemState):
         }
 
     mapped_ingredients = recipe.get("mapped_ingredients", [])
-    servings = recipe.get("estimated_servings", 1)
+    servings = recipe.get("estimated_servings", 1) or 1
 
     full_breakdown = []
     grand_totals = {}
@@ -1290,7 +1295,7 @@ def calculate_nutrition_node(state: SystemState):
         )
         db_ingredients = {point.id: point.payload for point in retrieved_points}
 
-    # 3. Calculate based on the grams provided in the recipe metadata
+    # 3. Calculate from grams_per_serving (already 1 person)
     original_strings = recipe.get("ingredients", [])
     for i, ing_data in enumerate(mapped_ingredients):
         ing_id = ing_data.get("mapped_id")
@@ -1312,18 +1317,10 @@ def calculate_nutrition_node(state: SystemState):
             for key, value in calc_nutri.items():
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-    # 4. Add 'Per Serving' stats using the new 'estimated_servings' metadata
-    final_totals = {
-        "total": {k: round(v, 2) for k, v in grand_totals.items()},
-        "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
-    }
-
-    # print("final totals: ", final_totals)
-
     return {
         "current_recipe": recipe,
         "current_recipe_ingredients": full_breakdown,
-        "total_nutrition": final_totals
+        "total_nutrition": _nutrition_from_per_serving_grams(grand_totals, servings)
     }
 
 def scale_servings_node(state: SystemState):
@@ -1336,37 +1333,21 @@ def scale_servings_node(state: SystemState):
     if not target_servings or recipe_servings == target_servings:
         return state
 
-    multiplier = target_servings / recipe_servings
-    print(f"--- SERVING MULTIPLIER: {round(multiplier, 2)} ---")
-
-    updated_ingredients = []
+    # Weights stay per person; only recipe total scales with yield.
+    ingredients = state.get("current_recipe_ingredients") or []
     grand_totals = {}
-
-    for ing in state["current_recipe_ingredients"]:
-        new_weight = ing["weight_grams"] * multiplier
-        new_nutrition = calculate_nutrition(ing["base_metadata"], new_weight)
-        updated_ingredients.append({
-            **ing,
-            "weight_grams": round(new_weight, 1),
-            "nutrition": new_nutrition,
-            "is_scaled": True,
-            "scaling_multiplier": multiplier
-        })
-        for key, value in new_nutrition.items():
+    for ing in ingredients:
+        for key, value in (ing.get("nutrition") or {}).items():
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-    final_totals = {
-        "total": {k: round(v, 2) for k, v in grand_totals.items()},
-        "per_serving": state["total_nutrition"]["per_serving"]
-    }
-
     recipe["estimated_servings"] = target_servings
+    print(f"--- SERVINGS {recipe_servings} -> {target_servings} ---")
 
     return {
         "current_recipe": recipe,
-        "current_recipe_ingredients": updated_ingredients,
-        "total_nutrition": final_totals
+        "current_recipe_ingredients": ingredients,
+        "total_nutrition": _nutrition_from_per_serving_grams(grand_totals, target_servings)
     }
 
 def scale_macros_node(state: SystemState):
@@ -1433,15 +1414,10 @@ def scale_macros_node(state: SystemState):
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-    servings = state.get("current_recipe", {}).get("estimated_servings", 1)
-    final_totals = {
-        "total": {k: round(v, 2) for k, v in grand_totals.items()},
-        "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()}
-    }
-
+    servings = state.get("current_recipe", {}).get("estimated_servings", 1) or 1
     return {
         "current_recipe_ingredients": updated_ingredients,
-        "total_nutrition": final_totals
+        "total_nutrition": _nutrition_from_per_serving_grams(grand_totals, servings)
     }
 
 def _modification_context(state: SystemState, force_recompute: bool = False):
@@ -2055,10 +2031,7 @@ def apply_modification_node(state: SystemState):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
     servings = state.get("current_recipe", {}).get("estimated_servings", 1) or 1
-    final_totals = {
-        "total": {k: round(v, 2) for k, v in grand_totals.items()},
-        "per_serving": {k: round(v / servings, 2) for k, v in grand_totals.items()},
-    }
+    final_totals = _nutrition_from_per_serving_grams(grand_totals, servings)
 
     # Sync the bound recipe blob so a later nutrition rebuild cannot restore removed items.
     recipe = dict(state.get("current_recipe") or {})
