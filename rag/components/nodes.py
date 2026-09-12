@@ -1,3 +1,5 @@
+import copy
+
 from langchain_core.messages import SystemMessage, AIMessage, RemoveMessage, HumanMessage
 from .models import (
     small_llm,
@@ -184,6 +186,49 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
         return True
 
     return False
+
+def _same_recipe(a: dict | None, b: dict | None) -> bool:
+    """True when two recipe dicts refer to the same dish."""
+    if not a or not b:
+        return False
+    aid, bid = a.get("recipe_id"), b.get("recipe_id")
+    if aid is not None and bid is not None and str(aid) == str(bid):
+        return True
+    an = (a.get("RecipeName") or a.get("title") or "").strip().lower()
+    bn = (b.get("RecipeName") or b.get("title") or "").strip().lower()
+    return bool(an) and an == bn
+
+
+_REVERT_PHRASES = (
+    "original version",
+    "original recipe",
+    "original one",
+    "orginal version",  # common typo
+    "orginal recipe",
+    "back to the original",
+    "back to the orginal",
+    "return to the original",
+    "return back to the original",
+    "return back to the orginal",
+    "revert",
+    "reset the recipe",
+    "undo all",
+    "without modifications",
+    "bản gốc",
+    "cong thuc goc",
+    "công thức gốc",
+    "trả lại bản gốc",
+    "tra lai ban goc",
+    "về bản gốc",
+)
+
+
+def _is_revert_request(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    return any(p in t for p in _REVERT_PHRASES)
+
 
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
@@ -819,6 +864,17 @@ def classify_turn_node(state: SystemState):
 
     latest_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
 
+    if has_bound and _is_revert_request(latest_text):
+        print("--- TURN ACTION: revert_recipe (restore original snapshot) ---")
+        return {
+            "turn_action": "revert_recipe",
+            "mode": "detail",
+            "ready_for_rag": True,
+            "selected_name_or_index": None,
+            "clarifying_question": None,
+            "pending_modification_options": [],
+        }
+
     if phase == "await_modification_selection" and state.get("pending_modification_options"):
         resolved_option = _resolve_modification_choice(
             state["pending_modification_options"], latest_text
@@ -897,10 +953,22 @@ def classify_turn_node(state: SystemState):
 
     print(f"--- TURN ACTION: {action} | ready={result.ready_for_rag} | phase={phase} ---")
 
+    # Bound modify must not carry a selection that re-binds the same candidate
+    # (that would wipe current_recipe_ingredients / applied_modifications).
+    selected = result.selected_name_or_index
+    if action == "modify" and has_bound and selected:
+        resolved = _resolve_candidate(candidates, selected)
+        if resolved is not None and _same_recipe(resolved, state.get("current_recipe")):
+            print(
+                f"--- CLASSIFY GUARD: dropping selected_name_or_index={selected!r} "
+                "(same as bound recipe; preserve working mods) ---"
+            )
+            selected = None
+
     updates = {
         "turn_action": action,
         "ready_for_rag": result.ready_for_rag,
-        "selected_name_or_index": result.selected_name_or_index,
+        "selected_name_or_index": selected,
         "clarifying_question": result.clarifying_question,
         "mode": mode,
     }
@@ -910,7 +978,11 @@ def classify_turn_node(state: SystemState):
             "candidate_recipes": [],
             "current_recipe": {},
             "current_recipe_ingredients": [],
+            "original_recipe": {},
             "total_nutrition": {},
+            "applied_modifications": [],
+            "removed_raw_phrases": [],
+            "substitution_map": {},
             "phase": "gather",
             "retrieved_recipes": [],
         })
@@ -1064,19 +1136,73 @@ def bind_selected_recipe_node(state: SystemState):
     """Bind a candidate chosen by chat name/ordinal. Does not auto-pick."""
     print("--- NODE: BIND SELECTED RECIPE ---")
     candidates = state.get("candidate_recipes") or []
+    bound = state.get("current_recipe") or {}
+
+    # Explicit revert: restore pristine snapshot captured at first bind.
+    if state.get("turn_action") == "revert_recipe":
+        original = state.get("original_recipe") or {}
+        if not (original.get("RecipeName") or original.get("title")):
+            # Fallback: same dish from the candidate shortlist (still pristine).
+            original = next((c for c in candidates if _same_recipe(c, bound)), None) or {}
+        if not (original.get("RecipeName") or original.get("title")):
+            print("--- REVERT FAILED: no original_recipe snapshot ---")
+            return {
+                "turn_action": "gather_more",
+                "mode": "clarify",
+                "clarifying_question": (
+                    "I don't have the original version saved anymore. "
+                    "Pick the dish from the list again and I can reload it."
+                ),
+                "phase": "await_selection" if candidates else "gather",
+            }
+        print(f"--- REVERT: restoring original '{original.get('RecipeName')}' ---")
+        return {
+            "current_recipe": copy.deepcopy(original),
+            "current_recipe_ingredients": [],
+            "total_nutrition": {},
+            "retrieved_recipes": [copy.deepcopy(original)],
+            "applied_modifications": [],
+            "removed_raw_phrases": [],
+            "substitution_map": {},
+            "modification_context": {},
+            "modification_retry_count": 0,
+            "validation_passed": None,
+            "pending_modification_options": [],
+            "mode": "detail",
+            "phase": "modify",
+        }
+
     selected = _resolve_candidate(candidates, state.get("selected_name_or_index"))
 
     # modify with already-bound recipe and no new selection
     if (
         selected is None
         and state.get("turn_action") == "modify"
-        and state.get("current_recipe")
+        and bound.get("RecipeName")
     ):
-        recipe = state["current_recipe"]
+        print("--- BIND: modify passthrough — preserving working ingredients ---")
         return {
-            "retrieved_recipes": [recipe],
+            "retrieved_recipes": [bound],
             "mode": "modify",
             "phase": "modify",
+        }
+
+    # modify + classifier re-selected the SAME dish → do NOT wipe prior mods
+    if (
+        selected is not None
+        and state.get("turn_action") == "modify"
+        and bound.get("RecipeName")
+        and _same_recipe(selected, bound)
+    ):
+        print(
+            f"--- BIND: same recipe '{bound.get('RecipeName')}' already bound on modify "
+            "— preserving working ingredients ---"
+        )
+        return {
+            "retrieved_recipes": [bound],
+            "mode": "modify",
+            "phase": "modify",
+            "selected_name_or_index": None,
         }
 
     if selected is None:
@@ -1095,6 +1221,7 @@ def bind_selected_recipe_node(state: SystemState):
     others = [r for r in candidates if r is not selected and r.get("recipe_id") != selected.get("recipe_id")]
     return {
         "current_recipe": selected,
+        "original_recipe": copy.deepcopy(selected),
         "current_recipe_ingredients": [],
         "total_nutrition": {},
         "retrieved_recipes": [selected] + others,
@@ -1106,6 +1233,7 @@ def bind_selected_recipe_node(state: SystemState):
         "applied_modifications": [],
         "removed_raw_phrases": [],
         "substitution_map": {},
+        "modification_context": {},
     }
 
 
@@ -2240,9 +2368,9 @@ def generate_response_node(state: SystemState):
             f"{i + 1}. " + re.sub(r'^[\d\.\s\)]+', '', step)
             for i, step in enumerate(steps_response.steps)
         ])
-        translated_ingredients = "\n".join(
-            f"- {line.lstrip('- ').strip()}" for line in (steps_response.ingredients or [])
-        ) or final_user_ingredients
+        # Always show the working ingredient list — never trust the LLM to re-list
+        # ingredients (it can re-introduce items already removed, e.g. salt).
+        translated_ingredients = final_user_ingredients
         display_title = (steps_response.recipe_title or recipe_name).strip() or recipe_name
 
         target_lines = []

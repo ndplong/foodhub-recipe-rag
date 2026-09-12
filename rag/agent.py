@@ -44,10 +44,13 @@ def route_from_turn(state: SystemState):
     action = state.get("turn_action") or "gather_more"
     if action in ("gather_more", "discuss", "new_search"):
         return "companion_response"
-    if action == "modify":
+    if action in ("modify", "revert_recipe"):
         has_bound = bool((state.get("current_recipe") or {}).get("RecipeName"))
         has_sel = bool(state.get("selected_name_or_index"))
+        has_original = bool((state.get("original_recipe") or {}).get("RecipeName"))
         candidates = state.get("candidate_recipes") or []
+        if action == "revert_recipe" and (has_bound or has_original or candidates):
+            return "bind_recipe"
         if has_bound or has_sel or candidates:
             return "bind_recipe"
         return "companion_response"
@@ -68,6 +71,8 @@ def route_after_bind(state: SystemState):
         return "companion_response"
 
     latest_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
+    if action == "revert_recipe":
+        return "nutrition_engine_direct"
     if action == "select_recipe" and latest_text.isdigit():
         return "nutrition_engine_direct"
 
