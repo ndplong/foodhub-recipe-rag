@@ -17,6 +17,21 @@ RECIPES_CSV = Path(os.getenv("RECIPES_CSV", str(DATA_ROOT / "recipes.csv")))
 INGREDIENTS_CSV = Path(
     os.getenv("INGREDIENTS_CSV", str(DATA_ROOT / "ingredients.csv"))
 )
+
+
+def _recipe_translations_csv() -> Path:
+    """Prefer recipe_translations.csv; also accept the singular filename."""
+    env = os.getenv("RECIPE_TRANSLATIONS_CSV")
+    if env:
+        return Path(env)
+    for name in ("recipe_translations.csv", "recipe_translation.csv"):
+        path = DATA_ROOT / name
+        if path.is_file():
+            return path
+    return DATA_ROOT / "recipe_translations.csv"
+
+
+RECIPE_TRANSLATIONS_CSV = _recipe_translations_csv()
 ID_MAP_FILE = Path(os.getenv("ID_MAP_FILE", str(DATA_ROOT / "ner_to_id_cache.json")))
 REGISTRY_FILE = Path(os.getenv("REGISTRY_FILE", str(DATA_ROOT / "unit_cache.json")))
 
@@ -63,6 +78,9 @@ LID_MODEL_PATH = Path(
 
 INGREDIENT_COLLECTION_NAME = os.getenv("INGREDIENT_COLLECTION_NAME", "ingredients")
 RECIPE_COLLECTION_NAME = os.getenv("RECIPE_COLLECTION_NAME", "recipes")
+RECIPE_TRANSLATION_COLLECTION_NAME = os.getenv(
+    "RECIPE_TRANSLATION_COLLECTION_NAME", "recipe_translations"
+)
 
 
 def normalize_openai_base_url(url: str) -> str:

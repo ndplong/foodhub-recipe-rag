@@ -1,12 +1,12 @@
 import argparse
 
 from config import (
-    INGREDIENT_COLLECTION_NAME,
     INGREDIENTS_CSV,
     RECIPE_COLLECTION_NAME,
+    RECIPE_TRANSLATIONS_CSV,
     RECIPES_CSV,
 )
-from rag.ing import ingest_collection, ingest_ingredients
+from rag.ing import ingest_collection, ingest_ingredients, ingest_recipe_translations
 
 
 def build_parser():
@@ -14,7 +14,7 @@ def build_parser():
     parser.add_argument(
         "--ingest",
         action="store_true",
-        help="Ingest recipes.csv + ingredients.csv into Qdrant",
+        help="Ingest recipes.csv + ingredients.csv + recipe translations into Qdrant",
     )
     parser.add_argument(
         "--ingest-recipes",
@@ -25,6 +25,11 @@ def build_parser():
         "--ingest-ingredients",
         action="store_true",
         help="Ingest only the ingredients collection from ingredients.csv",
+    )
+    parser.add_argument(
+        "--ingest-translations",
+        action="store_true",
+        help="Ingest only recipe_translations.csv into the recipe_translations collection",
     )
     return parser
 
@@ -38,6 +43,7 @@ def main():
             args.ingest,
             args.ingest_recipes,
             args.ingest_ingredients,
+            args.ingest_translations,
         ]
     ):
         parser.print_help()
@@ -49,6 +55,9 @@ def main():
 
     if args.ingest or args.ingest_ingredients:
         ingest_ingredients(INGREDIENTS_CSV)
+
+    if args.ingest or args.ingest_translations:
+        ingest_recipe_translations(RECIPE_TRANSLATIONS_CSV)
 
 
 if __name__ == "__main__":

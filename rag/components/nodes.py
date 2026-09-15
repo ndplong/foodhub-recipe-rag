@@ -49,6 +49,7 @@ from .language import (
     is_vietnamese,
     reply_language_from_state,
 )
+from rag.recipe_translation import fetch_recipe_translation, localized_recipe_copy
 import re
 from difflib import SequenceMatcher
 import numpy as np
@@ -1403,6 +1404,11 @@ def calculate_nutrition_node(state: SystemState):
 
     # 3. Calculate from grams_per_serving (already 1 person)
     original_strings = recipe.get("ingredients", [])
+    trans = fetch_recipe_translation(
+        recipe.get("RecipeId") or recipe.get("recipe_id"),
+        state.get("user_language"),
+    )
+    translated_strings = list((trans or {}).get("ingredients") or [])
     for i, ing_data in enumerate(mapped_ingredients):
         ing_id = ing_data.get("mapped_id")
         grams = ing_data.get("grams_per_serving", 0)
@@ -1411,9 +1417,14 @@ def calculate_nutrition_node(state: SystemState):
             payload = db_ingredients[ing_id]
             calc_nutri = calculate_nutrition(payload, float(grams))
             orig_string = original_strings[i] if i < len(original_strings) else payload.get("Name")
+            display_string = (
+                translated_strings[i]
+                if i < len(translated_strings)
+                else orig_string
+            )
             full_breakdown.append({
                 "name": payload.get("Name"),
-                "display_string": orig_string,
+                "display_string": display_string,
                 "is_modified": False,
                 "weight_grams": grams,
                 "nutrition": calc_nutri,
@@ -2250,15 +2261,17 @@ def generate_response_node(state: SystemState):
             )
         return {"messages": [AIMessage(content=error_msg)], "phase": "gather"}
 
-    recipe_name = current_recipe.get("RecipeName", "")
-    raw_directions = current_recipe.get("directions", [])
+    loc_title, loc_ingredients, loc_directions = localized_recipe_copy(
+        current_recipe, state.get("user_language")
+    )
+    recipe_name = loc_title or current_recipe.get("RecipeName", "")
+    raw_directions = loc_directions or current_recipe.get("directions", [])
     instruction_str = "\n".join([f"{i+1}. {step}" for i, step in enumerate(raw_directions)])
 
     nutri = state.get("total_nutrition", {})
     full_nutrition_context = format_macro_nutrition(nutri.get("per_serving", nutri))
 
-    # 1. Grab the original strings (for the measurements)
-    raw_ingredients = current_recipe.get("ingredients", [])
+    raw_ingredients = loc_ingredients or current_recipe.get("ingredients", [])
     original_ingredient_list_str = "\n".join([f"- {ing}" for ing in raw_ingredients])
 
     search_type = state.get("search_type", "title")

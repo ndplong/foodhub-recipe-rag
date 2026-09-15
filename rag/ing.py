@@ -17,6 +17,8 @@ from config import (
     INGREDIENTS_CSV,
     QDRANT_URL,
     RECIPE_COLLECTION_NAME,
+    RECIPE_TRANSLATION_COLLECTION_NAME,
+    RECIPE_TRANSLATIONS_CSV,
     RECIPES_CSV,
     REGISTRY_FILE,
     ID_MAP_FILE
@@ -243,6 +245,60 @@ def load_ingredients_from_recipes(csv_path: str) -> List[Document]:
     ]
 
 
+def _parse_list_cell(val) -> list:
+    if isinstance(val, list):
+        return val
+    if not val:
+        return []
+    text = str(val)
+    try:
+        parsed = ast.literal_eval(text) if text else []
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+        if parsed:
+            return [str(parsed)]
+        return []
+    except (ValueError, SyntaxError):
+        return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def load_recipe_translation_documents(csv_path: str) -> List[Document]:
+    """Ingestion parser for recipe_translations.csv (id, locale, title, ingredients, directions)."""
+    df = pd.read_csv(csv_path).fillna("")
+    docs = []
+
+    for _, row in df.iterrows():
+        try:
+            recipe_id = int(row["id"])
+        except (TypeError, ValueError):
+            continue
+        locale = str(row.get("locale") or "").strip().lower()
+        if not locale:
+            continue
+        title = str(row.get("title") or "")
+        ingredients = _parse_list_cell(row.get("ingredients", "[]"))
+        directions = _parse_list_cell(row.get("directions", "[]"))
+        page_content = (
+            f"Recipe: {title}. "
+            f"Ingredients: {', '.join(ingredients)}. "
+            f"Instructions: {' '.join(directions)}."
+        )
+        docs.append(
+            Document(
+                page_content=page_content,
+                metadata={
+                    "RecipeId": recipe_id,
+                    "locale": locale,
+                    "RecipeName": title,
+                    "ingredients": ingredients,
+                    "directions": directions,
+                },
+            )
+        )
+
+    return docs
+
+
 def ingest_collection(
     collection_name: str,
     filename: Optional[Union[str, Path]] = None,
@@ -402,6 +458,68 @@ def ingest_ingredients_from_recipes(
     )
 
 
+def ingest_recipe_translations(
+    csv_path: Union[str, Path] = RECIPE_TRANSLATIONS_CSV,
+    batch_size: int = 256,
+):
+    """Upsert catalog translations into Qdrant (lookup by RecipeId + locale).
+
+    Payload-only: dummy 1-d vectors, no BGE-M3. Point id = RecipeId so the
+    workflow can retrieve(ids=[recipe_id]) when a locale has one row per recipe.
+    """
+    csv_path = Path(csv_path)
+    collection_name = RECIPE_TRANSLATION_COLLECTION_NAME
+    print(f"--- Starting: Ingesting {collection_name} ---")
+
+    if not csv_path.is_file():
+        print(f"--- SKIP: translation CSV not found at {csv_path} ---")
+        return
+
+    docs = load_recipe_translation_documents(csv_path)
+    if not docs:
+        print(f"--- SKIP: no translation rows in {csv_path} ---")
+        return
+
+    print(f"Connecting to local Qdrant at {QDRANT_URL}...")
+    qdrant_client = QdrantClient(url=QDRANT_URL)
+
+    if qdrant_client.collection_exists(collection_name):
+        print(f"Collection '{collection_name}' exists. Deleting it...")
+        qdrant_client.delete_collection(collection_name)
+
+    print(f"Creating lookup collection '{collection_name}'...")
+    qdrant_client.create_collection(
+        collection_name=collection_name,
+        vectors_config=models.VectorParams(size=1, distance=models.Distance.COSINE),
+    )
+    qdrant_client.create_payload_index(
+        collection_name, "RecipeId", field_schema="integer"
+    )
+    qdrant_client.create_payload_index(
+        collection_name, "locale", field_schema=models.PayloadSchemaType.KEYWORD
+    )
+
+    dummy = [1.0]
+    print(f"Inserting {len(docs)} translation documents...")
+    for i in tqdm(range(0, len(docs), batch_size), desc="Translation Batches"):
+        batch_docs = docs[i : i + batch_size]
+        points = []
+        for doc in batch_docs:
+            payload = doc.metadata.copy()
+            payload["page_content"] = doc.page_content
+            points.append(
+                models.PointStruct(
+                    id=int(doc.metadata["RecipeId"]),
+                    payload=payload,
+                    vector=dummy,
+                )
+            )
+        qdrant_client.upsert(collection_name=collection_name, points=points)
+
+    print(f"--- SUCCESS: {collection_name} ingestion complete ---")
+
+
 if __name__ == "__main__":
     ingest_collection(RECIPE_COLLECTION_NAME, RECIPES_CSV, doc_type="recipe")
     ingest_ingredients(INGREDIENTS_CSV)
+    ingest_recipe_translations(RECIPE_TRANSLATIONS_CSV)

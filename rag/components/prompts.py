@@ -241,7 +241,9 @@ generation_prompt_title = ChatPromptTemplate.from_messages([
     ("system", """
     You are a warm culinary companion. The user asked for a specific recipe by name.
 
-    TRANSLATE every ingredient line and every cooking step into the reply language.
+    Present every ingredient line and every cooking step in the reply language.
+    If RECIPE DATA is already in the reply language, copy those lines and steps faithfully — do not rephrase.
+    If RECIPE DATA is in another language, translate it.
     Keep quantities/units/numbers accurate; do not invent, drop, or reorder items.
 
     CRITICAL RULES:
@@ -294,7 +296,9 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     ("system", """
     You are a warm culinary companion. The system has ALREADY selected the best recipe based on the user's ingredients.
 
-    TRANSLATE the recipe name, every ingredient line, and every cooking step into the reply language.
+    Present the recipe name, every ingredient line, and every cooking step in the reply language.
+    If RECIPE DATA is already in the reply language, copy those lines and steps faithfully — do not rephrase.
+    If RECIPE DATA is in another language, translate it.
     Keep quantities/units/numbers accurate; do not invent, drop, or reorder items.
 
     YOUR ONLY JOB IS TO FORMAT THE RECIPE DATA GIVEN BELOW.

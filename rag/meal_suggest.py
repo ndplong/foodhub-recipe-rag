@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable, Optional
 
+from rag.components.language import normalize_language_code
 from rag.components.models import small_llm
 from rag.components.prompts import meal_day_pick_prompt
 from rag.components.state import DayMealPicks
 from rag.components.tools import suggest_recipe
+from rag.recipe_translation import fetch_recipe_translations, overlay_translation
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +189,21 @@ def _to_recipe_item(hit: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _localize_recipe_item(item: dict[str, Any], translation: dict[str, Any] | None) -> dict[str, Any]:
+    if not translation:
+        return item
+    title, ingredients, directions = overlay_translation(
+        item.get("title") or "",
+        list(item.get("ingredients") or []),
+        list(item.get("directions") or []),
+        translation,
+    )
+    item["title"] = title
+    item["ingredients"] = ingredients
+    item["directions"] = directions
+    return item
+
+
 def _index_hits(hits: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     indexed: dict[str, dict[str, Any]] = {}
     for hit in hits:
@@ -315,6 +332,9 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
 
     picks = _pick_ids(payload, by_slot, k)
     catalogs = {slot: _index_hits(by_slot[slot]) for slot in SLOTS}
+    locale = normalize_language_code(payload.get("language"))
+    wanted_ids = [rid for slot in SLOTS for rid in picks[slot]]
+    translations = fetch_recipe_translations(wanted_ids, locale)
 
     out: dict[str, list[dict[str, Any]]] = {}
     for slot in SLOTS:
@@ -322,6 +342,12 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         for rid in picks[slot]:
             hit = catalogs[slot].get(rid)
             if hit:
-                items.append(_to_recipe_item(hit))
+                item = _to_recipe_item(hit)
+                trans = None
+                try:
+                    trans = translations.get(int(rid))
+                except (TypeError, ValueError):
+                    trans = None
+                items.append(_localize_recipe_item(item, trans))
         out[slot] = items
     return out
