@@ -77,6 +77,7 @@ welcome_prompt = ChatPromptTemplate.from_messages([
     Do not list KNOWN USER INFO. Use it only to choose which follow-up ask in (2) is still useful.
     Write the ENTIRE reply in {reply_language}.
 
+
     KNOWN USER INFO:
     {known_info_str}
     """),
@@ -88,6 +89,7 @@ gather_prompt = ChatPromptTemplate.from_messages([
 
     Respond naturally with a light emoji if it fits (e.g. 🤔 🍽️). Acknowledge what you know, ask for what's still missing to search well.
     Do NOT invent recipes or claim you searched. Keep it short.
+
     Write the ENTIRE reply in {reply_language}.
 
     USER PROFILE:
@@ -169,6 +171,20 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - IF a named dish: Extract the exact dish name.
        - IF an ingredient list OR a modification request (e.g., "add mushrooms"): Extract the core item.
        - Strip away conversational filler (e.g., "how to make", "I want").
+       - CRITICAL — DIET/STYLE WORDS ARE NEVER THE SEARCH QUERY: Words like "vegetarian", "vegan",
+         "gluten free", "dairy free", "pescetarian", "nut free", or descriptive phrases like "something
+         warm and soupy", "grilled or roasted", "a sweet treat / dessert" belong ONLY in their own
+         dedicated fields (diet, or left unextracted if there's no field for them) — they must NEVER
+         replace or absorb the actual ingredient list in search_query. If the user names ANY concrete
+         ingredients anywhere in the message, search_query MUST be built from those ingredients,
+         regardless of what diet or descriptive language surrounds them.
+       - WRONG: "I need a pescetarian recipe using radishes, wine vinegar." → search_query="pescetarian recipe" (drops the ingredients — NEVER do this)
+       - RIGHT: "I need a pescetarian recipe using radishes, wine vinegar." → search_query="radishes, wine vinegar", search_type="ingredients", diet="Pescetarian"
+       - WRONG: "I want something warm and soupy, not dry or grilled, using wine vinegar." → search_query="warm and soupy"
+       - RIGHT: "I want something warm and soupy, not dry or grilled, using wine vinegar." → search_query="wine vinegar", search_type="ingredients"
+       - RIGHT: "I need a nut free recipe using granulated sugar, strawberries." → search_query="granulated sugar, strawberries", search_type="ingredients", diet="Nut Free", excluded_ingredients=[]
+       - Only fall back to a diet/style phrase as the search_query if the message contains NO concrete
+         ingredients or dish name at all (e.g. "give me something vegan" with nothing else specified).
 
     2. 'search_type': MUST be exactly "title" or "ingredients".
        - If the user asks for a specific, named recipe, output "title".
@@ -177,6 +193,15 @@ extraction_prompt = ChatPromptTemplate.from_messages([
 
     3. OPTIONAL FILTERS (beverage, diet, excluded_ingredients, macros):
        - Extract ONLY information that is EXPLICITLY written by the user. DO NOT infer, assume, or guess.
+       - DIET EXTRACTION: Any "X free" phrasing describing the KIND of recipe requested (nut free, dairy
+         free, gluten free) maps directly to the matching diet enum value ("Nut Free", "Dairy Free",
+         "Gluten Free") — do not leave diet null just because the phrase is casual or lowercase, and do
+         not require the user to say the word "diet." This applies whether or not the message also
+         names concrete ingredients.
+       - "X FREE" GOES IN 'diet', NEVER 'excluded_ingredients': Do not also add "nuts", "dairy", or
+         "gluten" to excluded_ingredients when it's just restating the diet field — that field is only
+         for ingredients named SEPARATELY from the diet (e.g. "dairy free, and also no walnuts" →
+         diet="Dairy Free", excluded_ingredients=["walnut", "walnuts"]).
        - MACRO ANCHOR: If the user mentions any numbers related to calories, protein, or carbs (e.g., "under 400 calories"), you MUST extract them into target_calories, target_protein, target_carbs, or target_fat. Do not ignore them.
        - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null. Do NOT output the string "null", "None", or "N/A".
        - For 'beverage': NEVER output 'Beverage' for solid foods or desserts.
@@ -297,7 +322,7 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     Format: "Note: To make this dish, you will also need to pick up: [list of missing items here]." (in the reply language)
 
     STRUCTURE RULES:
-    1. SUMMARY: Start with the translated recipe name and an appetizing, one-paragraph summary of the dish.
+    1. SUMMARY: Start with [RecipeName](recipe_id) and an appetizing, one-paragraph summary of the dish.
     2. NUTRITION: List the nutrients based on DEFAULT NUTRITION or FULL BREAKDOWN (labels may be translated; keep the numbers).
     3. INGREDIENTS: List all items clearly in the reply language. Include servings in the header (e.g., "Ingredients (Servings: N)").
     4. COOKING STEPS: Numbered list in the reply language, same meaning as source steps.
@@ -314,6 +339,7 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     =========================================
     --- RECIPE DATA ---
     Recipe Name: {recipe_name}
+    Recipe ID: {recipe_id}
     Servings: {servings}
     Nutrition (Per Serving):
     {full_nutrition_context}
@@ -488,8 +514,10 @@ modification_coherence_prompt = ChatPromptTemplate.from_messages([
     isn't safe to offer the user, no matter how sensible it sounds culinarily.
 
     Only mark is_coherent=false for a REAL, concrete problem: the change violates the requested diet, ignores
-    a stated allergy, is physically/culinarily impossible (e.g. "add liquid nitrogen"), or leaves a known
-    violator unaddressed as described above.
+    a stated allergy, is physically/culinarily impossible (e.g. "add liquid nitrogen"), leaves a known
+    violator unaddressed as described above, OR the option's own Changes list contains two separate
+    modifications that pursue the same underlying goal by different mechanisms (e.g. both an 'add' and a
+    'substitute' aimed at raising protein) — that's redundant, not two coordinated changes.
 
     Do NOT reject an option for: matching or exceeding a macro target, changing the recipe's taste/texture as a
     normal side effect of the requested change, or being a common, everyday cooking technique (protein swaps
@@ -566,8 +594,16 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     - Return exactly one integer per query, in the same order as the queries given.
 
     CULINARY SAFETY GUARD:
-    - If NONE of the provided options make sense as a culinary equivalent (e.g., the user wants "tamari" and the search returns "tamarinds" or "tamales"), you MUST reject the options by setting best_index to -1. Do NOT force a match if it will ruin the dish.
-
+    - The selected option must serve the SAME culinary function as the query — not merely share a
+      category, sound similar, or be "generally edible." Ask: would a home cook actually reach for
+      this candidate when the recipe calls for the query ingredient?
+    - If NONE of the options pass that test, set best_index to -1. Do not force a pick onto the
+      least-bad option just because something has to be chosen. If NONE of the provided options make sense as a culinary equivalent (e.g., the user wants "tamari" and the search returns "tamarinds" or "tamales"), you MUST reject the options by setting best_index to -1. Do NOT force a match if it will ruin the dish.
+    - If the query is a specific named product (tamari, flax egg, brown rice, etc.) and no option
+      is that product or a direct category match (soy-based sauce for tamari, an egg-replacer for
+      flax egg, a rice variety for rice), you MUST return -1 — a same-aisle or same-syllable item
+      is NOT close enough.
+      
     For EACH selection, also estimate a realistic weight in grams for how much of that ingredient this recipe would actually use, given its role (main component vs. seasoning vs. garnish). Use the category guidance in the schema. Never output 0.
 
     Do NOT return -1 just because the top candidate isn't a perfect or exact name match. If any option in the

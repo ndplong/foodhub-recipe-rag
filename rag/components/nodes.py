@@ -82,7 +82,7 @@ DIET_RULES_MAP = {
     "Vegan": "- Compliant: Plant-based foods, fruits, vegetables, grains, legumes, nuts, seeds, mushrooms, vegetable oils, water, dry spices.\n- VIOLATIONS: Animal meats, poultry, fish, seafood, dairy (milk, butter, cheese, cream, yogurt), eggs, honey, gelatin, lard.",
     "Vegetarian": "- Compliant: Plant-based foods, grains, nuts, seeds, dairy, eggs, honey.\n- VIOLATIONS: Land meats, poultry, fish, seafood, gelatin, lard, meat-based broths.",
     "Pescetarian": "- Compliant: Plant-based foods, dairy, eggs, fish, shellfish, seafood.\n- VIOLATIONS: Land animal meats (beef, pork, lamb), poultry (chicken, turkey).",
-    "Gluten Free": "- Compliant: Rice, corn, potatoes, quinoa, meats, fish, eggs, dairy, fruits, vegetables, pure oils.\n- VIOLATIONS: Wheat, barley, rye, traditional pasta, bread, flour, soy sauce (unless GF), seitan, breading.",
+    "Gluten Free": "- Compliant: Rice, corn, potatoes, quinoa, meats, fish, eggs, dairy, fruits, vegetables, pure oils, and gluten-free flours (rice flour, almond flour, sorghum flour, cottonseed flour, corn flour, oat flour if certified GF).\n- VIOLATIONS: Wheat, barley, rye, wheat/barley/rye-derived flour, traditional wheat pasta, bread, soy sauce (unless GF), seitan, breading.",
     "Dairy Free": "- Compliant: Plant-based foods, meats, fish, eggs, plant milks, plant oils.\n- VIOLATIONS: Milk, butter, cheese, heavy cream, yogurt, sour cream, ghee, whey.",
     "Nut Free": "- Compliant: Grains, seeds, beans, meats, fish, dairy, fruits, vegetables, seed oils.\n- VIOLATIONS: Peanuts, tree nuts (almonds, walnuts, cashews), peanut butter, nut oils.",
     "Alcoholic": "- Compliant: Contains or allows wine, beer, liquor, spirits, cooking alcohol.",
@@ -185,6 +185,20 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
 
     return False
 
+def _passes_semantic_safety_net(query: str, candidate_name: str, threshold: float = 0.45) -> bool:
+    """Cheap backstop against bad LLM selections (e.g. 'tamari' -> 'tamarinds').
+    Not a replacement for the LLM's culinary judgment — just a floor."""
+    if not query or not candidate_name:
+        return True
+    encoded = embedding_model.encode([query.lower(), candidate_name.lower()],
+                                      return_dense=True, return_sparse=False, return_colbert_vecs=False)
+    vecs = encoded["dense_vecs"]
+    denom = (np.linalg.norm(vecs[0]) * np.linalg.norm(vecs[1]))
+    if denom == 0:
+        return True
+    sim = float((vecs[0] @ vecs[1]) / denom)
+    return sim >= threshold
+
 def _same_recipe(a: dict | None, b: dict | None) -> bool:
     """True when two recipe dicts refer to the same dish."""
     if not a or not b:
@@ -195,7 +209,6 @@ def _same_recipe(a: dict | None, b: dict | None) -> bool:
     an = (a.get("RecipeName") or a.get("title") or "").strip().lower()
     bn = (b.get("RecipeName") or b.get("title") or "").strip().lower()
     return bool(an) and an == bn
-
 
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
@@ -214,20 +227,33 @@ def _shorten_for_prompt(name: str) -> str:
         return name.strip()
 
 def find_likely_target_indices(user_request: str, current_ingredients: list, threshold: float = 0.65) -> list[int]:
-    """Semantic match using spaCy noun extraction + BGE-M3 embeddings (batched)."""
+    """Semantic match using spaCy noun-chunk extraction + BGE-M3 embeddings (batched)."""
     if not user_request or not current_ingredients:
         return []
 
-    # 1. Use spaCy to strip conversational filler and extract ONLY the nouns
     req_doc = nlp(user_request.lower())
-    extracted_nouns = []
 
-    for token in req_doc:
-        if token.pos_ in ("NOUN", "PROPN") and token.is_alpha:
-            if token.lemma_ not in GENERIC_INGREDIENT_WORDS and token.lemma_ not in REMOVAL_SIGNAL_WORDS and token.lemma_ not in REDUCTION_SIGNAL_WORDS:
-                extracted_nouns.append(token.text)
+    # 1. Pull out candidate noun chunks, stripped of determiners/generic filler words
+    chunks = []
+    for chunk in req_doc.noun_chunks:
+        words = [
+            tok.text for tok in chunk
+            if tok.is_alpha and tok.lemma_ not in GENERIC_INGREDIENT_WORDS
+            and tok.lemma_ not in REMOVAL_SIGNAL_WORDS and tok.lemma_ not in REDUCTION_SIGNAL_WORDS
+            and tok.pos_ not in ("DET", "PRON")
+        ]
+        if words:
+            chunks.append(" ".join(words))
 
-    clean_target = " ".join(extracted_nouns) if extracted_nouns else user_request.lower()
+    if not chunks:
+        # Fallback for sentences spaCy doesn't chunk cleanly — same behavior as before.
+        extracted_nouns = [
+            token.text for token in req_doc
+            if token.pos_ in ("NOUN", "PROPN") and token.is_alpha
+            and token.lemma_ not in GENERIC_INGREDIENT_WORDS
+            and token.lemma_ not in REMOVAL_SIGNAL_WORDS and token.lemma_ not in REDUCTION_SIGNAL_WORDS
+        ]
+        chunks = [" ".join(extracted_nouns)] if extracted_nouns else [user_request.lower()]
 
     # 2. Collect ingredient names, keeping index alignment for those with a usable name
     names = []
@@ -241,30 +267,39 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
     if not names:
         return []
 
-    # 3. Single batched encode call: target + all ingredient names together
-    batch_texts = [clean_target] + names
+    matched = set()
+
+    for chunk in chunks:
+        chunk_tokens = set(re.findall(r"[a-z0-9]+", chunk.lower()))
+        if not chunk_tokens:
+            continue
+        for idx, name in zip(idx_map, names):
+            if chunk_tokens.issubset(set(re.findall(r"[a-z0-9]+", name.lower()))):
+                matched.add(idx)
+
+    # 3. Single batched encode call: every chunk + all ingredient names together
+    batch_texts = chunks + names
     encoded = embedding_model.encode(batch_texts, return_dense=True, return_sparse=False, return_colbert_vecs=False)
     vecs = encoded['dense_vecs']
 
-    req_vec = vecs[0]
-    req_norm = np.linalg.norm(req_vec)
-    if req_norm == 0:
-        return []
-
-    ing_vecs = vecs[1:]
-    matches = []
-
-    # 4. Vectorized cosine similarity against all ingredients at once
+    chunk_vecs = vecs[:len(chunks)]
+    ing_vecs = vecs[len(chunks):]
     ing_norms = np.linalg.norm(ing_vecs, axis=1)
     valid_mask = ing_norms > 0
-    similarities = np.zeros(len(ing_vecs))
-    similarities[valid_mask] = (ing_vecs[valid_mask] @ req_vec) / (ing_norms[valid_mask] * req_norm)
 
-    for i, sim in enumerate(similarities):
-        if sim >= threshold:
-            matches.append(idx_map[i])
+    # 4. Each chunk gets its own similarity pass; any ingredient any chunk matches
+    #    strongly enough is a likely target.
+    for chunk_vec in chunk_vecs:
+        chunk_norm = np.linalg.norm(chunk_vec)
+        if chunk_norm == 0:
+            continue
+        similarities = np.zeros(len(ing_vecs))
+        similarities[valid_mask] = (ing_vecs[valid_mask] @ chunk_vec) / (ing_norms[valid_mask] * chunk_norm)
+        for i, sim in enumerate(similarities):
+            if sim >= threshold:
+                matched.add(idx_map[i])
 
-    return matches
+    return sorted(matched)
 
 def _snap_to_culinary_fraction(value: float, allow_fine: bool = False):
     """Snaps to common fractions without being overly rigid or generating weird 1/8ths."""
@@ -391,10 +426,6 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
 
                 tsp_word = "tsp" if whole > 1 or (whole == 1 and frac_str != "0") else "tsp"
                 return f"{amount_str} {tsp_word} {name}"
-
-    # 4. Clean Grams Fallback
-    display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
-    return f"{name} ({display_grams}g)"
 
     # 4. Clean Grams Fallback
     display_grams = int(grams) if grams % 1 == 0 else round(grams, 1)
@@ -643,14 +674,16 @@ def _search_all_option_ingredients(
     requested_diet: Optional[str],
     rejected_by_query: Optional[dict] = None,
 ):
-    """Batch-search every new_ingredient_query across ALL proposed options in ONE Qdrant
-    round-trip, before the user ever sees them. Excludes candidates already rejected on
-    a prior retry attempt. Returns:
-      - cache: {query.lower(): results} — reused by apply_modification_node, no re-search
-      - availability_by_label: {option_label: human-readable findings} — fed to coherence check
+    """Batch-search every new_ingredient_query, then run the SAME strict selector
+    used at apply-time so 'availability' reflects true selectability, not just
+    nonzero search hits. Returns:
+      - cache: {query.lower(): raw results} — reused by apply_modification_node
+      - availability_by_label: human-readable findings fed to coherence check
+      - selection_cache: {query.lower(): resolved best_index or None} — reused
+        by apply_modification_node so it doesn't re-judge with a stricter prompt
     """
     rejected_by_query = rejected_by_query or {}
-    seen_queries = {}  # query_lower -> (query_text, exclude_ids_list)
+    seen_queries = {}
     for strat in strategies_result.options:
         for mod in strat.modifications:
             if mod.action not in ("add", "substitute") or not mod.new_ingredient_query:
@@ -667,6 +700,7 @@ def _search_all_option_ingredients(
             seen_queries[key] = (mod.new_ingredient_query, exclude_ids or None)
 
     cache = {}
+    selection_cache = {}
     if seen_queries:
         queries = [q for q, _ in seen_queries.values()]
         exclude_ids = [eid for _, eid in seen_queries.values()]
@@ -677,6 +711,36 @@ def _search_all_option_ingredients(
         for key, res in zip(seen_queries.keys(), results):
             cache[key] = res
 
+        # Run the SAME strict selection used in apply_modification_node, now,
+        # so a bad-but-nonempty match can't sail through coherence.
+        pending = [(key, res) for key, res in cache.items() if res]
+        if pending:
+            batched_queries_str = "\n\n".join([
+                f"QUERY {i}: \"{key}\"\nOptions:\n" + "\n".join(
+                    f"[{idx}] {r['metadata'].get('NaturalName', r['name'])}" for idx, r in enumerate(res)
+                )
+                for i, (key, res) in enumerate(pending)
+            ])
+            batch_chain = batch_ingredient_selection_prompt | small_llm.with_structured_output(
+                BatchIngredientSelection, method="json_schema", strict=True
+            )
+            try:
+                batch_result = batch_chain.invoke({
+                    "recipe_name": "N/A", "requested_diet": requested_diet,
+                    "batched_queries_str": batched_queries_str,
+                })
+                sel_by_idx = {s.query_index: s for s in batch_result.selections}
+                for i, (key, res) in enumerate(pending):
+                    sel = sel_by_idx.get(i)
+                    if sel is not None and 0 <= sel.best_index < len(res):
+                        selection_cache[key] = sel.best_index
+                    else:
+                        selection_cache[key] = None
+            except Exception as e:
+                print(f"--- PROPOSE-TIME SELECTION ERROR (fail-open): {e} ---")
+                for key, res in pending:
+                    selection_cache[key] = None
+
     availability_by_label = {}
     for strat in strategies_result.options:
         lines = []
@@ -685,14 +749,14 @@ def _search_all_option_ingredients(
                 continue
             key = mod.new_ingredient_query.lower()
             found = cache.get(key, [])
-            if found:
-                top_names = ", ".join(r["metadata"].get("NaturalName", r["name"]) for r in found[:3])
-                lines.append(f'- "{mod.new_ingredient_query}" -> found: {top_names}')
+            sel_idx = selection_cache.get(key)
+            if found and sel_idx is not None:
+                lines.append(f'- "{mod.new_ingredient_query}" -> found: {found[sel_idx]["metadata"].get("NaturalName", found[sel_idx]["name"])}')
             else:
                 lines.append(f'- "{mod.new_ingredient_query}" -> NO MATCH FOUND in database')
         availability_by_label[strat.label] = "\n".join(lines) if lines else "(no new ingredients required for this option)"
 
-    return cache, availability_by_label
+    return cache, availability_by_label, selection_cache
 
 def _dedup_strategy_options(options: list, ingredient_search_cache: dict):
     """Collapse strategies that make the identical underlying edit but were phrased
@@ -1184,12 +1248,13 @@ def extract_constraints_node(state: SystemState):
     print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
 
     extracted_diet = result.diet
+    raw_extracted_diet = extracted_diet  # snapshot BEFORE the guard below can null it out
     if extracted_diet and extracted_diet != "None":
         recent_user_text = " ".join(
             str(m.content) for m in state.get("messages", [])[-3:]
             if isinstance(m, HumanMessage)
         ).lower().replace("-", " ")
-        if extracted_diet.lower() not in recent_user_text:
+        if extracted_diet.lower().replace("-", " ") not in recent_user_text:
             print(f"--- DIET GUARD: extractor returned '{extracted_diet}' but it wasn't named by the user — dropping ---")
             extracted_diet = None
 
@@ -1198,6 +1263,7 @@ def extract_constraints_node(state: SystemState):
         "search_type": result.search_type,
         "beverage": result.beverage,
         "diet": extracted_diet,
+        "raw_extracted_diet": raw_extracted_diet,
         "excluded_ingredients": result.excluded_ingredients,
         "target_calories": result.target_calories,
         "target_protein": result.target_protein,
@@ -1207,7 +1273,10 @@ def extract_constraints_node(state: SystemState):
     }
 
 def retrieve_recipes_node(state: dict):
-    """Executes a semantic search in Qdrant applying the extracted filters with cross-encoder reranking."""
+    """Executes a semantic search in Qdrant applying the extracted filters with cross-encoder reranking.
+    Retries with progressively relaxed constraints if the strict filter set returns
+    nothing — macros relax first, then diet. excluded_ingredients NEVER relaxes
+    (allergy safety data, not a preference)."""
 
     print("--- RETRIEVING RECIPES ---")
 
@@ -1218,16 +1287,51 @@ def retrieve_recipes_node(state: dict):
     excluded_ingredients = state.get("excluded_ingredients", [])
     past_suggestions = state.get("past_suggestions", [])
 
-    results = suggest_recipe.invoke({
-        "search_query": query,
-        "search_type": search_type,
-        "beverage": beverage,
-        "diet": diet,
-        "excluded_ingredients": excluded_ingredients,
-        "past_suggestions": past_suggestions,
-        "user_id": state.get("user_id"),
-        "k": 5,
-    })
+    target_calories = state.get("target_calories")
+    target_protein = state.get("target_protein")
+    target_carbs = state.get("target_carbs")
+    target_fat = state.get("target_fat")
+    has_macros = any(v is not None for v in (target_calories, target_protein, target_carbs, target_fat))
+
+    stages = [{"label": "strict", "diet": diet, "macros": True}]
+    if has_macros:
+        stages.append({"label": "macros_relaxed", "diet": diet, "macros": False})
+    if diet:
+        stages.append({"label": "diet_and_macros_relaxed", "diet": None, "macros": False})
+
+    results = []
+    diagnostics = None
+    retry_count = 0
+
+    for i, stage in enumerate(stages):
+        call_args = {
+            "search_query": query,
+            "search_type": search_type,
+            "beverage": beverage,
+            "diet": stage["diet"],
+            "excluded_ingredients": excluded_ingredients,
+            "past_suggestions": past_suggestions,
+            "user_id": state.get("user_id"),
+            "k": 5,
+        }
+        if stage["macros"]:
+            call_args.update({
+                "target_calories_max": target_calories,
+                "target_protein_min": target_protein,
+                "target_carbs_max": target_carbs,
+                "target_fat_max": target_fat,
+            })
+
+        results = suggest_recipe.invoke(call_args)
+        if results:
+            if i > 0:
+                retry_count = i
+                diagnostics = (
+                    f"Couldn't find recipes matching the full request, so I relaxed constraints "
+                    f"(stage: {stage['label']}) to still show something relevant."
+                )
+            break
+        print(f"--- RETRIEVAL: stage '{stage['label']}' returned 0 results, relaxing ---")
 
     updated_past_suggestions = list(past_suggestions)
     seen_titles = set(updated_past_suggestions)
@@ -1240,6 +1344,8 @@ def retrieve_recipes_node(state: dict):
     return {
         "retrieved_recipes": results,
         "past_suggestions": updated_past_suggestions,
+        "retrieval_retry_count": retry_count,
+        "prior_search_diagnostics": diagnostics,
     }
 
 def select_recipe_node(state: SystemState):
@@ -1594,7 +1700,7 @@ def propose_modifications_node(state: SystemState):
     # Search every option's new ingredients BEFORE anything is shown to the user,
     # excluding anything already rejected on a prior retry for this same query.
     rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
-    ingredient_search_cache, availability_by_label = _search_all_option_ingredients(
+    ingredient_search_cache, availability_by_label, selection_cache = _search_all_option_ingredients(
         strategies_result, current_ingredients, ctx["requested_diet"], rejected_by_query
     )
 
@@ -1661,6 +1767,7 @@ def propose_modifications_node(state: SystemState):
         opt["index"] = i
 
     ctx["ingredient_search_cache"] = ingredient_search_cache
+    ctx["selection_cache"] = selection_cache
 
     if not validated_options:
         return {
@@ -1759,7 +1866,7 @@ def apply_modification_node(state: SystemState):
 
     updated_ingredients = []
     applied_mods = list(state.get("applied_modifications") or [])
-    removed_raw_phrases = list(state.get("removed_raw_phrases") or [])  
+    removed_raw_phrases = list(state.get("removed_raw_phrases") or [])
     failed_searches = []
     new_rejected_ids = {}
     resolution_log = []
@@ -1777,64 +1884,29 @@ def apply_modification_node(state: SystemState):
         if existing is None or existing.action not in ("remove", "substitute"):
             missed_violators.append(v_idx)
 
-    # --- BUILD ONE COMBINED BATCH: violator substitutes + plain adds/substitutes ---
-    combined_queries = []
-    combined_exclude_ids = []
+    ingredient_search_cache = ctx.get("ingredient_search_cache", {}) or {}
+    rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
 
-    # Section 1: missed violators
+    # --- SEARCH 1: violator substitutes only (must run first — the safety net's
+    # decisions feed into what candidate_mods looks like below) ---
+    violator_queries = []
+    violator_exclude_ids = []
     violator_query_meta = []  # (v_idx, ing_name, query)
     for v_idx in missed_violators:
         ing = current_ingredients[v_idx]
         ing_name = ing.get("display_string") or _shorten_for_prompt(ing.get("name") or ing.get("natural_name") or "")
         query = f"alternative to {ing_name}"
-        combined_queries.append(query)
-        combined_exclude_ids.append(ing.get("base_metadata", {}).get("ID"))
+        violator_queries.append(query)
+        violator_exclude_ids.append(ing.get("base_metadata", {}).get("ID"))
         violator_query_meta.append((v_idx, ing_name, query))
 
-    violator_count = len(combined_queries)
-
-    # Section 2: plain adds + indexed substitutes (resolved after processing removals/reductions below,
-    # but the ingredient list itself is fixed, so we can compute the candidate mods up front)
-    plain_adds = [mod for mod in mod_result.modifications if mod.action == "add" and mod.new_ingredient_query]
-    indexed_substitutes = [mod for mod in mods_by_index.values() if mod.action == "substitute" and mod.new_ingredient_query]
-    candidate_mods = _dedup_candidate_mods(plain_adds + indexed_substitutes)
-
-    ingredient_search_cache = ctx.get("ingredient_search_cache", {}) or {}
-    rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
-
-    for mod in candidate_mods:
-        cache_key = (mod.new_ingredient_query or "").lower()
-        if cache_key in ingredient_search_cache:
-            continue  # already searched at propose time — reused below, no re-query needed
-        combined_queries.append(mod.new_ingredient_query)
-        prior_rejected = rejected_by_query.get(cache_key, [])
-        if mod.action == "substitute" and mod.old_ingredient_index is not None:
-            old_ing = current_ingredients[mod.old_ingredient_index]
-            old_id = old_ing.get("base_metadata", {}).get("ID")
-            combined_exclude_ids.append(([old_id] if old_id is not None else []) + prior_rejected)
-        else:
-            combined_exclude_ids.append(prior_rejected or None)
-
-    combined_results = []
-    if combined_queries:
-        n_fresh = len(combined_queries) - violator_count
-        print(f"--- COMBINED BATCH SEARCH: {violator_count} violator + {n_fresh} uncached add/sub queries (rest from propose-time cache) ---")
-        combined_results = search_ingredient_hybrid_batch.invoke({
-            "queries": combined_queries, "diet": requested_diet, "k": 7, "exclude_ids": combined_exclude_ids,
+    violator_results = []
+    if violator_queries:
+        print(f"--- VIOLATOR SAFETY-NET SEARCH: {len(violator_queries)} query(ies) ---")
+        violator_results = search_ingredient_hybrid_batch.invoke({
+            "queries": violator_queries, "diet": requested_diet, "k": 7, "exclude_ids": violator_exclude_ids,
         })
 
-    violator_results = combined_results[:violator_count]
-    fresh_addsub_results = iter(combined_results[violator_count:])
-
-    addsub_results = []
-    for mod in candidate_mods:
-        cache_key = (mod.new_ingredient_query or "").lower()
-        if cache_key in ingredient_search_cache:
-            addsub_results.append(ingredient_search_cache[cache_key])
-        else:
-            addsub_results.append(next(fresh_addsub_results))
-
-    # --- APPLY VIOLATOR SAFETY NET RESULTS ---
     for (v_idx, ing_name, query), sub_results in zip(violator_query_meta, violator_results):
         if sub_results:
             mods_by_index[v_idx] = SingleModification(
@@ -1844,9 +1916,47 @@ def apply_modification_node(state: SystemState):
                 new_ingredient_query=query,
                 estimated_grams=current_ingredients[v_idx].get("weight_grams", 0),
             )
-            substitution_map[str(v_idx)] = {"old": ing_name, "new": query}
+            # seed the cache so the add/sub search below reuses these results
+            ingredient_search_cache[query.lower()] = sub_results
         else:
             print(f"--- SAFETY NET: no substitute found for '{ing_name}', leaving as-is — validate_recipe_node will reject ---")
+
+    # --- candidate_mods now correctly includes the safety-net substitutions ---
+    plain_adds = [mod for mod in mod_result.modifications if mod.action == "add" and mod.new_ingredient_query]
+    indexed_substitutes = [mod for mod in mods_by_index.values() if mod.action == "substitute" and mod.new_ingredient_query]
+    candidate_mods = _dedup_candidate_mods(plain_adds + indexed_substitutes)
+
+    # --- SEARCH 2: adds + substitutes (cache-aware — skips anything already
+    # resolved at propose-time OR by the violator search above) ---
+    addsub_queries = []
+    addsub_exclude_ids = []
+    for mod in candidate_mods:
+        cache_key = (mod.new_ingredient_query or "").lower()
+        if cache_key in ingredient_search_cache:
+            continue
+        addsub_queries.append(mod.new_ingredient_query)
+        prior_rejected = rejected_by_query.get(cache_key, [])
+        if mod.action == "substitute" and mod.old_ingredient_index is not None:
+            old_ing = current_ingredients[mod.old_ingredient_index]
+            old_id = old_ing.get("base_metadata", {}).get("ID")
+            addsub_exclude_ids.append(([old_id] if old_id is not None else []) + prior_rejected)
+        else:
+            addsub_exclude_ids.append(prior_rejected or None)
+
+    fresh_addsub_results = iter([])
+    if addsub_queries:
+        print(f"--- ADD/SUB SEARCH: {len(addsub_queries)} uncached query(ies) ---")
+        fresh_addsub_results = iter(search_ingredient_hybrid_batch.invoke({
+            "queries": addsub_queries, "diet": requested_diet, "k": 7, "exclude_ids": addsub_exclude_ids,
+        }))
+
+    addsub_results = []
+    for mod in candidate_mods:
+        cache_key = (mod.new_ingredient_query or "").lower()
+        if cache_key in ingredient_search_cache:
+            addsub_results.append(ingredient_search_cache[cache_key])
+        else:
+            addsub_results.append(next(fresh_addsub_results))
 
     # PROCESS REMOVALS AND REDUCTIONS BY INDEX
     substitute_slot_by_index = {}
@@ -1903,21 +2013,48 @@ def apply_modification_node(state: SystemState):
         ])
         pending.append({"mod": mod, "valid_results": valid_results, "options_str": options_str})
 
-    if pending:
-        batched_queries_str = "\n\n".join([
-            f"QUERY {i}: \"{p['mod'].new_ingredient_query}\"\nOptions:\n{p['options_str']}" for i, p in enumerate(pending)
-        ])
-        batch_chain = batch_ingredient_selection_prompt | small_llm.with_structured_output(
-            BatchIngredientSelection, method="json_schema", strict=True
-        )
-        batch_result = batch_chain.invoke({
-            "recipe_name": recipe_name, "requested_diet": requested_diet, "batched_queries_str": batched_queries_str,
-        })
-        selections = batch_result.selections
-        while len(selections) < len(pending):
-            selections.append(BatchSelectionItem(query_index=len(selections), best_index=-1, estimated_grams=0.0))
+    sel_by_query_index = {}
 
-        sel_by_query_index = {s.query_index: s for s in batch_result.selections}
+    if pending:
+        # Reuse the propose-time verdict where we have one; only ask the LLM
+        # again for whatever wasn't resolved at propose time (safety-net
+        # violator subs, or anything that was a cache miss earlier).
+        selection_cache = ctx.get("selection_cache", {}) or {}
+        needs_llm = []          # list of (pending_index, p)
+        needs_llm_query_map = []  # parallel list: the batch-query-index -> pending_index
+
+        for i, p in enumerate(pending):
+            key = (p["mod"].new_ingredient_query or "").lower()
+            if key in selection_cache:
+                cached_idx = selection_cache[key]
+                sel_by_query_index[i] = BatchSelectionItem(
+                    query_index=i,
+                    best_index=cached_idx if cached_idx is not None else -1,
+                    estimated_grams=float(p["mod"].estimated_grams or 0.0),
+                )
+            else:
+                needs_llm_query_map.append(i)
+                needs_llm.append(p)
+
+        if needs_llm:
+            batched_queries_str = "\n\n".join([
+                f"QUERY {j}: \"{p['mod'].new_ingredient_query}\"\nOptions:\n{p['options_str']}"
+                for j, p in enumerate(needs_llm)
+            ])
+            batch_chain = batch_ingredient_selection_prompt | small_llm.with_structured_output(
+                BatchIngredientSelection, method="json_schema", strict=True
+            )
+            batch_result = batch_chain.invoke({
+                "recipe_name": recipe_name, "requested_diet": requested_diet, "batched_queries_str": batched_queries_str,
+            })
+            selections = batch_result.selections
+            while len(selections) < len(needs_llm):
+                selections.append(BatchSelectionItem(query_index=len(selections), best_index=-1, estimated_grams=0.0))
+
+            for sel in selections:
+                pending_idx = needs_llm_query_map[sel.query_index]
+                sel_by_query_index[pending_idx] = sel
+
         resolved_ingredient_index = {}
 
         for i, p in enumerate(pending):
@@ -1959,14 +2096,15 @@ def apply_modification_node(state: SystemState):
                 continue
 
             new_item = valid_results[sel_idx]
-            resolution_log.append({
-                "query": mod.new_ingredient_query,
-                "action": mod.action,
-                "candidates": candidate_names,
-                "best_index": sel_idx,
-                "selected_name": new_item["metadata"].get("NaturalName", new_item["name"]),
-                "outcome": "selected",
-            })
+            new_name = new_item["metadata"].get("NaturalName", new_item["name"])
+            if not _passes_semantic_safety_net(mod.new_ingredient_query, new_name):
+                failed_searches.append(mod.new_ingredient_query)
+                resolution_log.append({
+                    "query": mod.new_ingredient_query, "action": mod.action,
+                    "candidates": candidate_names, "best_index": sel_idx,
+                    "selected_name": new_name, "outcome": "rejected_semantic_safety_net",
+                })
+                continue
             final_grams = sel_item.estimated_grams
             if final_grams is None or final_grams <= 0:
                 final_grams = 5.0
@@ -1983,7 +2121,7 @@ def apply_modification_node(state: SystemState):
                     old_name = old_ing.get("display_string") or old_ing.get("natural_name") or old_ing.get("name")
                     new_name = new_item["metadata"].get("NaturalName", new_item["name"])
                     applied_mods.append(f"- Substituted: {old_name} with {new_name} ({mod.estimated_grams}g){alt_str}")
-                    substitution_map[str(mod.old_ingredient_index)]["new"] = new_name
+                    substitution_map.setdefault(str(mod.old_ingredient_index), {"old": old_name})["new"] = new_name
                 else:
                     applied_mods.append(f"- Substituted with {new_item['name']} ({mod.estimated_grams}g){alt_str}")
             elif mod.action == "add":
@@ -2260,8 +2398,6 @@ def generate_response_node(state: SystemState):
             f"{i + 1}. " + re.sub(r'^[\d\.\s\)]+', '', step)
             for i, step in enumerate(steps_response.steps)
         ])
-        # Always show the working ingredient list — never trust the LLM to re-list
-        # ingredients (it can re-introduce items already removed, e.g. salt).
         translated_ingredients = final_user_ingredients
         display_title = (steps_response.recipe_title or recipe_name).strip() or recipe_name
 
