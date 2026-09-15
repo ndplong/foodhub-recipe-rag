@@ -85,6 +85,7 @@ class SystemState(MessagesState):
     resolved_modification_diet: Optional[str]  # For testing
     failed_searches: Optional[List[str]]   # For testing
     ingredient_resolution_log: Optional[List[Dict[str, Any]]]   # For testing
+    raw_extracted_diet: Optional[str] # For testing
 
 class DayMealPicks(BaseModel):
     """LLM pick of unique recipe ids for a day's three main meals."""

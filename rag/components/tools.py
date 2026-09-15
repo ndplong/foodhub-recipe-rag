@@ -29,12 +29,16 @@ def suggest_recipe(
     excluded_ingredients: Optional[List[str]] = None,
     past_suggestions: Optional[List[str]] = None,
     exclude_recipe_ids: Optional[List[int]] = None,
+    target_calories_max: Optional[float] = None,
+    target_protein_min: Optional[float] = None,
+    target_carbs_max: Optional[float] = None,
+    target_fat_max: Optional[float] = None,
     user_id: Optional[int] = None,
     k: int = 10
 ):
     """
     Search for recipes based on a theme, meal type, or cuisine using Hybrid Search.
-    You can also apply filters for category or maximum cooking time.
+    You can also apply filters for category, nutritional targets, or visibility.
     """
     must_conditions = []
     not_condition = []
@@ -91,6 +95,37 @@ def suggest_recipe(
             )
         )
 
+    # --- NUTRITIONAL FILTERS ---
+    if target_calories_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="calories_kcal",
+                range=qdrant_models.Range(lte=target_calories_max)
+            )
+        )
+    if target_protein_min is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="protein_g",
+                range=qdrant_models.Range(gte=target_protein_min)
+            )
+        )
+    if target_carbs_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="carbs_g",
+                range=qdrant_models.Range(lte=target_carbs_max)
+            )
+        )
+    if target_fat_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="fat_g",
+                range=qdrant_models.Range(lte=target_fat_max)
+            )
+        )
+
+    # --- VISIBILITY & FILTER ASSEMBLY ---
     vis_filter = visibility_filter(user_id)
     if must_conditions or not_condition:
         qdrant_filter = qdrant_models.Filter(
