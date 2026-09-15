@@ -18,6 +18,7 @@ from rag.components.models import (
     models_ready,
     prefer_primary_llm,
 )
+from rag.components.usage import collect_usage, snapshot
 from rag.meal_suggest import suggest_day
 from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
 from rag.shopping_list import group_shopping_list
@@ -80,6 +81,7 @@ class ChatResponse(BaseModel):
     options: Optional[list[dict]] = None
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
+    usage: Optional[dict] = None
 
 
 class WelcomeResponse(BaseModel):
@@ -89,6 +91,7 @@ class WelcomeResponse(BaseModel):
     known_info: dict = {}
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
+    usage: Optional[dict] = None
 
 
 class MappedIngredientPayload(BaseModel):
@@ -146,6 +149,7 @@ class MealDaySuggestResponse(BaseModel):
     breakfast: list[RecipeItem] = []
     lunch: list[RecipeItem] = []
     dinner: list[RecipeItem] = []
+    usage: Optional[dict] = None
 
 
 class ShoppingListRecipeInput(BaseModel):
@@ -185,6 +189,7 @@ class ShoppingListGroupOut(BaseModel):
 
 class ShoppingListGroupResponse(BaseModel):
     groups: list[ShoppingListGroupOut] = []
+    usage: Optional[dict] = None
 
 
 class IngredientLookupRequest(BaseModel):
@@ -247,7 +252,9 @@ def welcome(body: WelcomeRequest):
     )
 
     try:
-        result = run_welcome(payload)
+        with collect_usage():
+            result = run_welcome(payload)
+            result["usage"] = snapshot()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Welcome failed: {exc}") from exc
 
@@ -269,7 +276,9 @@ def chat(body: ChatRequest):
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     try:
-        result = run_chat(payload)
+        with collect_usage():
+            result = run_chat(payload)
+            result["usage"] = snapshot()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
 
@@ -288,7 +297,9 @@ def meals_suggest_day(body: MealDaySuggestRequest):
         json.dumps(payload, ensure_ascii=False, indent=2),
     )
     try:
-        result = suggest_day(payload)
+        with collect_usage():
+            result = suggest_day(payload)
+            result["usage"] = snapshot()
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Meal suggest-day failed: {exc}"
@@ -308,7 +319,9 @@ def meals_group_shopping_list(body: ShoppingListGroupRequest):
         json.dumps(payload, ensure_ascii=False, indent=2),
     )
     try:
-        result = group_shopping_list(payload)
+        with collect_usage():
+            result = group_shopping_list(payload)
+            result["usage"] = snapshot()
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Shopping-list grouping failed: {exc}"

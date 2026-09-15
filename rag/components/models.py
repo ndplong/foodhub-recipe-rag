@@ -26,6 +26,7 @@ from scripts.bootstrap_models import ensure_lid_model, ensure_spacy_model
 
 from .embeddings import embedding_model
 from .state import TurnDecision
+from .usage import provider_name, record as record_usage
 
 import fasttext
 import spacy
@@ -270,6 +271,14 @@ def _switch_all_to_primary() -> bool:
         return True
 
 
+def _track(message: Any) -> None:
+    record_usage(
+        message,
+        provider=provider_name(_active_source),
+        model=_endpoint_for(_active_source)[1],
+    )
+
+
 class FailoverStructured(Runnable):
     """Structured-output wrapper that retries once after desktop→Mac failover."""
 
@@ -280,37 +289,74 @@ class FailoverStructured(Runnable):
         self._kwargs = kwargs
 
     def _bound(self):
-        return self._parent._llm.with_structured_output(self._schema, **self._kwargs)
+        kwargs = {**self._kwargs, "include_raw": True}
+        return self._parent._llm.with_structured_output(self._schema, **kwargs)
 
     def _error(self, exc: BaseException) -> RuntimeError:
         schema_name = getattr(self._schema, "__name__", str(self._schema))
         return RuntimeError(f"Structured output failed for {schema_name}: {exc}")
 
+    def _parsed(self, result: Any) -> Any:
+        if isinstance(result, dict) and "parsed" in result:
+            _track(result.get("raw"))
+            parsed = result.get("parsed")
+            if parsed is None:
+                raise self._error(result.get("parsing_error") or "structured parse failed")
+            return parsed
+        _track(result)
+        return result
+
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
         try:
-            return self._bound().invoke(input, config=config, **kwargs)
+            result = self._bound().invoke(input, config=config, **kwargs)
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
                     try:
-                        return self._bound().invoke(input, config=config, **kwargs)
+                        result = self._bound().invoke(input, config=config, **kwargs)
                     except Exception as fallback_exc:
                         raise self._error(fallback_exc) from fallback_exc
-            raise self._error(exc) from exc
+                else:
+                    raise self._error(exc) from exc
+            else:
+                raise self._error(exc) from exc
+        return self._parsed(result)
 
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
     ) -> Any:
         try:
-            return await self._bound().ainvoke(input, config=config, **kwargs)
+            result = await self._bound().ainvoke(input, config=config, **kwargs)
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
                     try:
-                        return await self._bound().ainvoke(input, config=config, **kwargs)
+                        result = await self._bound().ainvoke(
+                            input, config=config, **kwargs
+                        )
                     except Exception as fallback_exc:
                         raise self._error(fallback_exc) from fallback_exc
-            raise self._error(exc) from exc
+                else:
+                    raise self._error(exc) from exc
+            else:
+                raise self._error(exc) from exc
+        return self._parsed(result)
+
+    def batch(self, inputs: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            results = self._bound().batch(inputs, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    try:
+                        results = self._bound().batch(inputs, config=config, **kwargs)
+                    except Exception as fallback_exc:
+                        raise self._error(fallback_exc) from fallback_exc
+                else:
+                    raise self._error(exc) from exc
+            else:
+                raise self._error(exc) from exc
+        return [self._parsed(item) for item in results]
 
 
 class FailoverChatModel(Runnable):
@@ -336,23 +382,63 @@ class FailoverChatModel(Runnable):
 
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
         try:
-            return self._llm.invoke(input, config=config, **kwargs)
+            result = self._llm.invoke(input, config=config, **kwargs)
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
-                    return self._llm.invoke(input, config=config, **kwargs)
-            raise
+                    result = self._llm.invoke(input, config=config, **kwargs)
+                else:
+                    raise
+            else:
+                raise
+        _track(result)
+        return result
 
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
     ) -> Any:
         try:
-            return await self._llm.ainvoke(input, config=config, **kwargs)
+            result = await self._llm.ainvoke(input, config=config, **kwargs)
         except Exception as exc:
             if _active_source == "primary" and _is_transport_error(exc):
                 if _switch_all_to_fallback(exc):
-                    return await self._llm.ainvoke(input, config=config, **kwargs)
-            raise
+                    result = await self._llm.ainvoke(input, config=config, **kwargs)
+                else:
+                    raise
+            else:
+                raise
+        _track(result)
+        return result
+
+    def batch(self, inputs: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        try:
+            results = self._llm.batch(inputs, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    results = self._llm.batch(inputs, config=config, **kwargs)
+                else:
+                    raise
+            else:
+                raise
+        _track(results)
+        return results
+
+    async def abatch(
+        self, inputs: Any, config: Optional[Any] = None, **kwargs: Any
+    ) -> Any:
+        try:
+            results = await self._llm.abatch(inputs, config=config, **kwargs)
+        except Exception as exc:
+            if _active_source == "primary" and _is_transport_error(exc):
+                if _switch_all_to_fallback(exc):
+                    results = await self._llm.abatch(inputs, config=config, **kwargs)
+                else:
+                    raise
+            else:
+                raise
+        _track(results)
+        return results
 
     def __getattr__(self, name: str) -> Any:
         # Forward bind / stream / etc. to inner client when needed
