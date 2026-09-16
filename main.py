@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from config import (
     EMBEDDING_BACKEND,
@@ -99,7 +99,7 @@ class MappedIngredientPayload(BaseModel):
     mapped_name: str = ""
     total_grams: float = 0.0
     grams_per_serving: float = 0.0
-    aisle: Optional[str] = None
+    aisle: str = ""
 
 
 class RecipeUpsertRequest(BaseModel):

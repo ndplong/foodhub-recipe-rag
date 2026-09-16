@@ -43,6 +43,7 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
     """Map ingredients if needed, then embed and upsert. Point id = recipe_id."""
     from rag.ingredient_mapper import (
         build_recipe_nutrition,
+        ensure_mapped_aisles,
         load_catalog_index,
         map_ingredient_lines,
     )
@@ -61,6 +62,7 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
     mapped = list(payload.get("mapped_ingredients") or [])
     remap = bool(payload.get("remap"))
     require_all = bool(payload.get("require_all", True))
+    catalog = load_catalog_index()
     if remap or not mapped:
         from rag.mapping_reuse import find_reused_mapping
 
@@ -89,13 +91,15 @@ def upsert_recipe_document(payload: dict[str, Any]) -> dict[str, Any]:
                 ingredients,
                 estimated_servings=servings,
                 ner=ner or None,
+                catalog=catalog,
                 require_all=require_all,
             )
 
+    mapped = ensure_mapped_aisles(mapped, catalog)
     nutritions = build_recipe_nutrition(
         mapped,
         servings=servings,
-        catalog=load_catalog_index(),
+        catalog=catalog,
         display_ingredients=ingredients,
     )
 

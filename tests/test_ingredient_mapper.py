@@ -74,6 +74,42 @@ def test_textrag_category_drop_counts_liquids_as_solid():
     assert mapped[0]["grams_per_serving"] == 120.0
 
 
+def test_apply_adaptive_clamps_keeps_catalog_aisle():
+    items = [
+        {
+            "mapped_id": 1,
+            "mapped_name": "biscuits",
+            "total_grams": 100,
+            "category": "produce_medium",
+            "aisle": "Baked Products",
+        }
+    ]
+    mapped, _servings = apply_adaptive_clamps(items)
+    assert mapped[0]["aisle"] == "Baked Products"
+
+
+def test_ensure_mapped_aisles_fills_from_catalog():
+    from rag.ingredient_mapper import CatalogIngredient, CatalogIndex, ensure_mapped_aisles
+
+    catalog = CatalogIndex(
+        by_id={
+            167512: CatalogIngredient(
+                id=167512,
+                name="biscuits",
+                natural_name="biscuit dough",
+                aisle="Baked Products",
+            )
+        },
+        by_lower={},
+        rows=[],
+    )
+    filled = ensure_mapped_aisles(
+        [{"mapped_id": 167512, "mapped_name": "biscuits", "total_grams": 10}],
+        catalog,
+    )
+    assert filled[0]["aisle"] == "Baked Products"
+
+
 def test_recipe_7401_matches_csv():
     row = _csv_recipe("7401")
     expected = json.loads(row["mapped_ingredients"])
@@ -96,6 +132,8 @@ def test_recipe_7401_matches_csv():
     assert [item["grams_per_serving"] for item in mapped] == [
         item["grams_per_serving"] for item in expected
     ]
+    assert all(item.get("aisle") for item in mapped)
+    assert mapped[0]["aisle"] == catalog.by_id[mapped[0]["mapped_id"]].aisle
 
 
 def test_recipe_7401_without_ner_sends_cache_keys():

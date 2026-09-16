@@ -23,6 +23,7 @@ from config import (
     REGISTRY_FILE,
     ID_MAP_FILE
 )
+from rag.aisle import aisle_for_mapped_id
 from rag.components.embeddings import get_embedding_model
 
 DEFAULT_PROPS = {
@@ -166,7 +167,7 @@ def load_ingredient_documents(csv_path: str) -> List[Document]:
     id_to_ner = {int(v): k for k, v in id_map.items() if v}
     
     for _, row in df.iterrows():
-        TEXT_COLUMNS = {"Name", "Natural Name"}
+        TEXT_COLUMNS = {"Name", "Natural Name", "aisle"}
         page_content = str(row['Name'])
         metadata = row.to_dict()
 
@@ -211,6 +212,8 @@ def load_ingredient_documents(csv_path: str) -> List[Document]:
         
         # 3. ATTACH TO PAYLOAD
         metadata["unit_conversions"] = unit_conversions
+        aisle = str(metadata.get("aisle") or "").strip()
+        metadata["aisle"] = aisle or aisle_for_mapped_id(ing_id)
 
         docs.append(Document(page_content=page_content, metadata=metadata))
         
@@ -223,7 +226,7 @@ def load_ingredients_from_recipes(csv_path: str) -> List[Document]:
     Prefer load_ingredient_documents(ingredients.csv) for full nutrition metadata.
     """
     df = pd.read_csv(csv_path).fillna("")
-    seen: dict[int, str] = {}
+    seen: dict[int, dict] = {}
 
     for _, row in df.iterrows():
         for item in parse_mapped_ingredients(row.get("mapped_ingredients", "[]")):
@@ -234,14 +237,23 @@ def load_ingredients_from_recipes(csv_path: str) -> List[Document]:
                 continue
             mapped_id = int(mapped_id)
             if mapped_id not in seen:
-                seen[mapped_id] = str(item.get("mapped_name", ""))
+                aisle = str(item.get("aisle") or "").strip() or aisle_for_mapped_id(mapped_id)
+                seen[mapped_id] = {
+                    "Name": str(item.get("mapped_name", "")),
+                    "aisle": aisle,
+                }
 
     return [
         Document(
-            page_content=name,
-            metadata={"ID": mapped_id, "Name": name, "mapped_id": mapped_id},
+            page_content=info["Name"],
+            metadata={
+                "ID": mapped_id,
+                "Name": info["Name"],
+                "mapped_id": mapped_id,
+                "aisle": info["aisle"],
+            },
         )
-        for mapped_id, name in seen.items()
+        for mapped_id, info in seen.items()
     ]
 
 

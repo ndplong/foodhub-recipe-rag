@@ -146,6 +146,7 @@ _CSV_META_COLUMNS = {
     "natural name",
     "dietary_tags",
     "portions",
+    "aisle",
 }
 
 
@@ -156,6 +157,7 @@ class CatalogIngredient:
     natural_name: str
     unit_conversions: dict = field(default_factory=dict)
     nutrition: dict[str, float] = field(default_factory=dict)
+    aisle: str = ""
 
 
 @dataclass
@@ -240,11 +242,13 @@ def load_catalog_index() -> CatalogIndex:
                 continue
             name = (row.get("Name") or "").strip() or f"ingredient {fdc_id}"
             natural = (row.get("Natural Name") or "").strip() or name
+            aisle = str(row.get("aisle") or "").strip() or aisle_for_mapped_id(fdc_id)
             item = CatalogIngredient(
                 id=fdc_id,
                 name=name,
                 natural_name=natural,
                 nutrition=_nutrition_from_row(row),
+                aisle=aisle,
             )
             by_id[fdc_id] = item
             rows.append(item)
@@ -512,13 +516,16 @@ def apply_adaptive_clamps(
     for item in items:
         max_allowed = CATEGORY_MAX_PER_SERVING.get(item.get("category"), 300) * servings
         grams = min(float(item.get("total_grams") or 0), max_allowed)
+        aisle = str(item.get("aisle") or "").strip() or aisle_for_mapped_id(
+            item.get("mapped_id")
+        )
         mapped.append(
             {
                 "mapped_id": item["mapped_id"],
                 "mapped_name": item["mapped_name"],
                 "total_grams": round(grams, 2),
                 "grams_per_serving": round(grams / servings, 2),
-                "aisle": aisle_for_mapped_id(item.get("mapped_id")),
+                "aisle": aisle,
             }
         )
     return mapped, servings
@@ -666,6 +673,8 @@ def map_ingredient_lines(
                 "mapped_name": ingredient.name,
                 "total_grams": grams,
                 "category": category,
+                "aisle": str(getattr(ingredient, "aisle", "") or "").strip()
+                or aisle_for_mapped_id(ingredient.id),
             }
         )
 
@@ -682,6 +691,33 @@ def map_ingredient_lines(
 
     mapped, servings = apply_adaptive_clamps(pending, estimated_servings)
     return cleaned, ner_out, mapped, servings
+
+
+def ensure_mapped_aisles(
+    mapped: list[dict[str, Any]],
+    catalog: Optional[CatalogIndex] = None,
+) -> list[dict[str, Any]]:
+    """Fill missing aisle from the ingredients catalog, then USDA lookup."""
+    if catalog is None:
+        catalog = load_catalog_index()
+    filled: list[dict[str, Any]] = []
+    for item in mapped:
+        if not isinstance(item, dict):
+            continue
+        copy = dict(item)
+        if not str(copy.get("aisle") or "").strip():
+            mapped_id = copy.get("mapped_id")
+            row = None
+            try:
+                row = catalog.by_id.get(int(mapped_id))
+            except (TypeError, ValueError):
+                row = None
+            copy["aisle"] = (
+                str(getattr(row, "aisle", "") or "").strip()
+                or aisle_for_mapped_id(mapped_id)
+            )
+        filled.append(copy)
+    return filled
 
 
 def scale_nutrition(nutrition_per_100g: dict | None, grams: float) -> dict[str, float]:
