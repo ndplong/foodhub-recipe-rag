@@ -731,6 +731,15 @@ def scale_nutrition(nutrition_per_100g: dict | None, grams: float) -> dict[str, 
     return result
 
 
+# Same keys as recipes.csv / Postgres nutritions JSONB.
+CATALOG_NUTRITION_KEYS = (
+    "Calories (kcal)",
+    "Protein (g)",
+    "Carbohydrates (g)",
+    "Fat (g)",
+)
+
+
 def build_recipe_nutrition(
     mapped: list[dict[str, Any]],
     *,
@@ -738,12 +747,14 @@ def build_recipe_nutrition(
     catalog: CatalogIndex,
     display_ingredients: Optional[list[str]] = None,
 ) -> dict[str, Any] | None:
+    """Macros-only `{per_serving: ...}` matching catalog recipes.csv."""
+    _ = display_ingredients
     if not mapped:
         return None
     portion_servings = servings if servings and servings > 0 else 1
-    lines: list[dict[str, Any]] = []
-    totals: dict[str, float] = {}
-    for index, item in enumerate(mapped):
+    totals: dict[str, float] = {key: 0.0 for key in CATALOG_NUTRITION_KEYS}
+    matched = False
+    for item in mapped:
         try:
             mapped_id = int(item.get("mapped_id"))
         except (TypeError, ValueError):
@@ -753,23 +764,13 @@ def build_recipe_nutrition(
             continue
         grams = float(item.get("total_grams") or 0)
         scaled = scale_nutrition(ingredient.nutrition, grams)
-        display = (
-            display_ingredients[index]
-            if display_ingredients and index < len(display_ingredients)
-            else ingredient.natural_name or ingredient.name
-        )
-        lines.append(
-            {
-                "display_string": display,
-                "grams": round(grams, 2),
-                "nutrition": scaled,
-            }
-        )
-        for key, value in scaled.items():
-            totals[key] = round(totals.get(key, 0.0) + value, 2)
-    if not lines:
+        matched = True
+        for key in CATALOG_NUTRITION_KEYS:
+            totals[key] = round(totals[key] + float(scaled.get(key) or 0), 2)
+    if not matched:
         return None
-    per_serving = {
-        key: round(value / portion_servings, 2) for key, value in totals.items()
+    return {
+        "per_serving": {
+            key: round(value / portion_servings, 2) for key, value in totals.items()
+        }
     }
-    return {"per_serving": per_serving, "total": totals, "ingredients": lines}

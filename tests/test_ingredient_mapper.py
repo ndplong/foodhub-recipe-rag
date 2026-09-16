@@ -110,6 +110,45 @@ def test_ensure_mapped_aisles_fills_from_catalog():
     assert filled[0]["aisle"] == "Baked Products"
 
 
+def test_build_recipe_nutrition_catalog_macros_only():
+    from rag.ingredient_mapper import CatalogIngredient, CatalogIndex, build_recipe_nutrition
+
+    catalog = CatalogIndex(
+        by_id={
+            1: CatalogIngredient(
+                id=1,
+                name="flour",
+                natural_name="flour",
+                nutrition={
+                    "Calories (kcal)": 364.0,
+                    "Protein (g)": 10.0,
+                    "Carbohydrates (g)": 76.0,
+                    "Fat (g)": 1.0,
+                    "Sodium (mg)": 2.0,
+                },
+            )
+        },
+        by_lower={},
+        rows=[],
+    )
+    result = build_recipe_nutrition(
+        [{"mapped_id": 1, "total_grams": 100}],
+        servings=2,
+        catalog=catalog,
+        display_ingredients=["1 c flour"],
+    )
+    assert result == {
+        "per_serving": {
+            "Calories (kcal)": 182.0,
+            "Protein (g)": 5.0,
+            "Carbohydrates (g)": 38.0,
+            "Fat (g)": 0.5,
+        }
+    }
+    assert "total" not in result
+    assert "ingredients" not in result
+
+
 def test_recipe_7401_matches_csv():
     row = _csv_recipe("7401")
     expected = json.loads(row["mapped_ingredients"])
