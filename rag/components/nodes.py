@@ -327,7 +327,7 @@ def _snap_to_culinary_fraction(value: float, allow_fine: bool = False):
 
 def _format_fractional_amount(value: float, unit_word: str, unit_word_plural: str, name: str, allow_fine: bool = False) -> str:
     whole, frac_str = _snap_to_culinary_fraction(value, allow_fine=allow_fine)
-    
+
     if whole == 0 and frac_str == "0":
         return ""
 
@@ -374,7 +374,7 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         if unit not in conversions or not conversions[unit]:
             continue
         amount = grams / conversions[unit]
-        
+
         if unit == "cup":
             if amount < 0.125: # Don't use cups for less than 2 tablespoons
                 continue
@@ -547,29 +547,29 @@ def _patch_stale_steps(
         new_patched = []
         for step in patched:
             # IMPORTANT: Remove disable=["parser"] so spaCy can read grammar syntax
-            doc = nlp(step, disable=["ner"]) 
-            
+            doc = nlp(step, disable=["ner"])
+
             # Keep the token objects themselves, not just the text
             hit_tokens = [tok for tok in doc if tok.is_alpha and tok.lemma_ in phrase_lemmas]
-            
+
             if hit_tokens:
                 cleaned = step
                 for tok in hit_tokens:
                     # 1. Grab the noun and any adjectives/compounds mathematically attached to it
                     attached_nodes = [t for t in tok.children if t.dep_ in ("amod", "compound", "nummod")] + [tok]
-                    
+
                     # 2. Find the exact character span of this grammatical cluster
                     start_char = min([t.idx for t in attached_nodes])
                     end_char = max([t.idx + len(t.text) for t in attached_nodes])
                     exact_phrase = step[start_char:end_char]
-                    
+
                     # 3. Cleanly remove the targeted phrase and its connecting words
                     clause_pattern = re.compile(
-                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*", 
+                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*",
                         re.IGNORECASE
                     )
                     cleaned = clause_pattern.sub("", cleaned)
-                    
+
                 new_patched.append(cleaned if cleaned.strip() else step)
             else:
                 new_patched.append(step)
@@ -1258,6 +1258,18 @@ def extract_constraints_node(state: SystemState):
         if extracted_diet.lower().replace("-", " ") not in recent_user_text:
             print(f"--- DIET GUARD: extractor returned '{extracted_diet}' but it wasn't named by the user — dropping ---")
             extracted_diet = None
+
+    if not extracted_diet:
+        tags = {
+            str(tag).strip()
+            for tag in ((state.get("user_profile") or {}).get("dietary_restrictions") or [])
+            if tag
+        }
+        for diet in DIET_TAG_MAP:
+            if diet in tags:
+                extracted_diet = diet
+                print(f"--- DIET FALLBACK: using profile diet '{extracted_diet}' ---")
+                break
 
     return {
         "search_query": result.search_query,
@@ -2311,9 +2323,9 @@ def generate_response_node(state: SystemState):
                 original_display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 # Grab scaling multiplier or reduction multiplier safely
                 multiplier = ing.get("scaling_multiplier") or ing.get("reduction_multiplier") or 1.0
-                
+
                 final_display = original_display
-                
+
                 if multiplier != 1.0:
                     match = re.match(r'^([\d\s\/\.]+)\s+(.*)', original_display.strip())
                     if match:
@@ -2322,15 +2334,15 @@ def generate_response_node(state: SystemState):
                         try:
                             val = float(sum(fractions.Fraction(s) for s in qty_str.split()))
                             new_val = val * multiplier
-                            
+
                             whole = int(new_val)
                             rem = new_val - whole
                             _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - rem))
-                            
+
                             if frac_str == "1":
                                 whole += 1
                                 frac_str = "0"
-                                
+
                             if whole == 0 and frac_str == "0":
                                 new_qty = "A pinch of"
                             else:
@@ -2340,11 +2352,11 @@ def generate_response_node(state: SystemState):
                                     new_qty = f"{whole} {frac_str}"
                                 else:
                                     new_qty = frac_str
-                                    
+
                             final_display = f"{new_qty} {rest}"
                         except Exception:
                             pass # Keeps original text if fraction math fails
-                
+
                 suffix = " (Reduced)" if ing.get("manually_reduced") else ""
                 updated_db_ingredients_list.append(f"- {final_display}{suffix}")
             else:
