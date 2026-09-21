@@ -9,6 +9,28 @@ from .models import (
 from config import INGREDIENT_COLLECTION_NAME, RECIPE_COLLECTION_NAME
 from .state import STRICT_DIETS
 from rag.recipe_sync import visibility_filter
+from functools import lru_cache
+
+_NEGATIVE_DIET_TAGS = {"Non-Alcoholic": "Alcoholic"}
+
+def _diet_conditions(diets, field_key: str):
+    """Build (must, must_not) FieldCondition lists for one or more diets against
+    the given payload key ('dietary_restrictions' on recipes, 'dietary_tags' on
+    ingredients). Non-Alcoholic excludes the Alcoholic tag rather than requiring
+    a 'Non-Alcoholic' tag that may not exist on every compliant item."""
+    must, must_not = [], []
+    for d in (diets or []):
+        if not d or d == "None":
+            continue
+        if d in _NEGATIVE_DIET_TAGS:
+            must_not.append(qdrant_models.FieldCondition(
+                key=field_key, match=qdrant_models.MatchValue(value=_NEGATIVE_DIET_TAGS[d])
+            ))
+        else:
+            must.append(qdrant_models.FieldCondition(
+                key=field_key, match=qdrant_models.MatchValue(value=d)
+            ))
+    return must, must_not
 
 def parse_quantity(quantity_str: str) -> float:
     """Converts recipe strings like '1 1/2' or '1/4' into floats."""
@@ -17,6 +39,7 @@ def parse_quantity(quantity_str: str) -> float:
     except (ValueError, ZeroDivisionError):
         return 1.0
 
+@lru_cache(maxsize=256)
 def _encode_query(text: str):
     return embedding_model.encode([text], return_dense=True, return_sparse=True, return_colbert_vecs=False)
 
@@ -25,7 +48,7 @@ def suggest_recipe(
     search_query: str,
     search_type: Literal["title", "ingredients"] = "title",
     beverage: Optional[Literal["Beverage"]] = None,  
-    diet: Optional[STRICT_DIETS] = None,
+    diets: Optional[List[STRICT_DIETS]] = None,
     excluded_ingredients: Optional[List[str]] = None,
     past_suggestions: Optional[List[str]] = None,
     exclude_recipe_ids: Optional[List[int]] = None,
@@ -52,21 +75,10 @@ def suggest_recipe(
             )
         )
     
-    if diet:
-        if diet == "Non-Alcoholic":
-            not_condition.append(
-            qdrant_models.FieldCondition(
-                key="dietary_restrictions",
-                match=qdrant_models.MatchValue(value="Alcoholic")
-            )
-        )
-        else:
-            must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="dietary_restrictions",
-                match=qdrant_models.MatchValue(value=diet)
-            )
-        )
+    if diets:
+        d_must, d_not = _diet_conditions(diets, "dietary_restrictions")
+        must_conditions.extend(d_must)
+        not_condition.extend(d_not)
     
     if excluded_ingredients:
         for term in excluded_ingredients:
@@ -239,39 +251,38 @@ def fetch_ingredient_by_id(id: int) -> Dict[str, Any]:
     }
 
 @tool
-def search_ingredient_keyword(keyword: str, diet: Optional[str] = None, k: int = 5):
+def search_ingredient_keyword(keyword: str, diets: Optional[List[STRICT_DIETS]] = None, k: int = 5):
     """
     Use this tool when you need a SPECIFIC ingredient by name (e.g., 'Chicken Breast', 'Garlic Powder').
     It uses exact keyword matching to find the precise item in the database.
     """
     print(f"--- TOOL CALLED: search_ingredient_keyword | Query: {keyword} ---")
-    
-    must_conditions = []
 
-    if diet and diet != "None":
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="dietary_tags",
-                match=qdrant_models.MatchValue(value=diet) 
-            )
-        )
+    must_conditions, not_conditions = _diet_conditions(diets, "dietary_tags")
 
     encoded = embedding_model.encode([keyword], return_dense=False, return_sparse=True)
     sparse_weights = encoded['lexical_weights'][0]
-    
+
     sparse_query = qdrant_models.SparseVector(
         indices=[int(idx) for idx in sparse_weights.keys()],
         values=[float(val) for val in sparse_weights.values()]
     )
-    
+
+    qdrant_filter = None
+    if must_conditions or not_conditions:
+        qdrant_filter = qdrant_models.Filter(
+            must=must_conditions or None,
+            must_not=not_conditions or None,
+        )
+
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         query=sparse_query,
-        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
+        query_filter=qdrant_filter,
         using="sparse",
         limit=k
     )
-    
+
     formatted_results = []
     for point in search_results.points:
         payload = point.payload if point.payload else {}
@@ -280,39 +291,38 @@ def search_ingredient_keyword(keyword: str, diet: Optional[str] = None, k: int =
             "metadata": payload,
             "relevance_score": point.score
         })
-        
+
     return formatted_results
 
 @tool
-def search_ingredient_substitute(query: str, diet: Optional[str] = None, k: int = 5):
+def search_ingredient_substitute(query: str, diets: Optional[List[STRICT_DIETS]] = None, k: int = 5):
     """
-    Use this tool when you need a CONCEPTUAL SUBSTITUTE to fix a recipe's macros or match a diet 
+    Use this tool when you need a CONCEPTUAL SUBSTITUTE to fix a recipe's macros or match a diet
     (e.g., 'vegan alternative to butter', 'low carb thickener', 'high protein meat').
     It uses semantic search to find ingredients that serve similar culinary purposes.
     """
     print(f"--- TOOL CALLED: search_ingredient_substitute | Query: {query} ---")
-    
-    must_conditions = []
 
-    if diet and diet != "None":
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="dietary_tags",
-                match=qdrant_models.MatchValue(value=diet) 
-            )
-        )
+    must_conditions, not_conditions = _diet_conditions(diets, "dietary_tags")
 
     encoded_query = embedding_model.encode([query], return_dense=True)
     dense_vector = encoded_query['dense_vecs'][0].tolist()
-    
+
+    qdrant_filter = None
+    if must_conditions or not_conditions:
+        qdrant_filter = qdrant_models.Filter(
+            must=must_conditions or None,
+            must_not=not_conditions or None,
+        )
+
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         query=dense_vector,
-        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
+        query_filter=qdrant_filter,
         using="dense",
         limit=k
     )
-    
+
     formatted_results = []
     for point in search_results.points:
         payload = point.payload if point.payload else {}
@@ -321,11 +331,11 @@ def search_ingredient_substitute(query: str, diet: Optional[str] = None, k: int 
             "metadata": payload,
             "relevance_score": point.score
         })
-        
+
     return formatted_results
 
 @tool
-def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5):
+def search_ingredient_hybrid(query: str, diets: Optional[List[STRICT_DIETS]] = None, k: int = 5):
     """
     Use this tool as a fallback when you're unsure whether an exact keyword match
     or a semantic/conceptual match is more appropriate. Combines both sparse
@@ -334,15 +344,7 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
     """
     print(f"--- TOOL CALLED: search_ingredient_hybrid | Query: {query} ---")
 
-    must_conditions = []
-
-    if diet and diet != "None":
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="dietary_tags",
-                match=qdrant_models.MatchValue(value=diet) 
-            )
-        )
+    must_conditions, not_conditions = _diet_conditions(diets, "dietary_tags")
 
     encoded_query = embedding_model.encode(
         [query], return_dense=True, return_sparse=True, return_colbert_vecs=False
@@ -355,13 +357,20 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
         values=[float(val) for val in sparse_weights.values()]
     )
 
+    qdrant_filter = None
+    if must_conditions or not_conditions:
+        qdrant_filter = qdrant_models.Filter(
+            must=must_conditions or None,
+            must_not=not_conditions or None,
+        )
+
     search_results = qdrant_client.query_points(
         collection_name=INGREDIENT_COLLECTION_NAME,
         prefetch=[
             qdrant_models.Prefetch(query=dense_vector, using="dense", limit=k * 2),
             qdrant_models.Prefetch(query=sparse_query, using="sparse", limit=k * 2),
         ],
-        query_filter=qdrant_models.Filter(must=must_conditions) if must_conditions else None,
+        query_filter=qdrant_filter,
         query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
         limit=k,
     )
@@ -380,7 +389,7 @@ def search_ingredient_hybrid(query: str, diet: Optional[str] = None, k: int = 5)
 @tool
 def search_ingredient_hybrid_batch(
     queries: List[str],
-    diet: Optional[str] = None,
+    diets: Optional[List[STRICT_DIETS]] = None,
     k: int = 7,
     exclude_ids: Optional[List[Optional[Any]]] = None,  # each entry: None, an int, or a list of ints
 ):
@@ -400,14 +409,7 @@ def search_ingredient_hybrid_batch(
         print("--- WARNING: exclude_ids length mismatch, ignoring exclusions for this call ---")
         exclude_ids = None
 
-    must_conditions_base = []
-    if diet and diet != "None":
-        must_conditions_base.append(
-            qdrant_models.FieldCondition(
-                key="dietary_tags",
-                match=qdrant_models.MatchValue(value=diet)
-            )
-        )
+    must_conditions_base, not_conditions_base = _diet_conditions(diets, "dietary_tags")
 
     encoded = embedding_model.encode(queries, return_dense=True, return_sparse=True, return_colbert_vecs=False)
 
@@ -420,7 +422,7 @@ def search_ingredient_hybrid_batch(
             values=[float(val) for val in sparse_weights.values()]
         )
 
-        must_not_conditions = []
+        must_not_conditions = list(not_conditions_base)
         exclude_entry = exclude_ids[i] if exclude_ids else None
         if exclude_entry is not None:
             ids_to_exclude = exclude_entry if isinstance(exclude_entry, list) else [exclude_entry]

@@ -19,6 +19,8 @@ from .state import (
     BatchIngredientSelection,
     RecipeSteps,
     AmbiguousStepFix,
+    DIET_RELAX_PRIORITY,
+    NEGATIVE_DIET_TAGS,
 )
 from .tools import (
     search_ingredient_hybrid_batch,
@@ -53,7 +55,7 @@ from rag.recipe_translation import fetch_recipe_translation, localized_recipe_co
 import re
 from difflib import SequenceMatcher
 import numpy as np
-from typing import Optional
+from typing import Optional, List
 import fractions
 import traceback
 
@@ -100,6 +102,30 @@ DIET_TAG_MAP = {
     "Alcoholic": "Alcoholic",
     "Non-Alcoholic": "Non-Alcoholic",
 }
+
+def _diet_mentioned(diet_key: str, text: str) -> bool:
+    """Word-boundary check for whether `diet_key` is actually named in `text`.
+    Plain substring checks let 'Alcoholic' match inside 'non-alcoholic' — this
+    guards against that by refusing to match 'Alcoholic' when preceded by 'non'."""
+    phrase = re.escape(diet_key.lower()).replace(r"\-", r"[\s-]?")
+    pattern = r"\b" + phrase + r"\b"
+    if diet_key == "Alcoholic":
+        pattern = r"(?<!non)(?<!non-)(?<!non )" + pattern
+    return bool(re.search(pattern, text))
+
+
+def split_diet_tags(diets):
+    """Separate requested diets into (positive_tags, negative_tags): positive
+    tags must be present on the item, negative tags must be absent."""
+    positive, negative = [], []
+    for d in diets or []:
+        if d in NEGATIVE_DIET_TAGS:
+            negative.append(NEGATIVE_DIET_TAGS[d])
+        else:
+            tag = DIET_TAG_MAP.get(d)
+            if tag:
+                positive.append(tag)
+    return positive, negative
 
 GENERIC_INGREDIENT_WORDS = {
     "raw", "fresh", "dried", "cooked", "with", "salt", "salted", "sweet",
@@ -153,12 +179,15 @@ DISPLAY_MACRO_KEYS = [
     "Carbohydrates (g)",
 ]
 
+DAMPENED_SCALING_CATEGORIES = {"spice", "herb", "powder", "oil", "sauce_condiment"}
+DAMPENING_EXPONENT = 0.5  # e.g. a 2.0x macro multiplier becomes ~1.41x for these
+
 def has_ingredient_modification_intent(state: SystemState) -> bool:
     """True when the turn needs an actual ingredient-level change — from this
     turn's extraction, a standing profile diet, or the turn classifier itself —
     not just a servings/selection request that scale_servings_node already
     handles deterministically."""
-    if state.get("diet") or state.get("excluded_ingredients"):
+    if state.get("diets") or state.get("excluded_ingredients"):
         return True
     if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
         return True
@@ -392,7 +421,7 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         formatted = _format_fractional_amount(amount, unit, f"{unit}s", name)
         if formatted: return formatted
 
-        return _format_fractional_amount(amount, unit, f"{unit}s", name)
+        continue
 
     # 3. Spices, herbs, powders measured in tsp / tbsp (Upgraded for tablespoons)
     if category in ["spice", "herb", "powder", "sauce_condiment", "liquid", "oil"] and "cup" in conversions:
@@ -557,15 +586,15 @@ def _patch_stale_steps(
                 for tok in hit_tokens:
                     # 1. Grab the noun and any adjectives/compounds mathematically attached to it
                     attached_nodes = [t for t in tok.children if t.dep_ in ("amod", "compound", "nummod")] + [tok]
-
+                    
                     # 2. Find the exact character span of this grammatical cluster
                     start_char = min([t.idx for t in attached_nodes])
                     end_char = max([t.idx + len(t.text) for t in attached_nodes])
                     exact_phrase = step[start_char:end_char]
-
+                    
                     # 3. Cleanly remove the targeted phrase and its connecting words
                     clause_pattern = re.compile(
-                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*",
+                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*", 
                         re.IGNORECASE
                     )
                     cleaned = clause_pattern.sub("", cleaned)
@@ -672,7 +701,8 @@ def _fix_ambiguous_steps(
 def _search_all_option_ingredients(
     strategies_result,
     current_ingredients: list,
-    requested_diet: Optional[str],
+    requested_diets: Optional[List[str]],
+    recipe_name: str = "N/A",
     rejected_by_query: Optional[dict] = None,
 ):
     """Batch-search every new_ingredient_query, then run the SAME strict selector
@@ -707,7 +737,7 @@ def _search_all_option_ingredients(
         exclude_ids = [eid for _, eid in seen_queries.values()]
         print(f"--- PROPOSE-TIME SEARCH: {len(queries)} unique ingredient queries across all options ---")
         results = search_ingredient_hybrid_batch.invoke({
-            "queries": queries, "diet": requested_diet, "k": 7, "exclude_ids": exclude_ids,
+            "queries": queries, "diets": requested_diets, "k": 7, "exclude_ids": exclude_ids,
         })
         for key, res in zip(seen_queries.keys(), results):
             cache[key] = res
@@ -727,7 +757,7 @@ def _search_all_option_ingredients(
             )
             try:
                 batch_result = batch_chain.invoke({
-                    "recipe_name": "N/A", "requested_diet": requested_diet,
+                    "recipe_name": recipe_name, "requested_diet": ", ".join(requested_diets or []) or "None",
                     "batched_queries_str": batched_queries_str,
                 })
                 sel_by_idx = {s.query_index: s for s in batch_result.selections}
@@ -845,12 +875,12 @@ def _resolve_candidate(candidates: list, selected):
 
 def _criteria_notes(state: SystemState, recipes: list) -> str:
     """Honest diet-tag notes only (no fake nutrition until post-select)."""
-    diet = state.get("diet")
+    diets = state.get("diets") or []
     profile = state.get("user_profile") or {}
     dietary = profile.get("dietary_restrictions") or []
     notes = []
-    if diet:
-        notes.append(f"Requested diet filter: {diet}")
+    if diets:
+        notes.append(f"Requested diet filter(s): {', '.join(diets)}")
     if dietary:
         notes.append(f"Profile dietary restrictions: {', '.join(dietary)}")
     for t_name, t_val in (
@@ -865,22 +895,22 @@ def _criteria_notes(state: SystemState, recipes: list) -> str:
             )
             break
 
-    if diet and recipes:
-        tag = DIET_TAG_MAP.get(diet)
-        if tag:
-            short = []
-            for r in recipes:
-                tags = r.get("dietary_restrictions") or []
-                name = r.get("RecipeName") or "Untitled"
-                if tag not in tags:
-                    short.append(name)
-            if short:
-                notes.append(
-                    f"These dishes may not already carry the '{diet}' tag and may need edits after selection: "
-                    + ", ".join(short)
-                )
-            else:
-                notes.append(f"All listed dishes carry the '{diet}' dietary tag in metadata.")
+    if diets and recipes:
+        positive_tags, negative_tags = split_diet_tags(diets)
+        short = []
+        for r in recipes:
+            tags = r.get("dietary_restrictions") or []
+            missing = [t for t in positive_tags if t not in tags]
+            violating = [t for t in negative_tags if t in tags]
+            if missing or violating:
+                short.append(r.get("RecipeName") or "Untitled")
+        if short:
+            notes.append(
+                f"These dishes may not already carry the '{', '.join(diets)}' tag(s) and may need edits after selection: "
+                + ", ".join(short)
+            )
+        else:
+            notes.append(f"All listed dishes carry the '{', '.join(diets)}' dietary tag(s) in metadata.")
     if not notes:
         return "No unmet criteria flagged from metadata; invite the user to pick a dish and say what to tweak."
     return "\n".join(notes)
@@ -897,9 +927,13 @@ def classify_turn_node(state: SystemState):
     latest_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
 
     if phase == "await_modification_selection" and state.get("pending_modification_options"):
-        resolved_option = _resolve_modification_choice(
-            state["pending_modification_options"], latest_text
-        )
+        try:
+            resolved_option = _resolve_modification_choice(
+                state["pending_modification_options"], latest_text
+            )
+        except Exception as e:
+            print(f"--- MODIFICATION SELECTION RESOLVE ERROR: {e} ---")
+            resolved_option = None
         if resolved_option is not None:
             return {
                 "turn_action": "select_modification",
@@ -1239,7 +1273,7 @@ def extract_constraints_node(state: SystemState):
         traceback.print_exc()
         fallback_text = (state["messages"][-1].content or "").strip() if state.get("messages") else ""
         result = RecipeConstraints(
-            search_query=fallback_text, search_type="ingredients", beverage=None, diet=None,
+            search_query=fallback_text, search_type="ingredients", beverage=None, diets=[],
             excluded_ingredients=None, target_calories=None, target_protein=None,
             target_carbs=None, target_fat=None, target_servings=None,
         )
@@ -1248,35 +1282,37 @@ def extract_constraints_node(state: SystemState):
     print(f"--- SEARCH TYPE: {result.search_type} ---")
     print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
 
-    extracted_diet = result.diet
-    raw_extracted_diet = extracted_diet  # snapshot BEFORE the guard below can null it out
-    if extracted_diet and extracted_diet != "None":
+    extracted_diets = list(dict.fromkeys(result.diets or []))  # dedupe, keep order
+    raw_extracted_diets = list(extracted_diets)
+
+    if extracted_diets:
         recent_user_text = " ".join(
             str(m.content) for m in state.get("messages", [])[-3:]
             if isinstance(m, HumanMessage)
-        ).lower().replace("-", " ")
-        if extracted_diet.lower().replace("-", " ") not in recent_user_text:
-            print(f"--- DIET GUARD: extractor returned '{extracted_diet}' but it wasn't named by the user — dropping ---")
-            extracted_diet = None
+        ).lower()
+        confirmed = [d for d in extracted_diets if _diet_mentioned(d, recent_user_text)]
+        dropped = set(extracted_diets) - set(confirmed)
+        if dropped:
+            print(f"--- DIET GUARD: extractor returned {sorted(dropped)} but not named by user — dropping ---")
+        extracted_diets = confirmed
 
-    if not extracted_diet:
-        tags = {
+    if not extracted_diets:
+        profile_tags = {
             str(tag).strip()
             for tag in ((state.get("user_profile") or {}).get("dietary_restrictions") or [])
             if tag
         }
-        for diet in DIET_TAG_MAP:
-            if diet in tags:
-                extracted_diet = diet
-                print(f"--- DIET FALLBACK: using profile diet '{extracted_diet}' ---")
-                break
+        extracted_diets = [d for d in DIET_TAG_MAP if d in profile_tags]
+        if extracted_diets:
+            print(f"--- DIET FALLBACK: using profile diets {extracted_diets} ---")
 
     return {
         "search_query": result.search_query,
         "search_type": result.search_type,
         "beverage": result.beverage,
-        "diet": extracted_diet,
-        "raw_extracted_diet": raw_extracted_diet,
+        "diets": extracted_diets,
+        "diet": extracted_diets[0] if extracted_diets else None,  # legacy mirror
+        "raw_extracted_diet": ", ".join(raw_extracted_diets) if raw_extracted_diets else None,
         "excluded_ingredients": result.excluded_ingredients,
         "target_calories": result.target_calories,
         "target_protein": result.target_protein,
@@ -1296,7 +1332,7 @@ def retrieve_recipes_node(state: dict):
     query = state.get("search_query", "")
     search_type = state.get("search_type", "title")
     beverage = state.get("beverage", None)
-    diet = state.get('diet', None)
+    diets = state.get('diets') or ([state['diet']] if state.get('diet') else [])
     excluded_ingredients = state.get("excluded_ingredients", [])
     past_suggestions = state.get("past_suggestions", [])
 
@@ -1306,11 +1342,27 @@ def retrieve_recipes_node(state: dict):
     target_fat = state.get("target_fat")
     has_macros = any(v is not None for v in (target_calories, target_protein, target_carbs, target_fat))
 
-    stages = [{"label": "strict", "diet": diet, "macros": True}]
+    # Most-relaxable diet first; anything not in DIET_RELAX_PRIORITY (allergy-style
+    # diets) sorts last and is never dropped by the loop below.
+    def _relax_rank(d):
+        try:
+            return DIET_RELAX_PRIORITY.index(d)
+        except ValueError:
+            return len(DIET_RELAX_PRIORITY)
+    ordered_diets = sorted(diets, key=_relax_rank)
+
+    stages = [{"label": "strict", "diets": list(ordered_diets), "macros": True}]
     if has_macros:
-        stages.append({"label": "macros_relaxed", "diet": diet, "macros": False})
-    if diet:
-        stages.append({"label": "diet_and_macros_relaxed", "diet": None, "macros": False})
+        stages.append({"label": "macros_relaxed", "diets": list(ordered_diets), "macros": False})
+
+    remaining = list(ordered_diets)
+    while remaining and remaining[0] in DIET_RELAX_PRIORITY:
+        dropped_diet = remaining.pop(0)
+        stages.append({
+            "label": f"dropped_{dropped_diet.lower().replace(' ', '_')}",
+            "diets": list(remaining),
+            "macros": False,
+        })
 
     results = []
     diagnostics = None
@@ -1321,7 +1373,7 @@ def retrieve_recipes_node(state: dict):
             "search_query": query,
             "search_type": search_type,
             "beverage": beverage,
-            "diet": stage["diet"],
+            "diets": stage["diets"],
             "excluded_ingredients": excluded_ingredients,
             "past_suggestions": past_suggestions,
             "user_id": state.get("user_id"),
@@ -1339,9 +1391,12 @@ def retrieve_recipes_node(state: dict):
         if results:
             if i > 0:
                 retry_count = i
+                dropped = sorted(set(ordered_diets) - set(stage["diets"]))
                 diagnostics = (
                     f"Couldn't find recipes matching the full request, so I relaxed constraints "
-                    f"(stage: {stage['label']}) to still show something relevant."
+                    f"(stage: {stage['label']})"
+                    + (f", dropping diet(s): {', '.join(dropped)}" if dropped else "")
+                    + " to still show something relevant."
                 )
             break
         print(f"--- RETRIEVAL: stage '{stage['label']}' returned 0 results, relaxing ---")
@@ -1529,9 +1584,14 @@ def scale_macros_node(state: SystemState):
                     grand_totals[key] = grand_totals.get(key, 0.0) + value
             continue
 
-        new_weight = ing["weight_grams"] * multiplier
-
         base_metadata = ing.get("base_metadata", {})
+        category = base_metadata.get("unit_conversions", {}).get("category", "")
+        effective_multiplier = (
+            multiplier ** DAMPENING_EXPONENT
+            if category in DAMPENED_SCALING_CATEGORIES
+            else multiplier
+        )
+        new_weight = ing["weight_grams"] * effective_multiplier
 
         new_nutrition = calculate_nutrition(base_metadata, new_weight)
         updated_ingredients.append({
@@ -1560,27 +1620,26 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
     print("--- COMPUTING NEW MODIFICATION CONTEXT ---")
     current_ingredients = state.get("current_recipe_ingredients", [])
     recipe_name = state.get("current_recipe", {}).get("RecipeName", "")
-    requested_diet = state.get("diet")
+    requested_diets = [d for d in (state.get("diets") or []) if d and d != "None"]
     latest_user_request = state["messages"][-1].content if state.get("messages") else ""
 
-    if not requested_diet or requested_diet == "None":
+    if not requested_diets:
         recent_user_text = " ".join(
             str(m.content) for m in state.get("messages", [])[-6:]
             if isinstance(m, HumanMessage)
-        ).lower().replace("-", " ")
-        for diet_key in DIET_TAG_MAP:
-            if diet_key.lower() in recent_user_text:
-                requested_diet = diet_key
-                diet_source = "recent_user_message_scan"
-                break
-        else:
-            diet_source = None
+        ).lower()
+        requested_diets = [d for d in DIET_TAG_MAP if _diet_mentioned(d, recent_user_text)]
+        diet_source = "recent_user_message_scan" if requested_diets else None
     else:
         diet_source = "extract_constraints"
 
-    if not requested_diet or requested_diet == "None":
-        requested_diet = state.get("user_profile", {}).get("diet", "None")
-        diet_source = "user_profile_fallback" if requested_diet != "None" else "unresolved"
+    if not requested_diets:
+        profile_diet = state.get("user_profile", {}).get("diet", "None")
+        if profile_diet and profile_diet != "None":
+            requested_diets = [profile_diet]
+            diet_source = "user_profile_fallback"
+        else:
+            diet_source = "unresolved"
 
     ingredient_list_str = "\n".join([
         f"[{idx}] {i.get('display_string') or _shorten_for_prompt(i.get('name') or i.get('natural_name') or 'Unknown')} ({i['weight_grams']}g)"
@@ -1599,24 +1658,28 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
 
     known_violators = []
     violator_indices = set()
-    if requested_diet and requested_diet != "None":
-        required_tag = DIET_TAG_MAP.get(requested_diet)
-        if required_tag:
-            for idx, ing in enumerate(current_ingredients):
-                tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                name_lower = (ing.get("name") or "").lower()
-                is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
-                if required_tag not in tags and not is_safe_fundamental:
-                    known_violators.append(f"[{idx}] {ing.get('natural_name', ing.get('name'))}")
-                    violator_indices.add(idx)
+    if requested_diets:
+        positive_tags, negative_tags = split_diet_tags(requested_diets)
+        for idx, ing in enumerate(current_ingredients):
+            tags = ing.get("base_metadata", {}).get("dietary_tags", [])
+            name_lower = (ing.get("name") or "").lower()
+            is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
+            if is_safe_fundamental:
+                continue
+            missing = [t for t in positive_tags if t not in tags]
+            violating = [t for t in negative_tags if t in tags]
+            if missing or violating:
+                known_violators.append(f"[{idx}] {ing.get('natural_name', ing.get('name'))}")
+                violator_indices.add(idx)
         violators_str = "\n".join(known_violators) if known_violators else "None explicitly detected by the database."
     else:
         violators_str = "None. No strict diet requested."
 
-    active_diet_rules = DIET_RULES_MAP.get(
-        requested_diet,
-        "- No strict standard dietary restrictions specified. Base adjustments purely on the user request."
-    )
+    active_diet_rules = "\n".join(
+        DIET_RULES_MAP[d] for d in requested_diets if d in DIET_RULES_MAP
+    ) or "- No strict standard dietary restrictions specified. Base adjustments purely on the user request."
+
+    requested_diet_display = ", ".join(requested_diets) if requested_diets else "None"
 
     request_lower_for_intent = latest_user_request.lower()
     _wants_reduction = any(w in request_lower_for_intent for w in REDUCTION_SIGNAL_WORDS)
@@ -1631,13 +1694,14 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
     return {
         "current_ingredients": current_ingredients,
         "recipe_name": recipe_name,
-        "requested_diet": requested_diet,
+        "requested_diets": requested_diets,
+        "requested_diet": requested_diet_display,
         "latest_user_request": latest_user_request,
         "ingredient_list_str": ingredient_list_str,
         "current_nutri": current_nutri,
         "likely_targets_str": likely_targets_str,
         "violators_str": violators_str,
-        "violator_indices": list(violator_indices), # JSON serialization requires a list
+        "violator_indices": list(violator_indices),
         "active_diet_rules": active_diet_rules,
         "detected_intent": detected_intent,
         "diet_source": diet_source,
@@ -1724,7 +1788,7 @@ def propose_modifications_node(state: SystemState):
     # excluding anything already rejected on a prior retry for this same query.
     rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
     ingredient_search_cache, availability_by_label, selection_cache = _search_all_option_ingredients(
-        strategies_result, current_ingredients, ctx["requested_diet"], rejected_by_query
+        strategies_result, current_ingredients, ctx["requested_diets"], ctx["recipe_name"], rejected_by_query
     )
 
     deduped_strats, duplicate_strats = _dedup_strategy_options(strategies_result.options, ingredient_search_cache)
@@ -1861,7 +1925,7 @@ def apply_modification_node(state: SystemState):
     ctx = _modification_context(state, force_recompute=False)
     current_ingredients = ctx["current_ingredients"]
     recipe_name = ctx["recipe_name"]
-    requested_diet = ctx["requested_diet"]
+    requested_diets = ctx["requested_diets"]
     violators_str = ctx["violators_str"]
     violator_indices = set(ctx["violator_indices"])  # convert back to set for fast lookup
 
@@ -1927,7 +1991,7 @@ def apply_modification_node(state: SystemState):
     if violator_queries:
         print(f"--- VIOLATOR SAFETY-NET SEARCH: {len(violator_queries)} query(ies) ---")
         violator_results = search_ingredient_hybrid_batch.invoke({
-            "queries": violator_queries, "diet": requested_diet, "k": 7, "exclude_ids": violator_exclude_ids,
+            "queries": violator_queries, "diets": requested_diets, "k": 7, "exclude_ids": violator_exclude_ids,
         })
 
     for (v_idx, ing_name, query), sub_results in zip(violator_query_meta, violator_results):
@@ -1970,7 +2034,7 @@ def apply_modification_node(state: SystemState):
     if addsub_queries:
         print(f"--- ADD/SUB SEARCH: {len(addsub_queries)} uncached query(ies) ---")
         fresh_addsub_results = iter(search_ingredient_hybrid_batch.invoke({
-            "queries": addsub_queries, "diet": requested_diet, "k": 7, "exclude_ids": addsub_exclude_ids,
+            "queries": addsub_queries, "diets": requested_diets, "k": 7, "exclude_ids": addsub_exclude_ids,
         }))
 
     addsub_results = []
@@ -2037,6 +2101,7 @@ def apply_modification_node(state: SystemState):
         pending.append({"mod": mod, "valid_results": valid_results, "options_str": options_str})
 
     sel_by_query_index = {}
+    resolved_ingredient_index = {}
 
     if pending:
         # Reuse the propose-time verdict where we have one; only ask the LLM
@@ -2068,17 +2133,24 @@ def apply_modification_node(state: SystemState):
                 BatchIngredientSelection, method="json_schema", strict=True
             )
             batch_result = batch_chain.invoke({
-                "recipe_name": recipe_name, "requested_diet": requested_diet, "batched_queries_str": batched_queries_str,
+                "recipe_name": recipe_name, "requested_diet": ctx["requested_diet"], "batched_queries_str": batched_queries_str,
             })
-            selections = batch_result.selections
-            while len(selections) < len(needs_llm):
-                selections.append(BatchSelectionItem(query_index=len(selections), best_index=-1, estimated_grams=0.0))
+            by_query_index = {}
+            for sel in batch_result.selections:
+                if 0 <= sel.query_index < len(needs_llm):
+                    by_query_index[sel.query_index] = sel
+                else:
+                    print(f"--- BATCH SELECTION GUARD: dropping hallucinated query_index {sel.query_index} ---")
 
-            for sel in selections:
-                pending_idx = needs_llm_query_map[sel.query_index]
+            selections = [
+                by_query_index.get(j, BatchSelectionItem(query_index=j, best_index=-1, estimated_grams=0.0))
+                for j in range(len(needs_llm))
+            ]
+
+            for j, sel in enumerate(selections):
+                pending_idx = needs_llm_query_map[j]
                 sel_by_query_index[pending_idx] = sel
-
-        resolved_ingredient_index = {}
+                resolved_ingredient_index = {}
 
         for i, p in enumerate(pending):
             mod = p["mod"]
@@ -2273,17 +2345,15 @@ def generate_response_node(state: SystemState):
             )
         return {"messages": [AIMessage(content=error_msg)], "phase": "gather"}
 
-    loc_title, loc_ingredients, loc_directions = localized_recipe_copy(
-        current_recipe, state.get("user_language")
-    )
-    recipe_name = loc_title or current_recipe.get("RecipeName", "")
-    raw_directions = loc_directions or current_recipe.get("directions", [])
+    recipe_name = current_recipe.get("RecipeName", "")
+    raw_directions = current_recipe.get("directions", [])
     instruction_str = "\n".join([f"{i+1}. {step}" for i, step in enumerate(raw_directions)])
 
     nutri = state.get("total_nutrition", {})
     full_nutrition_context = format_macro_nutrition(nutri.get("per_serving", nutri))
 
-    raw_ingredients = loc_ingredients or current_recipe.get("ingredients", [])
+    # 1. Grab the original strings (for the measurements)
+    raw_ingredients = current_recipe.get("ingredients", [])
     original_ingredient_list_str = "\n".join([f"- {ing}" for ing in raw_ingredients])
 
     search_type = state.get("search_type", "title")
@@ -2334,15 +2404,15 @@ def generate_response_node(state: SystemState):
                         try:
                             val = float(sum(fractions.Fraction(s) for s in qty_str.split()))
                             new_val = val * multiplier
-
+                            
                             whole = int(new_val)
                             rem = new_val - whole
                             _, frac_str = min(_CULINARY_FRACTIONS, key=lambda pair: abs(pair[0] - rem))
-
+                            
                             if frac_str == "1":
                                 whole += 1
                                 frac_str = "0"
-
+                                
                             if whole == 0 and frac_str == "0":
                                 new_qty = "A pinch of"
                             else:
@@ -2352,11 +2422,11 @@ def generate_response_node(state: SystemState):
                                     new_qty = f"{whole} {frac_str}"
                                 else:
                                     new_qty = frac_str
-
+                                    
                             final_display = f"{new_qty} {rest}"
                         except Exception:
                             pass # Keeps original text if fraction math fails
-
+                
                 suffix = " (Reduced)" if ing.get("manually_reduced") else ""
                 updated_db_ingredients_list.append(f"- {final_display}{suffix}")
             else:
@@ -2542,7 +2612,10 @@ def validate_recipe_node(state: SystemState):
     target_pro = state.get("target_protein")
     target_carbs = state.get("target_carbs")
     target_fat = state.get("target_fat")
-    active_diet = state.get("diet") or state.get("user_profile", {}).get("diet")
+    active_diets = state.get("diets") or (
+        [state.get("user_profile", {}).get("diet")] if state.get("user_profile", {}).get("diet") else []
+    )
+    active_diets = [d for d in active_diets if d and d != "None"]
 
     deterministic_errors = []
 
@@ -2575,15 +2648,20 @@ def validate_recipe_node(state: SystemState):
             deterministic_errors.append(f"I couldn't get the fat low enough (it's currently at {curr_fat}g).")
 
     # 3. Dietary & Target checks
-    if active_diet and active_diet != "None":
-        required_tag = DIET_TAG_MAP.get(active_diet)
-        if required_tag:
-            for ing in current_ingredients:
-                tags = ing.get("base_metadata", {}).get("dietary_tags", [])
-                name_lower = (ing.get("name") or "").lower()
-                is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
-                if required_tag not in tags and not is_safe_fundamental:
-                    deterministic_errors.append(f"I couldn't successfully replace the '{ing.get('name')}' to make it {active_diet}.")
+    if active_diets:
+        positive_tags, negative_tags = split_diet_tags(active_diets)
+        for ing in current_ingredients:
+            tags = ing.get("base_metadata", {}).get("dietary_tags", [])
+            name_lower = (ing.get("name") or "").lower()
+            is_safe_fundamental = any(safe_word in name_lower for safe_word in SAFE_WORDS)
+            if is_safe_fundamental:
+                continue
+            missing = [t for t in positive_tags if t not in tags]
+            violating = [t for t in negative_tags if t in tags]
+            if missing or violating:
+                deterministic_errors.append(
+                    f"I couldn't successfully replace the '{ing.get('name')}' to make it {', '.join(active_diets)}."
+                )
 
     # Format the final string so the LLM knows how to apologize gracefully
     if deterministic_errors:

@@ -174,15 +174,16 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - CRITICAL — DIET/STYLE WORDS ARE NEVER THE SEARCH QUERY: Words like "vegetarian", "vegan",
          "gluten free", "dairy free", "pescetarian", "nut free", or descriptive phrases like "something
          warm and soupy", "grilled or roasted", "a sweet treat / dessert" belong ONLY in their own
-         dedicated fields (diet, or left unextracted if there's no field for them) — they must NEVER
+         dedicated fields (diets, or left unextracted if there's no field for them) — they must NEVER
          replace or absorb the actual ingredient list in search_query. If the user names ANY concrete
          ingredients anywhere in the message, search_query MUST be built from those ingredients,
          regardless of what diet or descriptive language surrounds them.
        - WRONG: "I need a pescetarian recipe using radishes, wine vinegar." → search_query="pescetarian recipe" (drops the ingredients — NEVER do this)
-       - RIGHT: "I need a pescetarian recipe using radishes, wine vinegar." → search_query="radishes, wine vinegar", search_type="ingredients", diet="Pescetarian"
+       - RIGHT: "I need a pescetarian, gluten free recipe using radishes, wine vinegar." →
+         search_query="radishes, wine vinegar", search_type="ingredients", diets=["Pescetarian", "Gluten Free"]
        - WRONG: "I want something warm and soupy, not dry or grilled, using wine vinegar." → search_query="warm and soupy"
        - RIGHT: "I want something warm and soupy, not dry or grilled, using wine vinegar." → search_query="wine vinegar", search_type="ingredients"
-       - RIGHT: "I need a nut free recipe using granulated sugar, strawberries." → search_query="granulated sugar, strawberries", search_type="ingredients", diet="Nut Free", excluded_ingredients=[]
+       - RIGHT: "I need a nut free recipe using granulated sugar, strawberries." → search_query="granulated sugar, strawberries", search_type="ingredients", diets=["Nut Free"], excluded_ingredients=[]
        - Only fall back to a diet/style phrase as the search_query if the message contains NO concrete
          ingredients or dish name at all (e.g. "give me something vegan" with nothing else specified).
 
@@ -191,19 +192,21 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - If the user provides a list of items OR asks to modify an existing recipe (e.g., "add X", "swap Y for Z"), you MUST output "ingredients".
        - NEVER output any other string.
 
-    3. OPTIONAL FILTERS (beverage, diet, excluded_ingredients, macros):
+    3. OPTIONAL FILTERS (beverage, diets, excluded_ingredients, macros):
        - Extract ONLY information that is EXPLICITLY written by the user. DO NOT infer, assume, or guess.
        - DIET EXTRACTION: Any "X free" phrasing describing the KIND of recipe requested (nut free, dairy
          free, gluten free) maps directly to the matching diet enum value ("Nut Free", "Dairy Free",
-         "Gluten Free") — do not leave diet null just because the phrase is casual or lowercase, and do
+         "Gluten Free") — do not leave diets empty just because the phrase is casual or lowercase, and do
          not require the user to say the word "diet." This applies whether or not the message also
          names concrete ingredients.
-       - "X FREE" GOES IN 'diet', NEVER 'excluded_ingredients': Do not also add "nuts", "dairy", or
-         "gluten" to excluded_ingredients when it's just restating the diet field — that field is only
-         for ingredients named SEPARATELY from the diet (e.g. "dairy free, and also no walnuts" →
-         diet="Dairy Free", excluded_ingredients=["walnut", "walnuts"]).
+       - MULTIPLE DIETS: If the user names more than one diet (e.g. "vegan and gluten free"), include
+         EVERY one they named as a separate entry in diets — do not pick just one.
+       - "X FREE" GOES IN 'diets', NEVER 'excluded_ingredients': Do not also add "nuts", "dairy", or
+         "gluten" to excluded_ingredients when it's just restating a diet already in diets — that field is
+         only for ingredients named SEPARATELY from any diet (e.g. "dairy free, and also no walnuts" →
+         diets=["Dairy Free"], excluded_ingredients=["walnut", "walnuts"]).
        - MACRO ANCHOR: If the user mentions any numbers related to calories, protein, or carbs (e.g., "under 400 calories"), you MUST extract them into target_calories, target_protein, target_carbs, or target_fat. Do not ignore them.
-       - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null. Do NOT output the string "null", "None", or "N/A".
+       - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null (or an empty list for diets). Do NOT output the string "null", "None", or "N/A".
        - For 'beverage': NEVER output 'Beverage' for solid foods or desserts.
        - For 'excluded_ingredients': Strictly capture any food the user wants omitted, including both singular and plural forms (e.g., ["onion", "onions"]).
 

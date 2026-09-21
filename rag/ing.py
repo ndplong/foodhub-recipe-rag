@@ -85,6 +85,23 @@ def clean_list_string(val):
             return val
     return val
 
+def extract_nutrition_fields(nutritions_raw):
+    """Flattens the recipe's precomputed per-serving macros (from the CSV's
+    'nutritions' JSON column) into flat, Qdrant-filterable payload fields.
+    Never raises — a malformed or missing nutrition blob just means that
+    recipe won't match macro filters later, not an ingestion failure."""
+    try:
+        data = json.loads(nutritions_raw) if isinstance(nutritions_raw, str) else nutritions_raw
+        per_serving = (data or {}).get("per_serving", {})
+    except (json.JSONDecodeError, TypeError, ValueError):
+        per_serving = {}
+
+    return {
+        "calories_kcal": per_serving.get("Calories (kcal)"),
+        "protein_g": per_serving.get("Protein (g)"),
+        "carbs_g": per_serving.get("Carbohydrates (g)"),
+        "fat_g": per_serving.get("Fat (g)"),
+    }
 
 def parse_mapped_ingredients(val, recipe_title: str = ""):
     if not val or val == "[]":
@@ -147,6 +164,8 @@ def load_new_recipe_documents(csv_path: str) -> List[Document]:
             row.get("mapped_ingredients", "[]"),
             recipe_title=str(row.get("title", "")),
         )
+
+        metadata.update(extract_nutrition_fields(row.get("nutritions", "{}")))
 
         docs.append(Document(page_content=page_content, metadata=metadata))
 

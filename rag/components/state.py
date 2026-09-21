@@ -15,6 +15,18 @@ STRICT_DIETS = Literal[
     "Non-Alcoholic",
 ]
 
+DIET_RELAX_PRIORITY = [
+    "Non-Alcoholic",
+    "Alcoholic",
+    "Pescetarian",
+    "Vegetarian",
+    "Vegan",
+]
+
+NEGATIVE_DIET_TAGS = {
+    "Non-Alcoholic": "Alcoholic",
+}
+
 PhaseLiteral = Literal["gather", "suggest_candidates", "await_selection", "modify"]
 
 TurnActionLiteral = Literal[
@@ -47,7 +59,8 @@ class SystemState(MessagesState):
     search_query: str
     search_type: Optional[str]
     beverage: Optional[str]
-    diet: Optional[str]
+    diets: List[str]              # canonical, ordered, deduped
+    diet: Optional[str]           # deprecated mirror = diets[0] if diets else None; kept for old readers
     excluded_ingredients: List[str]
     target_calories: Optional[int]
     target_protein: Optional[int]
@@ -164,14 +177,13 @@ class RecipeConstraints(BaseModel):
             "Return null for ice cream, gelato, sorbet, frozen yogurt, desserts, cakes, or other food."
         ),
     )
-    diet: Optional[STRICT_DIETS] = Field(
-        default=None,
+    diets: Optional[List[STRICT_DIETS]] = Field(
+        default_factory=list,
         description=(
-            "Must be EXACTLY one of the allowed strict diets, and ONLY if the user explicitly names a diet "
-            "or dietary restriction (e.g. 'make it vegan', 'gluten free version', 'I'm dairy free'). "
-            "NEVER infer a diet from the ingredient being discussed — a request to reduce, remove, or swap a "
-            "dairy/meat/gluten ingredient (e.g. 'less mayonnaise', 'reduce the milk', 'remove the bacon') is "
-            "NOT a diet request unless the user separately states the diet. Otherwise, null."
+            "ALL strict diets the user explicitly names (e.g. 'vegan and gluten free' → "
+            "['Vegan', 'Gluten Free']). Each entry must be one of the allowed strict diets. "
+            "NEVER infer a diet from an ingredient being discussed (see excluded_ingredients rule "
+            "below). Empty list if none named."
         ),
     )
     excluded_ingredients: Optional[List[str]] = Field(
