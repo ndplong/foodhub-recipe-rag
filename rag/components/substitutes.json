@@ -1,0 +1,49 @@
+{
+  "Common": {
+    "protein": [
+      "Beef, ground, 80% lean meat / 20% fat, raw",
+      "Chicken, broiler or fryers, breast, skinless, boneless, meat only, raw",
+      "Pork, fresh, loin, center loin (chops), boneless, separable lean only, raw",
+      "Fish, tilapia, raw"
+    ],
+    "dairy": ["Cheese, cheddar", "Yogurt, plain, low fat"],
+    "starch": ["Rice, white, long-grain, regular, raw, enriched"],
+    "liquid": ["Soup, chicken broth, ready-to-serve", "Soup, SWANSON, vegetable broth"],
+    "sweetener": ["Sugars, granulated"]
+  },
+  "Gluten Free": [
+    "Sorghum flour, whole-grain",
+    "Soy sauce made from soy (tamari)",
+    "Udi's, Gluten Free, Soft & Hearty Whole Grain Bread",
+    "Pasta, gluten-free, brown rice flour, cooked, TINKYADA",
+    "Soup, SWANSON, vegetable broth",
+    "Sweetener, syrup, agave"
+  ],
+  "Dairy Free": [
+    "Seeds, sunflower seed butter, without salt",
+    "Beverages, almond milk, unsweetened, shelf stable",
+    "Sour cream, imitation, cultured",
+    "Tofu yogurt"
+  ],
+  "Vegan": [
+    "Tofu, firm, prepared with calcium sulfate and magnesium chloride (nigari)",
+    "Seeds, sunflower seed butter, with salt added",
+    "Beverages, almond milk, sweetened, vanilla flavor",
+    "Sweetener, syrup, agave",
+    "Soup, SWANSON, vegetable broth",
+    "Egg substitute, powder",
+    "Mayonnaise, made with tofu",
+    "Sour cream, imitation, cultured",
+    "Tofu yogurt",
+    "Seaweed, agar, dried",
+    "Soybean, curd cheese",
+    "Beverages, Wine, non-alcoholic"
+  ],
+  "Vegetarian": [
+    "Tofu, firm, prepared with calcium sulfate and magnesium chloride (nigari)",
+    "Soup, SWANSON, vegetable broth"
+  ],
+  "Nut Free": [
+    "Seeds, sunflower seed butter, with salt added"
+  ]
+}

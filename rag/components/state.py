@@ -1,5 +1,5 @@
 from typing import List, Optional, Literal, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from langgraph.graph.message import MessagesState
 
 MAX_MODIFICATION_RETRIES = 1
@@ -243,18 +243,31 @@ class SingleModification(BaseModel):
         description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
     estimated_grams: float = Field(
-        description="Calculate the required weight of the NEW ingredient. Do NOT just copy the old weight blindly. (e.g., If replacing 100g of sugar with liquid stevia, the new weight should be much lower. If replacing 50g of fresh herbs with dried herbs, divide by 3). For 'remove', put 0."
+        description="For 'add', the realistic weight of the new ingredient. For 'substitute', this is "
+        "ignored — the new ingredient will use the same weight as what it replaces. For 'remove', put 0."
     )
+    @model_validator(mode="after")
+    def _normalize_action_consistency(self):
+        # A "remove" that still carries a new_ingredient_query is a mislabeled
+        # substitution (LLM said "remove X" but still named the replacement).
+        # Reclassify rather than silently dropping the replacement ingredient.
+        if self.action == "remove" and self.new_ingredient_query:
+            self.action = "substitute"
+        if self.action in ("remove", "reduce"):
+            self.new_ingredient_query = None
+        if self.action == "add":
+            self.old_ingredient_index = None
+        return self
 
 class ModificationStrategy(BaseModel):
-    label: str = Field(
-        description="Short name for this approach (max ~6 words), e.g. 'Swap butter for olive oil' or 'Remove butter entirely'."
-    )
     rationale: str = Field(
-        description="ONE sentence, max 15 words, explaining why this approach fits the request/diet/macros. No sub-clauses, no examples."
+        description="ONE sentence, max 15 words, explaining the approach this option will take to fit the request/diet/macros. No sub-clauses, no examples."
     )
     modifications: List[SingleModification] = Field(
-        description="The concrete ingredient-level changes for this approach."
+        description="The concrete ingredient-level changes that carry out the rationale above."
+    )
+    label: str = Field(
+        description="Short name (max ~6 words) summarizing the modifications above — must accurately reflect what they actually do, e.g. 'Swap butter for olive oil' or 'Remove butter entirely'."
     )
 
 class ModificationStrategyOptions(BaseModel):
@@ -275,6 +288,21 @@ class ModificationCoherenceCheck(BaseModel):
         default=None, description="If not coherent, a short explanation of the problem. Null if coherent."
     )
 
+class MissedViolatorFix(BaseModel):
+    """Targeted re-ask for a strategy that skipped one or more mandatory diet
+    violators the first time around. Returns ONLY the new modification(s)
+    needed to close the gap — never a full re-plan, never touches anything
+    already handled."""
+    modifications: List[SingleModification] = Field(
+        default_factory=list,
+        description=(
+            "One modification per still-unaddressed violator listed in the reminder. "
+            "Must use action 'remove' or 'substitute' and the exact flagged "
+            "old_ingredient_index. Empty list ONLY if, on reflection, a listed item "
+            "is not actually a violator."
+        )
+    )
+
 class RecipeModifications(BaseModel):
     modifications: List[SingleModification] = Field(
         description="A list of all ingredient modifications requested by the user or required to hit macro targets."
@@ -290,10 +318,11 @@ class BatchSelectionItem(BaseModel):
     best_index: int = Field(description="The integer best_index chosen from that query's own options list, or -1 if none are valid.")
     estimated_grams: float = Field(
         description=(
-            "A realistic culinary weight in grams for THIS specific ingredient's role in the recipe. "
-            "Base it on category norms: spices/seasonings ~2-5g, fresh herbs ~5-10g, "
-            "aromatics (garlic/ginger) ~5-15g, liquids/sauces ~30-100g, dairy/cheese ~20-60g, "
-            "proteins/mains ~100-150g, vegetables/fruit ~50-100g. Must be > 0."
+            "A realistic weight in grams for ONE SERVING of this ingredient (not the whole recipe, "
+            "even if the recipe text shows whole-recipe quantities). Base it on category norms per "
+            "serving: spices/seasonings ~2-5g, fresh herbs ~5-10g, aromatics (garlic/ginger) ~5-15g, "
+            "liquids/sauces ~30-100g, dairy/cheese ~20-60g, proteins/mains ~100-150g, "
+            "vegetables/fruit ~50-100g. Must be > 0."
         )
     )
 
@@ -301,6 +330,19 @@ class BatchIngredientSelection(BaseModel):
     selections: List[BatchSelectionItem] = Field(
         description="One entry per pending query, in order."
     )
+    @model_validator(mode="after")
+    def _dedupe_and_cap(self):
+        # Defensive: keep at most one selection per query_index, first one wins.
+        seen = set()
+        deduped = []
+        for sel in self.selections:
+            if sel.query_index in seen:
+                continue
+            seen.add(sel.query_index)
+            deduped.append(sel)
+        self.selections = deduped
+        return self
+    
 class RecipeSteps(BaseModel):
     acknowledgment: str = Field(
         description="A friendly opening, 2-3 sentences, explaining WHAT changed and WHY (allergy/diet/macro goal). Keep it warm but tight — no bullet points."

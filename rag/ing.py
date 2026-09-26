@@ -186,8 +186,10 @@ def load_ingredient_documents(csv_path: str) -> List[Document]:
     id_to_ner = {int(v): k for k, v in id_map.items() if v}
     
     for _, row in df.iterrows():
-        TEXT_COLUMNS = {"Name", "Natural Name", "aisle"}
-        page_content = str(row['Name'])
+        TEXT_COLUMNS = {"Name", "Natural Name"}
+        raw_name = str(row['Name'])
+        natural_name = str(row.get('Natural Name', '')).strip()
+        page_content = f"{raw_name}. Also known as: {natural_name}." if natural_name else raw_name
         metadata = row.to_dict()
 
         for col, val in list(metadata.items()):
@@ -420,6 +422,23 @@ def ingest_collection(
             ),
         )
         print("--- TEXT INDEX SUCCESSFULLY CREATED! ---")
+
+        print("Creating numeric range indexes for macro filtering...")
+        for field in ["calories_kcal", "protein_g", "carbs_g", "fat_g"]:
+            qdrant_client.create_payload_index(
+                collection_name=collection_name,
+                field_name=field,
+                field_schema=models.PayloadSchemaType.FLOAT,
+            )
+        print("--- MACRO RANGE INDEXES CREATED ---")
+
+    if doc_type == "ingredient":
+        print("Creating keyword index for dietary_tags...")
+        qdrant_client.create_payload_index(
+            collection_name=collection_name,
+            field_name="dietary_tags",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
 
     print(f"Embedding and inserting {len(docs)} documents...")
     for i in tqdm(range(0, len(docs), batch_size), desc="Ingesting Batches"):

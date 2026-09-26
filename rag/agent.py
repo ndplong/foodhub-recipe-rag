@@ -48,8 +48,10 @@ def route_from_turn(state: SystemState):
         has_bound = bool((state.get("current_recipe") or {}).get("RecipeName"))
         has_sel = bool(state.get("selected_name_or_index"))
         candidates = state.get("candidate_recipes") or []
-        if has_bound or has_sel or candidates:
+        if has_bound or candidates:
             return "bind_recipe"
+        if has_sel:
+            return "extract_constraints"
         return "companion_response"
     if action == "select_recipe":
         return "bind_recipe"
@@ -59,6 +61,14 @@ def route_from_turn(state: SystemState):
         return "apply_modification"
     return "companion_response"
 
+def route_after_search(state: SystemState):
+    """A plain search always shows the candidate list. A modify request that named
+    a dish but had nothing bound/searched yet (see route_from_turn) skips the list —
+    bind_recipe resolves the name against what was just found and continues straight
+    into the modify pipeline."""
+    if state.get("turn_action") == "modify" and state.get("selected_name_or_index"):
+        return "bind_recipe"
+    return "candidate_reply"
 
 def route_after_bind(state: SystemState):
     mode = state.get("mode")
@@ -111,6 +121,9 @@ def route_after_apply(state: SystemState):
 
 def route_after_propose(state: SystemState):
     if state.get("propose_failed"):
+        retry_count = state.get("modification_retry_count", 0) or 0
+        if retry_count < MAX_MODIFICATION_RETRIES:
+            return "retry"
         return "failed"
     options = state.get("pending_modification_options") or []
     retry_count = state.get("modification_retry_count", 0) or 0
@@ -146,7 +159,14 @@ workflow.add_edge("companion_response", "conversation_summarizer")
 # Basic RAG candidate path (no nutrition / modify)
 workflow.add_edge("extract_constraints", "recipe_retrieval")
 workflow.add_edge("recipe_retrieval", "reorder_candidates")
-workflow.add_edge("reorder_candidates", "candidate_reply")
+workflow.add_conditional_edges(
+    "reorder_candidates",
+    route_after_search,
+    {
+        "bind_recipe": "bind_recipe",
+        "candidate_reply": "candidate_reply",
+    },
+)
 workflow.add_edge("candidate_reply", "conversation_summarizer")
 
 # Bind → extract (bound) → nutrition or modify
@@ -200,6 +220,7 @@ workflow.add_conditional_edges(
     {
         "apply_modification": "apply_modification",
         "modification_options_reply": "modification_options_reply",
+        "retry": "propose_modifications",
         "failed": "response_generator",
     },
 )
