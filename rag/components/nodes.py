@@ -118,6 +118,12 @@ DIET_KEYWORDS = {
     "Non-Alcoholic": ["alcohol"],
 }
 
+_UNIT_WORDS = (
+    r"cups?|tbsp|tsp|tablespoons?|teaspoons?|ounces?|oz|pounds?|lbs?|grams?|g|"
+    r"packages?|cans?|pinch|dash|large|medium|small|chopped|sliced|diced|minced|"
+    r"fresh|optional"
+)
+
 NON_ALCOHOLIC_PATTERN = re.compile(r"non[\s-]?alcoholic|alcohol[\s-]?free|no alcohol|without alcohol")
 
 NUT_FREE_PATTERN = re.compile(r"\bnuts?\b(?!\s*(butter|milk))|nut[\s-]?free|nut allergy|allergic to nuts")
@@ -1220,6 +1226,75 @@ def _dedup_same_index_mods(options: list):
             else:
                 print(f"--- SAME-INDEX GUARD: '{strat.label}' idx={m.old_ingredient_index} — dropping redundant '{m.action}' ---")
         strat.modifications = keep + list(by_index.values())
+
+def _norm_ing(text: str) -> str:
+    """'1 (16 ounce) package farfalle pasta' -> 'farfalle pasta'"""
+    t = (text or "").lower()
+    t = re.sub(r"\([^)]*\)", " ", t)
+    t = re.sub(r"\b\d+(?:[./]\d+)?\b", " ", t)
+    t = re.sub(rf"\b(?:{_UNIT_WORDS})\b", " ", t)
+    t = re.sub(r"[^a-z ]", " ", t)
+    return " ".join(t.split())
+
+def _ing_display(ing: dict) -> str:
+    return ing.get("display_string") or ing.get("natural_name") or ing.get("name") or ""
+
+
+def _sanitize_strategies(options: list, current_ingredients: list, detected_intent: str = ""):
+    """Drop no-op substitutions (X -> X), drop unrelated 'add' mods on pure
+    REDUCTION requests, and drop strategies left with no modifications."""
+    reduction_only = str(detected_intent or "").upper().startswith("REDUCTION")
+    cleaned = []
+    for strat in options:
+        keep = []
+        for m in strat.modifications:
+            idx = m.old_ingredient_index
+            if (
+                m.action == "substitute"
+                and m.new_ingredient_query
+                and idx is not None
+                and 0 <= idx < len(current_ingredients)
+                and _norm_ing(m.new_ingredient_query) == _norm_ing(_ing_display(current_ingredients[idx]))
+            ):
+                print(f"--- SANITIZE: '{strat.label}' dropping no-op substitute idx={idx} ---")
+                continue
+            if reduction_only and m.action == "add":
+                print(f"--- SANITIZE: '{strat.label}' dropping unrequested add '{m.new_ingredient_query}' ---")
+                continue
+            keep.append(m)
+        if not keep:
+            print(f"--- SANITIZE: dropping strategy '{strat.label}' (no modifications left) ---")
+            continue
+        strat.modifications = keep
+        cleaned.append(strat)
+    return cleaned
+
+
+def _relabel_strategies(options: list, current_ingredients: list):
+    """Build labels from the actual modifications, so the label can never
+    disagree with what the option does. Labels are kept unique."""
+    used = {}
+    for strat in options:
+        parts = []
+        for m in strat.modifications:
+            idx = m.old_ingredient_index
+            old = ""
+            if idx is not None and 0 <= idx < len(current_ingredients):
+                old = _norm_ing(_ing_display(current_ingredients[idx]))
+            new = _norm_ing(m.new_ingredient_query or "")
+            if m.action == "reduce":
+                parts.append(f"Reduce {old}")
+            elif m.action == "remove":
+                parts.append(f"Remove {old}")
+            elif m.action == "substitute":
+                parts.append(f"Swap {old} for {new}")
+            elif m.action == "add":
+                parts.append(f"Add {new}")
+        label = ", ".join(p for p in parts if p.strip()).strip() or strat.label
+        label = label[:1].upper() + label[1:]
+        n = used.get(label, 0) + 1
+        used[label] = n
+        strat.label = label if n == 1 else f"{label} ({n})"
 
 def _search_all_option_ingredients(
     strategies_result,
@@ -2362,6 +2437,11 @@ def propose_modifications_node(state: SystemState):
     # excluding anything already rejected on a prior retry for this same query.
     safety_net_keys = _augment_strategies_with_missed_violators(strategies_result.options, ctx)
     _dedup_same_index_mods(strategies_result.options)
+
+    strategies_result.options = _sanitize_strategies(
+        strategies_result.options, current_ingredients, ctx.get("detected_intent", "")
+    )
+    _relabel_strategies(strategies_result.options, current_ingredients)
 
     rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
     ingredient_search_cache, availability_by_label, selection_cache = _search_all_option_ingredients(
