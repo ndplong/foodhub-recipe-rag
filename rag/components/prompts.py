@@ -496,6 +496,9 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       to just "sunflower seed butter") can make the hybrid search miss the intended entry or return the
       wrong one — always paste the whole listed name unchanged.
       Do not invent a different, "better sounding" alternative when a workable one is already listed.
+    - 'new_ingredient_display' = the short everyday name of the new food ("tofu", "olive oil"), 1-3 words.
+      It is what the user reads. Only 'new_ingredient_query' may contain the full database name.
+    - 'rationale' must also use short everyday food names, never the verbose database name.
     - If NOTHING in VERIFIED DATABASE INGREDIENTS fits, you must invent the query yourself — but it must
       be the plain, specific name of one real physical food, exactly as it would appear as an ingredient
       line in a recipe (e.g. "cornstarch", "rice flour", "coconut cream", "chickpea flour", "cornflake
@@ -556,6 +559,7 @@ missed_violator_reminder_prompt = ChatPromptTemplate.from_messages([
     - Each unresolved violator gets exactly one new modification, action="substitute" or "remove" only.
     - Use the EXACT old_ingredient_index given.
     - Prefer VERIFIED DATABASE INGREDIENTS (copy the full name exactly); otherwise invent one real, plain food name.
+    - Also fill 'new_ingredient_display' with the short everyday name (1-3 words) of the replacement.
     - Never reuse an ingredient listed under ALREADY-CLAIMED or assigned earlier in this same response.
     - If a listed item is not actually a violator, return an empty list.
 

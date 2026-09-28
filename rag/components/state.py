@@ -251,6 +251,10 @@ class SingleModification(BaseModel):
     new_ingredient_query: Optional[str] = Field(
         description="A search query for the new ingredient to pull from the database. Only for 'add' and 'substitute'. Null for 'remove' and 'reduce'."
     )
+    new_ingredient_display: Optional[str] = Field(
+        default=None,
+        description="Short plain everyday name (1-3 words) of the new ingredient, shown to the user, e.g. 'tofu' or 'olive oil'. Never the long database name. Null when there is no new ingredient.",
+    )
     estimated_grams: float = Field(
         description="For 'add', the realistic weight of the new ingredient. For 'substitute', this is "
         "ignored — the new ingredient will use the same weight as what it replaces. For 'remove', put 0."

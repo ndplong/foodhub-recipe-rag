@@ -430,8 +430,8 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
     edits = state.get("requests_ingredient_changes")
 
     # Servings-only turn: must win over stale/profile diets, so check it first.
-    if target_servings and edits is not True:
-        print(f"--- MOD INTENT: servings-only (target_servings={target_servings}) -> False ---")
+    if is_servings_only_turn(state):
+        print(f"--- MOD INTENT: servings-only (target_servings={state.get('target_servings')}) -> False ---")
         return False
 
     if state.get("diets") or state.get("excluded_ingredients"):
@@ -459,6 +459,10 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
         return True
 
     return False
+
+def is_servings_only_turn(state: SystemState) -> bool:
+    """True when this turn only changes the serving count and no ingredient edits were requested."""
+    return bool(state.get("target_servings")) and state.get("requests_ingredient_changes") is not True
 
 def _passes_semantic_safety_net(query: str, candidate_name: str, threshold: float = 0.6) -> bool:
     """Cheap backstop against bad LLM selections (e.g. 'tamari' -> 'tamarinds').
@@ -1305,7 +1309,7 @@ def _relabel_strategies(options: list, current_ingredients: list):
             old = ""
             if idx is not None and 0 <= idx < len(current_ingredients):
                 old = _norm_ing(_ing_display(current_ingredients[idx]))
-            new = _norm_ing(m.new_ingredient_query or "")
+            new = _norm_ing(m.new_ingredient_display or (m.new_ingredient_query or "").split(",")[0])
             if m.action == "reduce":
                 parts.append(f"Reduce {old}")
             elif m.action == "remove":
@@ -2223,7 +2227,6 @@ def scale_servings_node(state: SystemState):
 
     factor = target_servings / (recipe_servings or 1)
 
-    # Weights stay per person; only the display text scales with yield.
     ingredients = state.get("current_recipe_ingredients") or []
     grand_totals = {}
     for ing in ingredients:
@@ -2231,11 +2234,20 @@ def scale_servings_node(state: SystemState):
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-        # new_ingredient amounts are already scaled at render time
         if not ing.get("is_new_ingredient") and not ing.get("manually_reduced"):
             base = ing.get("scaled_display_string") or ing.get("display_string")
             if base:
-                ing["scaled_display_string"] = _scale_leading_quantity(base, factor)
+                name = (ing.get("natural_name") or ing.get("name") or "").lower()
+                category = _resolve_category(
+                    (ing.get("base_metadata") or {}).get("unit_conversions", {}).get("category", ""),
+                    name,
+                )
+                eff_factor = (
+                    factor ** DAMPENING_EXPONENT
+                    if category in DAMPENED_SCALING_CATEGORIES
+                    else factor
+                )
+                ing["scaled_display_string"] = _scale_leading_quantity(base, eff_factor)
 
     recipe["estimated_servings"] = target_servings
     print(f"--- SERVINGS {recipe_servings} -> {target_servings} ---")

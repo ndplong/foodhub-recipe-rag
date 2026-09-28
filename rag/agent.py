@@ -16,7 +16,8 @@ from rag.components.nodes import (
     generate_response_node,
     summarize_memory_node,
     validate_recipe_node,
-    has_ingredient_modification_intent
+    has_ingredient_modification_intent,
+    is_servings_only_turn,
 )
 from rag.components.state import SystemState, MAX_MODIFICATION_RETRIES
 
@@ -105,7 +106,7 @@ def route_after_servings(state: SystemState):
 
 
 def route_after_macros(state: SystemState):
-    if state.get("mode") == "modify":
+    if state.get("mode") == "modify" and not is_servings_only_turn(state):
         return "validate_recipe"
     return "response_generator"
 
