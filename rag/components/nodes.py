@@ -424,10 +424,16 @@ def _ranked_known_substitutes(
     return results
 
 def has_ingredient_modification_intent(state: SystemState) -> bool:
-    """True when the turn needs an actual ingredient-level change — from this
-    turn's extraction, a standing profile diet, or the turn classifier itself —
-    not just a servings/selection request that scale_servings_node already
-    handles deterministically."""
+    """True when the turn needs an ingredient-level change. Servings-only turns
+    go through scale_servings_node instead."""
+    target_servings = state.get("target_servings")
+    edits = state.get("requests_ingredient_changes")
+
+    # Servings-only turn: must win over stale/profile diets, so check it first.
+    if target_servings and edits is not True:
+        print(f"--- MOD INTENT: servings-only (target_servings={target_servings}) -> False ---")
+        return False
+
     if state.get("diets") or state.get("excluded_ingredients"):
         return True
     if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
@@ -437,12 +443,10 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
     if profile_diet and profile_diet != "None":
         return True
 
-    action = state.get("turn_action")
-    if action != "modify":
+    if state.get("turn_action") != "modify":
         return False
 
-    target_servings = state.get("target_servings")
-    if not target_servings:
+    if edits is True:
         return True
 
     latest_text = ""
@@ -1620,14 +1624,13 @@ def classify_turn_node(state: SystemState):
                 }
 
     try:
-        if state.get("turn_action") == "new_search":
-            human_only = [state["messages"][-1]]
-        else:
-            human_only = [m for m in state["messages"][-8:] if isinstance(m, HumanMessage)][-2:]
+        all_human = [m for m in state["messages"][-8:] if isinstance(m, HumanMessage)]
+        human_only = all_human[-1:] if has_bound else all_human[-2:]
         chain = turn_decision_prompt | turn_decision_llm
         result = chain.invoke({
             "phase": phase,
             "has_bound_recipe": str(has_bound),
+            "bound_recipe_name": (state.get("current_recipe") or {}).get("RecipeName") or "None",
             "candidates_str": _candidates_display(candidates),
             "user_profile_str": str(state.get("user_profile", {})),
             "chat_history": human_only,
@@ -1659,6 +1662,21 @@ def classify_turn_node(state: SystemState):
         action = "run_basic_rag"
     if action == "run_basic_rag" and not result.ready_for_rag:
         action = "gather_more"
+
+    # A modify that names a dish which is neither the bound recipe nor a listed candidate
+    # is really a request for a different dish -> fresh search, not a passthrough edit.
+    if action == "modify" and has_bound and result.selected_name_or_index:
+        sel = str(result.selected_name_or_index).strip()
+        in_candidates = _resolve_candidate(candidates, sel) is not None
+        is_bound = (
+            not sel.isdigit()
+            and _resolve_candidate([state.get("current_recipe")], sel) is not None
+        )
+        if not in_candidates and not is_bound:
+            print(f"--- CLASSIFY GUARD: modify names unknown dish {sel!r} -> new_search ---")
+            action = "new_search"
+            result.ready_for_rag = True
+            result.selected_name_or_index = None
 
     # Map to legacy mode for downstream nodes
     mode_map = {
@@ -1975,7 +1993,8 @@ def extract_constraints_node(state: SystemState):
         "target_protein": result.target_protein,
         "target_carbs": result.target_carbs,
         "target_fat": result.target_fat,
-        "target_servings": result.target_servings
+        "target_servings": result.target_servings,
+        "requests_ingredient_changes": result.requests_ingredient_changes,
     }
 
 def retrieve_recipes_node(state: dict):
@@ -2181,6 +2200,14 @@ def scale_servings_node(state: SystemState):
         for key, value in (ing.get("nutrition") or {}).items():
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
+
+        # weight_grams is per person; new_ingredient amounts are already scaled at render time
+        if not ing.get("is_new_ingredient"):
+            meta = ing.get("base_metadata") or {}
+            name = ing.get("natural_name") or meta.get("NaturalName") or ing.get("name")
+            ing["scaled_display_string"] = format_culinary_amount(
+                name, float(ing.get("weight_grams") or 0) * target_servings, meta
+            )
 
     recipe["estimated_servings"] = target_servings
     print(f"--- SERVINGS {recipe_servings} -> {target_servings} ---")

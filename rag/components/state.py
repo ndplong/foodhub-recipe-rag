@@ -67,6 +67,7 @@ class SystemState(MessagesState):
     target_carbs: Optional[int]
     target_fat: Optional[int]
     target_servings: Optional[int]
+    requests_ingredient_changes: Optional[bool]
     clarifying_question: Optional[str]
     retrieved_recipes: List[dict]
     candidate_recipes: List[dict]
@@ -213,6 +214,14 @@ class RecipeConstraints(BaseModel):
     target_servings: Optional[int] = Field(
         default=None,
         description="The number of people the user wants to feed or the desired serving size. Otherwise null.",
+    )
+    requests_ingredient_changes: Optional[bool] = Field(
+        default=None,
+        description=(
+            "True ONLY if the user asks to add, remove, swap, or reduce/increase specific ingredients, "
+            "apply a diet, or hit a calorie/macro target. False if the message only changes the number of "
+            "servings/people/portions or asks something else with no ingredient change. Otherwise null."
+        ),
     )
 
 class RecipeSelection(BaseModel):

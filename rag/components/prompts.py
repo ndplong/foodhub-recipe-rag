@@ -22,13 +22,27 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     - select_recipe: user picks from the candidate list by dish name or ordinal ("1", "mon 2", "the chicken one"). Fill selected_name_or_index.
     - modify: user wants to change ingredients/macros/diet of a specific recipe. If they name a candidate, fill selected_name_or_index. If a recipe is already bound and they say "make it vegan" etc., action=modify with selected_name_or_index null. CRITICAL: if NO recipe is bound yet but the user names a specific dish AND asks for a change to it in the SAME message (e.g. "Can you make the recipe X vegan?", "make X low carb", "give me a low-fat version of Y"), action=modify with selected_name_or_index=<the dish name they said>. This is different from a plain dish request ("show me X", "give me the recipe for X") which is run_basic_rag — the deciding factor is whether the message ALSO asks for a change, not just a lookup.
     - discuss: general cooking chat with no search or edit.
-    - new_search: user wants a different set of recipes / abandon current shortlist.
+    - new_search: the user wants a different dish or a fresh set of recipes rather than a change to the
+      current one. The deciding question is whether the message is about EDITING the recipe on screen
+      or about FINDING something else. If they want to find something else, use new_search, and set
+      ready_for_rag=true when there is enough to search on (a dish, ingredients, or a meal idea).
 
-    OVERRIDE RULE (applies regardless of phase or phase hints below): if HAS BOUND RECIPE is True and the
-    message asks for ANY change to that recipe — a diet ("vegan", "gluten free", "dairy free", etc.), a
-    macro target, an ingredient swap, an addition, a removal, or a "less/more of X" request — action MUST
-    be modify. This overrides every phase hint below. Never answer a bound-recipe change request with
-    gather_more or discuss.
+    NEW-RECIPE RULE (check this FIRST, before the override rule): if the LAST user message asks for a
+    DIFFERENT dish or a fresh set of suggestions, this is NOT a change to the bound recipe. Examples:
+    "suggest a new recipe", "something else", "another dish", "what else can I make",
+    "I have chicken and rice, what can I cook?", "give me the recipe for <a dish that is NOT the bound recipe>".
+    Return action=new_search, ready_for_rag=true, selected_name_or_index=null. Ingredients the user HAS or
+    wants to COOK WITH in a fresh request are not an "addition" to the bound recipe. A different dish name
+    than BOUND RECIPE NAME means a new search, not a modification.
+
+    OVERRIDE RULE (applies only when the NEW-RECIPE RULE above does not): if HAS BOUND RECIPE is True and
+    the message asks for ANY change to the bound recipe itself — a diet ("vegan", "gluten free", "dairy
+    free", etc.), a macro target, an ingredient swap, an addition, a removal, or a "less/more of X"
+    request — action MUST be modify. This overrides every phase hint below. Never answer a bound-recipe
+    change request with gather_more or discuss.
+
+    ONLY the LAST user message decides the action. Earlier messages are context for pronouns ("it", "that")
+    and must not turn a new-recipe request into a modification.
 
     PHASE HINTS:
     - phase=gather: if the user names a specific dish OR gives ingredients OR states a clear meal request,
@@ -50,6 +64,12 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     EXAMPLE: message = "Can you make the recipe Baked Chicken Recipe vegan?" (no recipe bound yet) →
     action=modify, selected_name_or_index="Baked Chicken Recipe". The dish name AND the requested change
     are both present in one message — this is never run_basic_rag or select_recipe.
+
+    EXAMPLE: HAS BOUND RECIPE=True, BOUND RECIPE NAME="Chicken And Pepper Stir-Fry", message = "Can you suggest a
+    new recipe with salmon and rice?" → action=new_search, ready_for_rag=true, selected_name_or_index=null.
+
+    EXAMPLE: HAS BOUND RECIPE=True, BOUND RECIPE NAME="Chicken And Pepper Stir-Fry", message = "Give me the recipe
+    for Beef Pho" → action=new_search, ready_for_rag=true, selected_name_or_index=null.
 
     You alone decide ready_for_rag — there is no hard field checklist.
 
@@ -217,6 +237,14 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null (or an empty list for diets). Do NOT output the string "null", "None", or "N/A".
        - For 'beverage': NEVER output 'Beverage' for solid foods or desserts.
        - For 'excluded_ingredients': Strictly capture any food the user wants omitted, including both singular and plural forms (e.g., ["onion", "onions"]).
+
+    4. 'target_servings' and 'requests_ingredient_changes':
+       - target_servings: if the user states how many people to feed or how many servings/portions they
+         want (e.g. "for 4 people", "make it 6 servings"), output that integer. It is NEVER part of
+         search_query. If not stated by the user, output null.
+       - requests_ingredient_changes: true only when the user wants ingredient-level, diet, or macro changes.
+         A message that ONLY changes the serving count (e.g. "make the portion for 4 people") is false.
+         "Make it vegan and for 4" is true.
 
     === CURRENT SESSION CONSTRAINTS ===
     USER PROFILE CONSTRAINTS:
