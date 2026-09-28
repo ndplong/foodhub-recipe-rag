@@ -2183,6 +2183,34 @@ def calculate_nutrition_node(state: SystemState):
         "total_nutrition": _nutrition_from_per_serving_grams(grand_totals, servings)
     }
 
+_SERVING_QTY_RE = re.compile(
+    r'^\s*(\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)'
+    r'(\s*(?:to|-)\s*(\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?))?'
+)
+
+def _parse_serving_qty(tok: str) -> float:
+    return float(sum(fractions.Fraction(p) for p in tok.split()))
+
+def _fmt_serving_qty(x: float) -> str:
+    frac = fractions.Fraction(x).limit_denominator(4)
+    if frac == 0:
+        return f"{x:.2f}"
+    whole = frac.numerator // frac.denominator
+    rem = frac - whole
+    if rem == 0:
+        return str(whole)
+    return f"{whole} {rem}" if whole else str(rem)
+
+def _scale_leading_quantity(text: str, factor: float) -> str:
+    """'2 Tbsp. olive oil' x2 -> '4 Tbsp. olive oil'. No leading number -> unchanged."""
+    m = _SERVING_QTY_RE.match(text or "")
+    if not m:
+        return text
+    new = _fmt_serving_qty(_parse_serving_qty(m.group(1)) * factor)
+    if m.group(3):
+        new = f"{new} to {_fmt_serving_qty(_parse_serving_qty(m.group(3)) * factor)}"
+    return new + text[m.end():]
+
 def scale_servings_node(state: SystemState):
     print("--- NODE: SCALING SERVINGS ---")
 
@@ -2193,13 +2221,21 @@ def scale_servings_node(state: SystemState):
     if not target_servings or recipe_servings == target_servings:
         return state
 
-    # Weights stay per person; only recipe total scales with yield.
+    factor = target_servings / (recipe_servings or 1)
+
+    # Weights stay per person; only the display text scales with yield.
     ingredients = state.get("current_recipe_ingredients") or []
     grand_totals = {}
     for ing in ingredients:
         for key, value in (ing.get("nutrition") or {}).items():
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
+
+        # new_ingredient amounts are already scaled at render time
+        if not ing.get("is_new_ingredient") and not ing.get("manually_reduced"):
+            base = ing.get("scaled_display_string") or ing.get("display_string")
+            if base:
+                ing["scaled_display_string"] = _scale_leading_quantity(base, factor)
 
     recipe["estimated_servings"] = target_servings
     print(f"--- SERVINGS {recipe_servings} -> {target_servings} ---")
@@ -3189,6 +3225,30 @@ def generate_response_node(state: SystemState):
                 display = ing.get('display_string', ing.get('natural_name', ing.get('name')))
                 updated_db_ingredients_list.append(f"- {display}")
         final_user_ingredients = "\n".join(updated_db_ingredients_list)
+
+        # Servings-only turn: nothing was edited, so skip the modification writer
+        # (no "(Modified)" title, no invented acknowledgment, no step rewrite).
+        if (
+            state.get("target_servings")
+            and state.get("requests_ingredient_changes") is not True
+            and not applied_mods
+        ):
+            servings = current_recipe.get("estimated_servings", 1)
+            if is_vietnamese(reply_language):
+                nutri_header = "**🔥 Dinh dưỡng (Mỗi khẩu phần):**"
+                ing_header = f"**🥗 Nguyên liệu (Khẩu phần: {servings}):**"
+                steps_header = "**👨‍🍳 Cách làm:**"
+            else:
+                nutri_header = "**🔥 Nutrition (Per Serving):**"
+                ing_header = f"**🥗 Ingredients (Servings: {servings}):**"
+                steps_header = "**👨‍🍳 Cooking Steps:**"
+            servings_text = (
+                f"**🍽️ {recipe_name}**\n\n"
+                f"{nutri_header}\n{full_nutrition_context}\n\n"
+                f"{ing_header}\n{final_user_ingredients}\n\n"
+                f"{steps_header}\n{instruction_str}"
+            )
+            return {"messages": [AIMessage(content=servings_text)], "phase": phase_after}
 
         raw_phrases_list = state.get("removed_raw_phrases", [])
         removed_names_str = ", ".join(raw_phrases_list) if raw_phrases_list else "None"
