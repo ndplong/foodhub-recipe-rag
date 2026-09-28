@@ -482,6 +482,8 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       write 'label' (~6 words) summarizing them. Never two mods on the same old_ingredient_index.
     - REDUCTION requests ("less X", "lighter X"): return EXACTLY ONE option containing ONLY a 'reduce'
       on the target. Do NOT add garnishes, herbs, or any other ingredient the user didn't ask for.
+    - Do NOT remove, reduce, or substitute any ingredient the user did not name (cheese, oil, salt, etc.),
+      unless it is a [VIOLATOR] or an EXCLUDED INGREDIENT. Nutrition side-effects are not a reason.
     - A 'substitute' MUST use a genuinely different ingredient from the one it replaces. Never
       "substitute" an ingredient with itself or a different-sized package of the same food.
     - Every option's 'label' must be unique and must not reuse another option's label.

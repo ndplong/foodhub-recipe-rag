@@ -1240,15 +1240,28 @@ def _ing_display(ing: dict) -> str:
     return ing.get("display_string") or ing.get("natural_name") or ing.get("name") or ""
 
 
-def _sanitize_strategies(options: list, current_ingredients: list, detected_intent: str = ""):
-    """Drop no-op substitutions (X -> X), drop unrelated 'add' mods on pure
-    REDUCTION requests, and drop strategies left with no modifications."""
+def _sanitize_strategies(
+    options: list,
+    current_ingredients: list,
+    detected_intent: str = "",
+    allowed_indices: Optional[set] = None,
+):
+    """
+    - Drop no-op substitutions (X -> X).
+    - On pure REDUCTION requests: drop every 'add', and drop any edit that
+      touches an ingredient other than the target(s) / mandatory indices.
+    - Drop strategies left with no modifications.
+    allowed_indices: indices the user targeted + violators + allergy matches.
+    If empty/None, the index restriction is skipped (target unknown).
+    """
     reduction_only = str(detected_intent or "").upper().startswith("REDUCTION")
     cleaned = []
     for strat in options:
         keep = []
         for m in strat.modifications:
             idx = m.old_ingredient_index
+
+            # no-op substitute (farfalle -> farfalle)
             if (
                 m.action == "substitute"
                 and m.new_ingredient_query
@@ -1258,10 +1271,17 @@ def _sanitize_strategies(options: list, current_ingredients: list, detected_inte
             ):
                 print(f"--- SANITIZE: '{strat.label}' dropping no-op substitute idx={idx} ---")
                 continue
-            if reduction_only and m.action == "add":
-                print(f"--- SANITIZE: '{strat.label}' dropping unrequested add '{m.new_ingredient_query}' ---")
-                continue
+
+            if reduction_only:
+                if m.action == "add":
+                    print(f"--- SANITIZE: '{strat.label}' dropping unrequested add '{m.new_ingredient_query}' ---")
+                    continue
+                if allowed_indices and idx is not None and idx not in allowed_indices:
+                    print(f"--- SANITIZE: '{strat.label}' dropping unrequested {m.action} on idx={idx} ---")
+                    continue
+
             keep.append(m)
+
         if not keep:
             print(f"--- SANITIZE: dropping strategy '{strat.label}' (no modifications left) ---")
             continue
@@ -2438,8 +2458,20 @@ def propose_modifications_node(state: SystemState):
     safety_net_keys = _augment_strategies_with_missed_violators(strategies_result.options, ctx)
     _dedup_same_index_mods(strategies_result.options)
 
+    allowed_indices = set(
+        find_likely_target_indices(ctx["latest_user_request"], current_ingredients)
+    )
+    allowed_indices |= set(ctx.get("violator_indices") or [])
+    for i, ing in enumerate(current_ingredients):          # allergy/exclusion matches
+        name = _norm_ing(_ing_display(ing))
+        if any(ex and ex.lower() in name for ex in (state.get("excluded_ingredients") or [])):
+            allowed_indices.add(i)
+
     strategies_result.options = _sanitize_strategies(
-        strategies_result.options, current_ingredients, ctx.get("detected_intent", "")
+        strategies_result.options,
+        current_ingredients,
+        ctx.get("detected_intent", ""),
+        allowed_indices,
     )
     _relabel_strategies(strategies_result.options, current_ingredients)
 
