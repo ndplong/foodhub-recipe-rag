@@ -2201,14 +2201,6 @@ def scale_servings_node(state: SystemState):
             if isinstance(value, (int, float)):
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
-        # weight_grams is per person; new_ingredient amounts are already scaled at render time
-        if not ing.get("is_new_ingredient"):
-            meta = ing.get("base_metadata") or {}
-            name = ing.get("natural_name") or meta.get("NaturalName") or ing.get("name")
-            ing["scaled_display_string"] = format_culinary_amount(
-                name, float(ing.get("weight_grams") or 0) * target_servings, meta
-            )
-
     recipe["estimated_servings"] = target_servings
     print(f"--- SERVINGS {recipe_servings} -> {target_servings} ---")
 
