@@ -19,7 +19,7 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     ACTIONS:
     - gather_more: still collecting preferences; ask a clarifying question. Set ready_for_rag=false unless they already gave enough to search.
     - run_basic_rag: enough signal to search recipes (named dish and/or ingredients and/or clear meal request). Set ready_for_rag=true.
-    - select_recipe: user picks from the candidate list by dish name or ordinal ("1", "mon 2", "the chicken one"). Fill selected_name_or_index.
+    - select_recipe: user picks from the candidate list by dish name or ordinal ("1", "mon 2", "the chicken one"). Fill selected_name_or_index. A serving/portion count in the same message ("go with 1, feed 4 people", "number 2 for 6 servings") is STILL select_recipe. Servings are NOT a modification.
     - modify: user wants to change ingredients/macros/diet of a specific recipe. If they name a candidate, fill selected_name_or_index. If a recipe is already bound and they say "make it vegan" etc., action=modify with selected_name_or_index null. CRITICAL: if NO recipe is bound yet but the user names a specific dish AND asks for a change to it in the SAME message (e.g. "Can you make the recipe X vegan?", "make X low carb", "give me a low-fat version of Y"), action=modify with selected_name_or_index=<the dish name they said>. This is different from a plain dish request ("show me X", "give me the recipe for X") which is run_basic_rag — the deciding factor is whether the message ALSO asks for a change, not just a lookup.
     - discuss: general cooking chat with no search or edit.
     - new_search: the user wants a different dish or a fresh set of recipes rather than a change to the
@@ -90,7 +90,7 @@ welcome_prompt = ChatPromptTemplate.from_messages([
 
     Write a short welcome with light emoji icons (e.g. 👋 🍳 🥗):
     1. Greet the user, introduce yourself as a cooking buddy.
-    2. Ask what else you need to find good recipes — e.g. (choose one) craving, ingredients on hand, diet, macros, servings.
+    2. Ask what else you need to find good recipes.
     Keep it in 2 sentences, friendly and concise.
     Do not list KNOWN USER INFO. Use it only to choose which follow-up ask in (2) is still useful.
     Write the ENTIRE reply in {reply_language}.
