@@ -367,8 +367,16 @@ class RecipeSteps(BaseModel):
     ingredients: List[str] = Field(
         description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
     )
+    new_ingredient_usage: List[str] = Field(
+        description=(
+            "Plan BEFORE writing steps. One entry per item under NEW INGREDIENTS, formatted "
+            "'<ingredient> -> Step N: <what is done with it>'. Raw meat, poultry or fish must be "
+            "cooked in its own step (browned/seared until cooked through) before being combined. "
+            "Empty list if NEW INGREDIENTS is 'None'."
+        )
+    )
     steps: List[str] = Field(
-        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Keep each step to one clear sentence."
+        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Keep each step to one clear sentence. Every step number referenced in new_ingredient_usage must match what the step actually says."
     )
 
 class AmbiguousStepFix(BaseModel):

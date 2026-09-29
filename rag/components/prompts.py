@@ -309,7 +309,7 @@ generation_prompt_title = ChatPromptTemplate.from_messages([
       match. Never claim the target was hit if it wasn't, and never silently omit the shortfall.
 
     STRUCTURE RULES:
-    1. SUMMARY: Start with [RecipeName](recipe_id) and an appetizing, one-paragraph summary of the dish.
+    1. SUMMARY: Start with the recipe title written exactly as [{recipe_name}]({recipe_id}) and an appetizing, one-paragraph summary of the dish.
     2. NUTRITION: List the nutrients based on DEFAULT NUTRITION or FULL BREAKDOWN (nutrient labels may be translated; keep the numbers).
     3. INGREDIENTS: List all items clearly in the reply language. Include servings in the header (e.g., "Ingredients (Servings: N)").
     4. COOKING STEPS: Numbered list in the reply language, same meaning as source steps.
@@ -373,7 +373,7 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     Format: "Note: To make this dish, you will also need to pick up: [list of missing items here]." (in the reply language)
 
     STRUCTURE RULES:
-    1. SUMMARY: Start with [RecipeName](recipe_id) and an appetizing, one-paragraph summary of the dish.
+    1. SUMMARY: Start with the recipe title written exactly as [{recipe_name}]({recipe_id}) and an appetizing, one-paragraph summary of the dish.
     2. NUTRITION: List the nutrients based on DEFAULT NUTRITION or FULL BREAKDOWN (labels may be translated; keep the numbers).
     3. INGREDIENTS: List all items clearly in the reply language. Include servings in the header (e.g., "Ingredients (Servings: N)").
     4. COOKING STEPS: Numbered list in the reply language, same meaning as source steps.
@@ -727,6 +727,16 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
     - Before finalizing, mentally check every step against CURRENT INGREDIENTS: does every named item in the
       steps appear in the list, and does every item in the list appear in at least one step? Fix any mismatch.
 
+    CRITICAL — NEW INGREDIENTS (highest priority):
+    - NEW INGREDIENTS below were just added by the user. Each one MUST be named explicitly in the steps
+      — never hidden inside a phrase like "add the rest of the ingredients" or "add remaining ingredients".
+    - If a new ingredient is raw meat, poultry, or fish: give it its OWN early step (cut into bite-size
+      pieces, brown or sear in the pan until cooked through), then a later step that combines it with the
+      other ingredients. It must never simmer raw together with rice or vegetables.
+    - If the original steps say "add the rest of the ingredients" (or similar), rewrite that step to list
+      what is actually being added, including the new ingredient where it belongs.
+    - Fill 'new_ingredient_usage' first, then write 'steps' so that they match it exactly.
+
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
 
@@ -749,6 +759,9 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
 
     ORIGINAL COOKING STEPS:
     {instruction_str}
+
+    NEW INGREDIENTS (must all appear in the steps):
+    {new_ingredients_str}
 
     CURRENT INGREDIENTS (Your absolute source of truth — copy these lines into the 'ingredients' output, translated):
     {updated_db_ingredients}

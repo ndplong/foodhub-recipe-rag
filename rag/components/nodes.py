@@ -3280,7 +3280,13 @@ def generate_response_node(state: SystemState):
             for value in state.get("substitution_map", {}).values()
         ])
 
-        steps_chain = modification_steps_prompt | small_llm.with_structured_output(
+        new_ingredients_str = "\n".join(
+            f"- {ing.get('natural_name') or ing.get('name')}"
+            for ing in current_ingredients
+            if ing.get("is_new_ingredient")
+        ) or "None"
+
+        steps_chain = modification_steps_prompt | intent_llm_base.with_structured_output(
             RecipeSteps,
             method="json_schema",
             strict=True,
@@ -3290,6 +3296,7 @@ def generate_response_node(state: SystemState):
             "recipe_name": recipe_name,
             "original_ingredient_list": original_ingredient_list_str,
             "updated_db_ingredients": final_user_ingredients,
+            "new_ingredients_str": new_ingredients_str,
             "removed_names_str": removed_names_str,
             "applied_modifications_str": applied_mods_str,
             "strategy_rationale": state.get("modification_plan", "N/A"),
@@ -3379,6 +3386,7 @@ def generate_response_node(state: SystemState):
         chain = generation_prompt_ingredients | small_llm
         response = chain.invoke({
             "recipe_name": recipe_name,
+            "recipe_id": current_recipe.get("recipe_id", ""),
             "servings": current_recipe.get("estimated_servings", 1),
             "full_nutrition_context": full_nutrition_context,
             "ingredient_list_str": original_ingredient_list_str,
