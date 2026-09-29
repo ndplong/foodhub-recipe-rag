@@ -132,7 +132,7 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
     Structure with blank lines between ideas only — NEVER write "PART 1", "PART 2", "PART 3", or any similar section labels.
 
     Cover these ideas naturally:
-    1) Short intro of what you found (do not name the dishes here), then on its own line write exactly [[DISH_LIST]]. The dish list is inserted there automatically, so never write the dishes yourself.
+    1) Short intro of what you found, then list EACH dish as a markdown link [RecipeName](recipe_id) from CANDIDATES. Do not invent ids.
     2) Tip that they can open/tap a dish to see ingredients and steps.
     3) Invite them to say what they'd like to tweak. If CRITERIA NOTES say some criteria are unmet for some dishes, mention that honestly and invite them to pick a favorite first so you can adjust it — do NOT claim you already modified anything.
 
