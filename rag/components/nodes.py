@@ -1925,6 +1925,13 @@ def candidate_reply_node(state: SystemState):
         "candidates_str": candidates_str,
         "reply_language": reply_language,
     })
+    text = response.content if isinstance(response.content, str) else ""
+    if "[[DISH_LIST]]" in text:
+        text = text.replace("[[DISH_LIST]]", candidates_str)
+    else:
+        print("--- CANDIDATE REPLY: placeholder missing, appending list ---")
+        text = f"{text}\n\n{candidates_str}"
+    response = AIMessage(content=text)
     return {
         "messages": [response],
         "phase": "await_selection",
