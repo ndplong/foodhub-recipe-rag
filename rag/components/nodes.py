@@ -258,6 +258,8 @@ CATEGORY_KEYWORD_OVERRIDES = [
     ("liquid", ["broth", "water", "milk", "juice", "stock"]),
     ("sauce_condiment", ["sauce", "vinegar", "syrup", "mayonnaise", "mustard", "ketchup", "cheese"]),
     ("oil", ["oil"]),
+    ("meat", ["beef", "pork", "lamb", "veal", "turkey", "chicken", "bacon",
+        "sausage", "ham", "steak", "salmon", "shrimp", "tuna", "cod"]),
     ("sauce_condiment", [
         "yogurt", "sour cream", "cream cheese", "cottage cheese",
         "butter", "margarine", "nut butter", "seed butter",
@@ -679,11 +681,15 @@ def format_culinary_amount(name: str, grams: float, metadata: dict) -> str:
         return f"{name} ({g}g)"
 
     conversions = metadata.get("unit_conversions", {})
-    if not conversions:
-        return _grams_fallback()
-
     lower_name = name.lower()
     category = _resolve_category(conversions.get("category", ""), lower_name)
+
+    # Meat is always written by weight, even if unit_conversions is missing or wrong.
+    if category == "meat":
+        return _format_weight(grams, name) or _grams_fallback()
+
+    if not conversions:
+        return _grams_fallback()
 
     # No real signal from LLM tagging, or numbers identical to a cluster of unrelated
     # foods (see _KNOWN_PLACEHOLDER_SIGNATURES): be honest about the weight.
@@ -739,7 +745,8 @@ _COUNT_TICKS = [(0, "0"), (1, "1")]  # eggs, cloves, etc. stay whole numbers
 _MEASURE_UNIT_RE = re.compile(
     r"^(\(|c|tsp|teaspoons?|tbsp|tablespoons?|cups?|pints?|pt|quarts?|qt|gal|gallons?|"
     r"oz|ounces?|lbs?|pounds?|g|kg|ml|l|"
-    r"cans?|packages?|pkg|boxe?s?|containers?|bottles?|jars?)\b", re.I)
+    r"cans?|packages?|pkg|boxe?s?|containers?|bottles?|jars?|"
+    r"sticks?|pinch(?:es)?|dash(?:es)?|bunch(?:es)?|sprigs?)\b", re.I)
 
 
 def _ticks_for(rest: str):
@@ -1308,6 +1315,42 @@ def _sanitize_strategies(
         cleaned.append(strat)
     return cleaned
 
+def _drop_out_of_scope_edits(options: list, allowed_indices: set) -> list:
+    """Diet/allergy requests: extra edits on non-violators are kept only when
+    they make an option genuinely different. If an option's in-scope edits
+    (same ingredient -> same replacement) match an earlier option's, its
+    extras are dropped so it collapses in dedup instead of posing as a
+    distinct choice."""
+    if not allowed_indices:
+        return options
+
+    def _in_scope(m) -> bool:
+        idx = m.old_ingredient_index
+        return idx is None or idx in allowed_indices
+
+    def _sig(strat):
+        return frozenset(
+            (m.old_ingredient_index, (m.new_ingredient_query or "").strip().lower())
+            for m in strat.modifications
+            if m.old_ingredient_index in allowed_indices
+        )
+
+    seen = set()
+    kept = []
+    for strat in options:
+        sig = _sig(strat)
+        if not sig and not any(m.old_ingredient_index is None for m in strat.modifications):
+            print(f"--- SCOPE GUARD: dropping '{strat.label}' (only touches non-violators) ---")
+            continue
+        if sig in seen:
+            keep = [m for m in strat.modifications if _in_scope(m)]
+            if len(keep) != len(strat.modifications):
+                print(f"--- SCOPE GUARD: '{strat.label}' extras were the only difference, dropping them ---")
+                strat.modifications = keep
+                strat.rationale = "Replace the ingredients that don't fit the request"
+        seen.add(sig)
+        kept.append(strat)
+    return kept
 
 def _relabel_strategies(options: list, current_ingredients: list):
     """Build labels from the actual modifications, so the label can never
@@ -1319,7 +1362,10 @@ def _relabel_strategies(options: list, current_ingredients: list):
             idx = m.old_ingredient_index
             old = ""
             if idx is not None and 0 <= idx < len(current_ingredients):
-                old = _norm_ing(_ing_display(current_ingredients[idx]))
+                ing = current_ingredients[idx]
+                old = _norm_ing(
+                    (ing.get("natural_name") or ing.get("name") or _ing_display(ing)).split(",")[0]
+                )
             new = _norm_ing(m.new_ingredient_display or (m.new_ingredient_query or "").split(",")[0])
             if m.action == "reduce":
                 parts.append(f"Reduce {old}")
@@ -2217,14 +2263,23 @@ def _fmt_serving_qty(x: float) -> str:
     return f"{whole} {rem}" if whole else str(rem)
 
 def _scale_leading_quantity(text: str, factor: float) -> str:
-    """'2 Tbsp. olive oil' x2 -> '4 Tbsp. olive oil'. No leading number -> unchanged."""
+    """'2 Tbsp. olive oil' x2 -> '4 Tbsp. olive oil'. Counted items round to whole numbers."""
     m = _SERVING_QTY_RE.match(text or "")
     if not m:
         return text
-    new = _fmt_serving_qty(_parse_serving_qty(m.group(1)) * factor)
+    rest = text[m.end():]
+    is_count = _ticks_for(rest) is _COUNT_TICKS
+
+    def _scaled(tok: str) -> str:
+        value = _parse_serving_qty(tok) * factor
+        if is_count:
+            return str(max(round(value), 1))
+        return _fmt_serving_qty(value)
+
+    new = _scaled(m.group(1))
     if m.group(3):
-        new = f"{new} to {_fmt_serving_qty(_parse_serving_qty(m.group(3)) * factor)}"
-    return new + text[m.end():]
+        new = f"{new} to {_scaled(m.group(3))}"
+    return new + rest
 
 def scale_servings_node(state: SystemState):
     print("--- NODE: SCALING SERVINGS ---")
@@ -2544,6 +2599,11 @@ def propose_modifications_node(state: SystemState):
         name = _norm_ing(_ing_display(ing))
         if any(ex and ex.lower() in name for ex in (state.get("excluded_ingredients") or [])):
             allowed_indices.add(i)
+
+    if ctx.get("requested_diets"):
+        strategies_result.options = _drop_out_of_scope_edits(
+            strategies_result.options, allowed_indices
+        )
 
     strategies_result.options = _sanitize_strategies(
         strategies_result.options,

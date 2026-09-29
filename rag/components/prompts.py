@@ -718,8 +718,12 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
       not in CURRENT INGREDIENTS (not by old name, category, or as an implied leftover).
     - Each item under NEW INGREDIENTS (added or substituted in) must be named explicitly in the steps,
       never hidden in "add the rest of the ingredients". Rewrite such original steps to list what is added.
-    - New raw meat, poultry or fish gets its OWN early step (cut up, brown or sear until cooked through),
-      then a later step that combines it with the rest. Never simmer it raw with rice or vegetables.
+    - New raw meat, poultry or fish gets its OWN first cooking step, before any vegetables go into the pan
+      (cut up if needed, brown or sear until cooked through, drain excess fat if there is a lot), and is
+      seasoned in that step with any salt/pepper already listed in CURRENT INGREDIENTS. A later step then
+      combines it with the rest. Never simmer it raw with rice or vegetables.
+    - If ORIGINAL COOKING STEPS mention a food that is not in CURRENT INGREDIENTS, drop that mention
+      instead of carrying it over.
     - Drop original steps that only existed for removed ingredients.
     - Fill 'new_ingredient_usage' first, then write 'steps' to match it exactly.
 
