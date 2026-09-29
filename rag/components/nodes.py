@@ -426,7 +426,6 @@ def _ranked_known_substitutes(
 def has_ingredient_modification_intent(state: SystemState) -> bool:
     """True when the turn needs an ingredient-level change. Servings-only turns
     go through scale_servings_node instead."""
-    target_servings = state.get("target_servings")
     edits = state.get("requests_ingredient_changes")
 
     # Servings-only turn: must win over stale/profile diets, so check it first.
