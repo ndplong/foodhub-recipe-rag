@@ -460,8 +460,20 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
     return False
 
 def is_servings_only_turn(state: SystemState) -> bool:
-    """True when this turn only changes the serving count and no ingredient edits were requested."""
-    return bool(state.get("target_servings")) and state.get("requests_ingredient_changes") is not True
+    """True when this turn only changes the serving count. A model-flagged edit is
+    trusted only if backed by a diet/exclusion/macro or an ingredient in the recipe."""
+    if not state.get("target_servings"):
+        return False
+    if state.get("requests_ingredient_changes") is not True:
+        return True
+    if (
+        state.get("raw_extracted_diet")
+        or state.get("excluded_ingredients")
+        or any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat"))
+    ):
+        return False
+    latest = next((m.content for m in reversed(state.get("messages") or []) if isinstance(m, HumanMessage)), "")
+    return not find_likely_target_indices(latest, state.get("current_recipe_ingredients") or [])
 
 def _passes_semantic_safety_net(query: str, candidate_name: str, threshold: float = 0.6) -> bool:
     """Cheap backstop against bad LLM selections (e.g. 'tamari' -> 'tamarinds').
