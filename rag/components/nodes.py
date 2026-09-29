@@ -1927,7 +1927,12 @@ def candidate_reply_node(state: SystemState):
     })
     text = response.content if isinstance(response.content, str) else ""
     if "[[DISH_LIST]]" in text:
-        text = text.replace("[[DISH_LIST]]", candidates_str)
+        text = re.sub(
+            r"[ \t]*\[\[DISH_LIST\]\][ \t]*",
+            lambda _: "\n\n" + candidates_str + "\n\n",
+            text,
+        )
+        text = re.sub(r"\n{3,}", "\n\n", text)
     else:
         print("--- CANDIDATE REPLY: placeholder missing, appending list ---")
         text = f"{text}\n\n{candidates_str}"
