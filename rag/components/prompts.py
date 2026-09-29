@@ -242,9 +242,11 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - target_servings: if the user states how many people to feed or how many servings/portions they
          want (e.g. "for 4 people", "make it 6 servings"), output that integer. It is NEVER part of
          search_query. If not stated by the user, output null.
-       - requests_ingredient_changes: true only when the user wants ingredient-level, diet, or macro changes.
-         A message that ONLY changes the serving count (e.g. "make the portion for 4 people") is false.
-         "Make it vegan and for 4" is true.
+       - requests_ingredient_changes: true only if the user asks to change WHAT is in the dish
+         (add, remove, swap, or adjust ingredients; apply a diet; hit a calorie/macro goal).
+         Choosing a recipe, changing the number of servings, or asking questions does NOT count.
+         Conjunctions like "but" or "however" do not imply a change to the ingredients; judge only
+         by what is actually being asked. If no ingredient, diet, or macro change is asked for, output false.
 
     === CURRENT SESSION CONSTRAINTS ===
     USER PROFILE CONSTRAINTS:
