@@ -218,12 +218,13 @@ class RecipeConstraints(BaseModel):
     requests_ingredient_changes: Optional[bool] = Field(
         default=None,
         description=(
-            "True ONLY if the user asks to add, remove, swap, or reduce/increase specific ingredients, "
-            "apply a diet, or hit a calorie/macro target. False if the message only changes the number of "
-            "servings/people/portions or asks something else with no ingredient change. Otherwise null."
+            "True ONLY if the user asks to change WHAT is in the dish: add, remove, or swap an ingredient, "
+            "apply a diet, or hit a calorie/macro target. "
+            "False if the message only selects a recipe and/or changes the number of servings, people, or "
+            "portions. Scaling quantities up or down to fit a serving count is NOT an ingredient change. "
+            "Otherwise null."
         ),
     )
-
 class RecipeSelection(BaseModel):
     best_index: int = Field(
         description="The integer index of the most appropriate recipe from the retrieved list."
