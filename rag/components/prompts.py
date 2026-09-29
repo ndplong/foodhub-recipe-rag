@@ -701,41 +701,27 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
          — it is NOT a source for numbers. Its gram values may be on a different scale (e.g. per-serving)
          than the ingredient list units. NEVER copy a gram/oz/ml figure from that log into your output.
        - If you substituted, name both the old and new ingredients (translated).
-       - If a step in the original existed only to handle something that's now removed (e.g.
-         "sprinkle with cheese" when cheese was removed), drop that step entirely rather than
-         leaving a hollow instruction.
     2. 'recipe_title' string: The recipe name translated into the reply language.
     3. 'ingredients' array: One string per CURRENT INGREDIENTS line, translated into the reply language.
        - Same count and amounts as CURRENT INGREDIENTS. Do not add/remove items.
     4. 'steps' array: Cooking instructions in the reply language.
-       - Do NOT edit ORIGINAL COOKING STEPS. Use it only as reference for technique, order of
-         operations, and level of detail — then WRITE EACH STEP FRESH as a complete, natural
-         sentence, using ONLY ingredients from CURRENT INGREDIENTS. Never produce a sentence that
+       - Start from ORIGINAL COOKING STEPS: keep its technique, order, and level of detail, but
+         rewrite or insert steps so they match CURRENT INGREDIENTS. Never produce a sentence that
          trails off or leaves a fragment where something was cut out.
        - If a step in the original existed only to handle something that's now removed (e.g.
          "sprinkle with cheese" when cheese was removed), drop that step entirely rather than
          leaving a hollow instruction.
        - Ensure the instructions make logical sense with the NEW ingredients.
 
-    CRITICAL — INGREDIENT/STEP CONSISTENCY (this is checked and matters more than prose quality):
-    - Every ingredient in CURRENT INGREDIENTS must be referenced at least once somewhere in the steps.
-      If an ingredient was newly added or substituted in, you MUST write it into the instructions — do not
-      just list it and never use it.
-    - Steps must NEVER mention an ingredient that is NOT in CURRENT INGREDIENTS — not by its old name, not
-      by category, not as an implied leftover (e.g. if cheese was removed, do not say "add the cheese" or
-      "sprinkle with cheese" anywhere in the steps).
-    - Before finalizing, mentally check every step against CURRENT INGREDIENTS: does every named item in the
-      steps appear in the list, and does every item in the list appear in at least one step? Fix any mismatch.
-
-    CRITICAL — NEW INGREDIENTS (highest priority):
-    - NEW INGREDIENTS below were just added by the user. Each one MUST be named explicitly in the steps
-      — never hidden inside a phrase like "add the rest of the ingredients" or "add remaining ingredients".
-    - If a new ingredient is raw meat, poultry, or fish: give it its OWN early step (cut into bite-size
-      pieces, brown or sear in the pan until cooked through), then a later step that combines it with the
-      other ingredients. It must never simmer raw together with rice or vegetables.
-    - If the original steps say "add the rest of the ingredients" (or similar), rewrite that step to list
-      what is actually being added, including the new ingredient where it belongs.
-    - Fill 'new_ingredient_usage' first, then write 'steps' so that they match it exactly.
+    CRITICAL — INGREDIENT/STEP CONSISTENCY (highest priority):
+    - Every line in CURRENT INGREDIENTS must be used in the steps. Steps must never mention anything
+      not in CURRENT INGREDIENTS (not by old name, category, or as an implied leftover).
+    - Each item under NEW INGREDIENTS (added or substituted in) must be named explicitly in the steps,
+      never hidden in "add the rest of the ingredients". Rewrite such original steps to list what is added.
+    - New raw meat, poultry or fish gets its OWN early step (cut up, brown or sear until cooked through),
+      then a later step that combines it with the rest. Never simmer it raw with rice or vegetables.
+    - Drop original steps that only existed for removed ingredients.
+    - Fill 'new_ingredient_usage' first, then write 'steps' to match it exactly.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
