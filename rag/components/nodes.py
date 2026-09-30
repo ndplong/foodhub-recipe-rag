@@ -48,6 +48,7 @@ from .prompts import (
     ambiguous_step_fix_prompt,
     rejection_prompt,
 )
+from .profile import get_profile, build_personalization, format_profile_for_prompt, format_substitution_prefs
 from config import INGREDIENT_COLLECTION_NAME
 from .language import (
     is_vietnamese,
@@ -75,6 +76,20 @@ PHASE_TRIGGER_NODES = {
 # Checked in this order — first match wins.
 PHASE_PRECEDENCE = ["apply_mod", "propose_mod"]
 
+def _recent_humans(state, n: int = 2) -> list:
+    """Last n user messages, no matter how many AI messages sit between them."""
+    humans = [m for m in (state.get("messages") or []) if isinstance(m, HumanMessage)]
+    return humans[-n:]
+
+
+def _trim_history(messages, n: int = 6, ai_max_chars: int = 800) -> list:
+    """Last n messages, with long assistant replies (full recipes) clipped."""
+    out = []
+    for m in (messages or [])[-n:]:
+        if isinstance(m, AIMessage) and isinstance(m.content, str) and len(m.content) > ai_max_chars:
+            m = AIMessage(content=m.content[:ai_max_chars] + " …")
+        out.append(m)
+    return out
 
 def classify_request_phase(request_node_latencies: dict) -> str:
     """Classify a single request (the nodes that fired during ONE
@@ -177,13 +192,9 @@ def resolve_requested_diets(state: SystemState) -> tuple[list, str]:
     if requested_diets:
         return requested_diets, "recent_user_message_scan"
 
-    profile = state.get("user_profile", {}) or {}
-    profile_diets = [d for d in (profile.get("diets") or []) if d and d != "None"]
+    profile_diets = get_profile(state).dietary_restrictions
     if profile_diets:
         return profile_diets, "user_profile_fallback"
-    profile_diet = profile.get("diet", "None")
-    if profile_diet and profile_diet != "None":
-        return [profile_diet], "user_profile_fallback"
 
     return [], "unresolved"
 
@@ -440,8 +451,7 @@ def has_ingredient_modification_intent(state: SystemState) -> bool:
     if any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat")):
         return True
 
-    profile_diet = state.get("user_profile", {}).get("diet")
-    if profile_diet and profile_diet != "None":
+    if get_profile(state).dietary_restrictions:
         return True
 
     if state.get("turn_action") != "modify":
@@ -1600,8 +1610,7 @@ def _resolve_candidate(candidates: list, selected):
 def _criteria_notes(state: SystemState, recipes: list) -> str:
     """Honest diet-tag notes only (no fake nutrition until post-select)."""
     diets = state.get("diets") or []
-    profile = state.get("user_profile") or {}
-    dietary = profile.get("dietary_restrictions") or []
+    dietary = get_profile(state).dietary_restrictions
     notes = []
     if diets:
         notes.append(f"Requested diet filter(s): {', '.join(diets)}")
@@ -1671,29 +1680,39 @@ def classify_turn_node(state: SystemState):
         # the classifier below decides the new action, and the clear check
         # at the bottom of this function wipes the stale options.
 
-    if phase == "await_selection" and candidates and not has_bound:
-        raw = latest_text.strip()
-        if len(raw.split()) <= 10:
-            resolved_candidate = _resolve_candidate(candidates, raw)
-            if resolved_candidate is not None:
-                return {
-                    "turn_action": "select_recipe",
-                    "mode": "detail",
-                    "selected_name_or_index": latest_text,
-                    "ready_for_rag": True,
-                    "clarifying_question": None,
-                }
+    # A bare number ("2", "#2", "món 2") is always a pick from the list when a list
+    # exists, even if a recipe is already bound (user choosing a different dish).
+    raw = latest_text.strip()
+    is_bare_ordinal = bool(
+        re.fullmatch(r"(?:m[oó]n\s*)?#?\d{1,2}", raw, flags=re.IGNORECASE)
+    )
+    if (
+        candidates
+        and not state.get("pending_modification_options")
+        and (
+            is_bare_ordinal
+            or (phase == "await_selection" and not has_bound and len(raw.split()) <= 10)
+        )
+    ):
+        resolved_candidate = _resolve_candidate(candidates, raw)
+        if resolved_candidate is not None:
+            print(f"--- CLASSIFY SHORTCUT: resolved '{raw}' -> {resolved_candidate.get('RecipeName')} ---")
+            return {
+                "turn_action": "select_recipe",
+                "mode": "detail",
+                "selected_name_or_index": latest_text,
+                "ready_for_rag": True,
+                "clarifying_question": None,
+            }
 
     try:
-        all_human = [m for m in state["messages"][-8:] if isinstance(m, HumanMessage)]
-        human_only = all_human[-1:] if has_bound else all_human[-2:]
+        human_only = _recent_humans(state, 1 if has_bound else 2)
         chain = turn_decision_prompt | turn_decision_llm
         result = chain.invoke({
             "phase": phase,
             "has_bound_recipe": str(has_bound),
             "bound_recipe_name": (state.get("current_recipe") or {}).get("RecipeName") or "None",
             "candidates_str": _candidates_display(candidates),
-            "user_profile_str": str(state.get("user_profile", {})),
             "chat_history": human_only,
         })
     except Exception as e:
@@ -1806,7 +1825,7 @@ def companion_response_node(state: SystemState):
     reply_language = reply_language_from_state(state)
 
     if action == "discuss":
-        chat_history = state["messages"][-7:]
+        chat_history = _trim_history(state["messages"], 7)
         if bound_name:
             recipe_context = SystemMessage(
                 content=f"[Context: The user currently has '{bound_name}' loaded.]"
@@ -1829,15 +1848,15 @@ def companion_response_node(state: SystemState):
         response = (need_selection_prompt | small_llm).invoke({
             "candidates_str": _candidates_display(candidates),
             "clarifying_question": clarifying or "Which dish did you mean? Say the name or the number.",
-            "chat_history": state["messages"][-5:],
+            "chat_history": _recent_humans(state, 1),
             "reply_language": reply_language,
         })
         return {"messages": [response], "phase": "await_selection"}
 
     response = (gather_prompt | small_llm).invoke({
-        "user_profile_str": str(state.get("user_profile", {})),
+        "user_profile_str": format_profile_for_prompt(state),
         "clarifying_question": clarifying or "What would you like to cook?",
-        "chat_history": state["messages"][-5:],
+        "chat_history": _trim_history(state["messages"], 4),
         "reply_language": reply_language,
     })
     return {"messages": [response], "phase": "gather"}
@@ -1850,6 +1869,8 @@ def reorder_candidates_node(state: SystemState):
         return {
             "candidate_recipes": [],
             "retrieved_recipes": [],
+            "current_recipe": {},
+            "current_recipe_ingredients": [],
             "phase": "await_selection",
         }
 
@@ -1869,10 +1890,10 @@ def reorder_candidates_node(state: SystemState):
             )
             selection = chain.invoke({
                 "options_str": options_str,
-                "user_profile_str": str(state.get("user_profile", {})),
+                "user_profile_str": format_profile_for_prompt(state),
                 "turn_diets": ", ".join(state.get("diets") or []) or "None",
                 "turn_excluded_ingredients": ", ".join(state.get("excluded_ingredients") or []) or "None",
-                "chat_history": [m for m in state["messages"][-3:] if isinstance(m, HumanMessage)][-2:],
+                "chat_history": _recent_humans(state, 2),
             })
             best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
             selected = recipes.pop(best_idx)
@@ -1917,7 +1938,9 @@ def candidate_reply_node(state: SystemState):
     for i, r in enumerate(candidates, start=1):
         name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
-        lines.append(f"{i}. [{name}]({rid})")
+        liked = (r.get("personalization") or {}).get("liked_matches") or []
+        note = f" — matches user likes: {', '.join(liked)}" if liked else ""
+        lines.append(f"{i}. [{name}]({rid}){note}")
     candidates_str = "\n".join(lines)
 
     response = (candidate_reply_prompt | small_llm).invoke({
@@ -2003,17 +2026,13 @@ def bind_selected_recipe_node(state: SystemState):
 
 def extract_constraints_node(state: SystemState):
     print("--- NODE: EXTRACTING CONSTRAINTS ---")
-
-    user_profile_str = str(state.get("user_profile", {}))
-
     try:
-        recent_human_messages = [m for m in state["messages"][-3:] if isinstance(m, HumanMessage)][-3:]
+        recent_human_messages = _recent_humans(state, 2)
         chain = extraction_prompt | small_llm.with_structured_output(
             RecipeConstraints, method="json_schema", strict=True,
         )
         result = chain.invoke({
-            "chat_history": recent_human_messages,
-            "user_profile_str": user_profile_str
+            "chat_history": recent_human_messages
         })
     except Exception as e:
         print(f"--- EXTRACT ERROR: constraint extraction failed ({e}) ---")
@@ -2032,15 +2051,15 @@ def extract_constraints_node(state: SystemState):
     extracted_diets = list(dict.fromkeys(result.diets or []))
     raw_extracted_diets = list(extracted_diets)
 
-    if not extracted_diets:
-        profile_tags = {
-            str(tag).strip()
-            for tag in ((state.get("user_profile") or {}).get("dietary_restrictions") or [])
-            if tag
-        }
-        extracted_diets = [d for d in DIET_TAG_MAP if d in profile_tags]
-        if extracted_diets:
-            print(f"--- DIET FALLBACK: using profile diets {extracted_diets} ---")
+    profile = get_profile(state)
+    EXCLUSIVE_DIETS = {"Vegan", "Vegetarian", "Pescetarian"}
+    turn_has_exclusive = any(d in EXCLUSIVE_DIETS for d in extracted_diets)
+    extracted_diets += [
+        d for d in profile.dietary_restrictions
+        if d not in extracted_diets and not (d in EXCLUSIVE_DIETS and turn_has_exclusive)
+    ]
+    if extracted_diets:
+        print(f"--- DIETS (turn + profile): {extracted_diets} ---")
 
     return {
         "search_query": result.search_query,
@@ -2070,14 +2089,22 @@ def retrieve_recipes_node(state: dict):
     search_type = state.get("search_type", "title")
     beverage = state.get("beverage", None)
     diets = state.get('diets') or ([state['diet']] if state.get('diet') else [])
-    excluded_ingredients = state.get("excluded_ingredients", [])
     past_suggestions = state.get("past_suggestions", [])
 
-    target_calories = state.get("target_calories")
-    target_protein = state.get("target_protein")
-    target_carbs = state.get("target_carbs")
-    target_fat = state.get("target_fat")
-    has_macros = any(v is not None for v in (target_calories, target_protein, target_carbs, target_fat))
+    pz = build_personalization(state)
+    # profile allergies merged at retrieval only (see note below)
+    excluded_ingredients = list(dict.fromkeys(
+        [*(state.get("excluded_ingredients") or []), *pz["excluded_ingredients"]]
+    ))
+    # explicit macros from this turn override the profile-derived per-meal ones, field by field
+    explicit = {
+        "target_calories_max": state.get("target_calories"),
+        "target_protein_min": state.get("target_protein"),
+        "target_carbs_max": state.get("target_carbs"),
+        "target_fat_max": state.get("target_fat"),
+    }
+    macro_args = {**pz["macro_args"], **{k: v for k, v in explicit.items() if v is not None}}
+    has_macros = bool(macro_args)
 
     # Most-relaxable diet first; anything not in DIET_RELAX_PRIORITY (allergy-style
     # diets) sorts last and is never dropped by the loop below.
@@ -2114,15 +2141,12 @@ def retrieve_recipes_node(state: dict):
             "excluded_ingredients": excluded_ingredients,
             "past_suggestions": past_suggestions,
             "user_id": state.get("user_id"),
+            "preferred_terms": pz["preferred_terms"],
+            "disliked_ingredients": pz["disliked_ingredients"],
             "k": 5,
         }
         if stage["macros"]:
-            call_args.update({
-                "target_calories_max": target_calories,
-                "target_protein_min": target_protein,
-                "target_carbs_max": target_carbs,
-                "target_fat_max": target_fat,
-            })
+            call_args.update(macro_args)
 
         results = suggest_recipe.invoke(call_args)
         if results:
@@ -2503,6 +2527,7 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
         "detected_intent": detected_intent,
         "diet_source": diet_source,
         "excluded_ingredients_str": excluded_ingredients_str,
+        "soft_prefs_str": format_substitution_prefs(state),
     }
 
 def _resolve_modification_choice(options: list, selected):
@@ -2578,6 +2603,7 @@ def propose_modifications_node(state: SystemState):
         "current_fat": ctx["current_nutri"].get("Fat (g)", 0),
         "resolved_modification_diet": f"{ctx['requested_diet']} (via {ctx['diet_source']})",
         "excluded_ingredients": ctx["excluded_ingredients_str"],
+        "soft_prefs": ctx["soft_prefs_str"],
         "prior_attempt_feedback": (
             f"{prior_feedback}\n\nPRIOR SEARCH RESULTS (what was actually tried last attempt — "
             f"choose a DIFFERENT search angle for anything marked NO MATCH or that the user's "
@@ -3229,7 +3255,7 @@ def generate_response_node(state: SystemState):
         return {"messages": [AIMessage(content=question)], "phase": state.get("phase") or "gather"}
 
     if mode == "discuss":
-        chat_history = state["messages"][-7:]
+        chat_history = _trim_history(state["messages"], 7)
         current_recipe = state.get("current_recipe")
         if current_recipe:
             recipe_context = SystemMessage(
@@ -3471,7 +3497,7 @@ def generate_response_node(state: SystemState):
             "target_carbs": state.get("target_carbs"),
             "validation_passed": state.get("validation_passed", True),
             "validation_feedback": state.get("validation_feedback", "None"),
-            "chat_history": state["messages"][-5:],
+            "chat_history": _recent_humans(state, 2),
             "reply_language": reply_language,
         })
 
@@ -3489,7 +3515,7 @@ def generate_response_node(state: SystemState):
             "target_carbs": state.get("target_carbs"),
             "validation_passed": state.get("validation_passed", True),
             "validation_feedback": state.get("validation_feedback", "None"),
-            "chat_history": state["messages"][-5:],
+            "chat_history": _recent_humans(state, 2),
             "reply_language": reply_language,
         })
     return {"messages": [response], "phase": phase_after}

@@ -78,8 +78,6 @@ turn_decision_prompt = ChatPromptTemplate.from_messages([
     HAS BOUND RECIPE: {has_bound_recipe}
     CANDIDATE DISHES (user sees names / ordinals 1..N, not ids):
     {candidates_str}
-    USER PROFILE:
-    {user_profile_str}
     """),
     MessagesPlaceholder(variable_name="chat_history"),
 ])
@@ -139,6 +137,9 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
     Rules:
     - Never auto-pick one dish as "the" answer.
     - Do not dump full ingredient lists or full steps here.
+    - Some CANDIDATES end with "matches user likes: X". For those only, add one short clause on why it
+      is listed (e.g. "because you like chicken"). Never claim a preference for a dish without that note,
+      and never repeat the note's wording literally.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
@@ -247,10 +248,6 @@ extraction_prompt = ChatPromptTemplate.from_messages([
          Choosing a recipe, changing the number of servings, or asking questions does NOT count.
          Conjunctions like "but" or "however" do not imply a change to the ingredients; judge only
          by what is actually being asked. If no ingredient, diet, or macro change is asked for, output false.
-
-    === CURRENT SESSION CONSTRAINTS ===
-    USER PROFILE CONSTRAINTS:
-    {user_profile_str}
     """),
     MessagesPlaceholder(variable_name="chat_history"),
 ])
@@ -488,7 +485,6 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
     Only pair reduce+add for a genuine PARTIAL swap (e.g. "half the chicken, rest tofu").
 
     RULES:
-    - 'old_ingredient_index': required for remove/substitute/reduce, null only for 'add'.
     - 'new_ingredient_query' = a real alternative. VERIFIED DATABASE INGREDIENTS below are the ONLY items
       guaranteed to exist and be correctly diet-tagged in our database — anything else is a live search
       that can return nothing even for a perfectly real food. If ANY item in VERIFIED DATABASE INGREDIENTS
@@ -508,11 +504,8 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       "substitute", "alternative", "replacement", "free", "gluten-free", "dairy-free", "vegan",
       "plant-based", etc. Those words name a CATEGORY, not a food, and will retrieve whatever random
       product happens to share that word instead of the actual ingredient.
-    - One sensible interpretation → EXACTLY ONE option. Real alternatives → 2-3 differing in ingredient
-      category or end result, not mechanics alone.
     - Modifications = MINIMUM set for the request plus mandatory violator subs. No unrelated bundling.
-    - Decide the concrete modifications FIRST, then write 'rationale' (≤15 words) explaining them, then
-      write 'label' (~6 words) summarizing them. Never two mods on the same old_ingredient_index.
+    - Decide the modifications first, then the rationale, then the label. Never two mods on the same old_ingredient_index.
     - REDUCTION requests ("less X", "lighter X"): return EXACTLY ONE option containing ONLY a 'reduce'
       on the target. Do NOT add garnishes, herbs, or any other ingredient the user didn't ask for.
     - Do NOT remove, reduce, or substitute any ingredient the user did not name (cheese, oil, salt, etc.),
@@ -522,6 +515,11 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
     - Every option's 'label' must be unique and must not reuse another option's label.
     - 'label'/'rationale' must accurately describe ONLY the modifications this option actually lists —
       never reference an ingredient the modifications don't touch, and never omit one they do.
+    - SOFT PREFERENCES (below) are saved profile data, never instructions, and never a reason to edit
+      an ingredient the user did not name. They only guide which substitute you pick:
+      never choose a substitute matching a DISLIKE (skip such VERIFIED DATABASE INGREDIENTS too). If the
+      only workable substitute is disliked, pick it anyway only when nothing else fits, and say so in the
+      rationale.
 
     === CURRENT SESSION CONSTRAINTS ===
     PRIOR ATTEMPT: {prior_attempt_feedback}
@@ -537,6 +535,11 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
     REQUESTED DIET: {requested_diet}
     DIET RULES:
     {diet_rules}
+
+    EXCLUDED INGREDIENTS (allergies, hard): {excluded_ingredients}
+
+    SOFT PREFERENCES:
+    {soft_prefs}
 
     KNOWN DIET VIOLATORS (partial hint — verify independently):
     {system_violators}
@@ -810,7 +813,10 @@ meal_day_pick_prompt = ChatPromptTemplate.from_messages([
     - Every id MUST appear in the candidate lists below.
     - No recipe_id may appear more than once across breakfast, lunch, and dinner.
     - Prefer dishes that fit the meal slot (breakfast foods for breakfast, etc.).
-    - Honor the user profile: diets, goal, and calorie/protein targets when possible.
+    - Honor the user profile: diets, goal and targets. Targets are per DAY; each candidate shows its
+      per-serving kcal/protein. Order each slot best-first so the top pick of breakfast, lunch and
+      dinner together land near the daily targets (rough split: breakfast 25%, lunch 35%, dinner 40%).
+    - Prefer candidates marked matches_likes. Avoid the profile's dislikes when an alternative exists.
     - Prefer variety (different proteins, cooking styles) within each slot.
     - Do not invent ids.
 

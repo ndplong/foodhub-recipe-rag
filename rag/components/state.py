@@ -1,5 +1,5 @@
-from typing import List, Optional, Literal, Dict, Any
-from pydantic import BaseModel, Field, model_validator
+from typing import List, Optional, Literal, Dict, Any, get_args
+from pydantic import BaseModel, Field, model_validator, field_validator, ConfigDict
 from langgraph.graph.message import MessagesState
 
 MAX_MODIFICATION_RETRIES = 1
@@ -14,6 +14,70 @@ STRICT_DIETS = Literal[
     "Alcoholic",
     "Non-Alcoholic",
 ]
+
+PrimaryGoal = Literal[
+    "lose_weight", "gain_weight", "build_muscle",
+    "balanced", "improve_health", "maintain_weight",
+]
+GenderLiteral = Literal["male", "female", "other"]
+CookingSkill = Literal["beginner", "intermediate", "advanced"]
+
+
+class UserProfile(BaseModel):
+    """Standing, cross-session profile. Sent in by FastAPI each request.
+    Name/email are intentionally NOT part of it (PII stays out of LLM prompts)."""
+    model_config = ConfigDict(extra="ignore")
+
+    # body / context
+    age: Optional[int] = Field(default=None, ge=1, le=120)
+    gender: Optional[GenderLiteral] = None
+    weight_kg: Optional[float] = Field(default=None, gt=0)
+    height_cm: Optional[float] = Field(default=None, gt=0)
+    cooking_skill: Optional[CookingSkill] = None
+
+    # goals — targets are PER DAY (matches the UI)
+    primary_goal: Optional[PrimaryGoal] = None
+    target_calories: Optional[int] = Field(default=None, ge=0)
+    target_protein: Optional[int] = Field(default=None, ge=0)
+    target_carbs: Optional[int] = Field(default=None, ge=0)
+    target_fat: Optional[int] = Field(default=None, ge=0)
+    meals_per_day: int = Field(default=3, ge=1, le=6)
+
+    # HARD constraints (never violated)
+    dietary_restrictions: List[str] = Field(default_factory=list)
+    excluded_ingredients: List[str] = Field(default_factory=list)  # allergies / never include
+
+    # SOFT preferences (ranking only)
+    favorite_foods: List[str] = Field(default_factory=list)        # "spicy", "soup", "chicken"
+    disliked_ingredients: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_diet_keys(cls, v):
+        # old callers sent "diets" / "diet"
+        if isinstance(v, dict) and not v.get("dietary_restrictions"):
+            legacy = v.get("diets") or ([v["diet"]] if v.get("diet") not in (None, "None", "") else [])
+            if legacy:
+                v = {**v, "dietary_restrictions": legacy}
+        return v
+
+    @field_validator("dietary_restrictions", mode="before")
+    @classmethod
+    def _keep_known_diets(cls, v):
+        if isinstance(v, str):
+            v = [v]
+        allowed = set(get_args(STRICT_DIETS))
+        return list(dict.fromkeys(d for d in (v or []) if d in allowed))
+
+    @field_validator(
+        "excluded_ingredients", "favorite_foods", "disliked_ingredients",
+        mode="before",
+    )
+    @classmethod
+    def _clean_str_lists(cls, v):
+        if isinstance(v, str):
+            v = [v]
+        return list(dict.fromkeys(str(x).strip().lower() for x in (v or []) if str(x).strip()))
 
 DIET_RELAX_PRIORITY = [
     "Non-Alcoholic",
@@ -54,6 +118,7 @@ class SystemState(MessagesState):
     user_language: Optional[str]
     user_id: Optional[int]
     user_profile: Dict[str, Any]
+    profile_updates: Optional[Dict[str, Any]]
     phase: Optional[PhaseLiteral]
     mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail
     search_query: str
