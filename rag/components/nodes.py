@@ -2506,23 +2506,38 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
     }
 
 def _resolve_modification_choice(options: list, selected):
-    """Resolve a chat selection against pending_modification_options by index or fuzzy label match."""
+    """Resolve a chat selection against pending_modification_options.
+    Order: 1-based index -> exact label -> substring (best match if several) -> fuzzy."""
     if not options or selected is None:
         return None
     raw = str(selected).strip()
     if not raw:
         return None
+
     if raw.isdigit():
         idx = int(raw)
-        if 1 <= idx <= len(options):
-            return options[idx - 1]
-        return None
+        return options[idx - 1] if 1 <= idx <= len(options) else None
+
     needle = raw.lower()
+
+    # 1. An exact label match always wins.
+    for opt in options:
+        if needle == (opt.get("label") or "").lower():
+            return opt
+
+    # 2. Substring matches. If several labels overlap, take the closest one.
+    contains = []
+    for opt in options:
+        label_l = (opt.get("label") or "").lower()
+        if label_l and (needle in label_l or label_l in needle):
+            contains.append((SequenceMatcher(None, needle, label_l).ratio(), opt))
+    if contains:
+        return max(contains, key=lambda pair: pair[0])[1]
+
+    # 3. Fuzzy fallback.
     best, best_score = None, 0.0
     for opt in options:
         label_l = (opt.get("label") or "").lower()
-        if needle == label_l or needle in label_l or label_l in needle:
-            return opt
         score = SequenceMatcher(None, needle, label_l).ratio()
         if score > best_score:
             best_score, best = score, opt
