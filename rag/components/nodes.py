@@ -371,6 +371,24 @@ def _load_substitutes() -> dict:
 
 KNOWN_SUBSTITUTES = _load_substitutes()
 
+def _known_ingredients_hint(requested_diets: Optional[List[str]]) -> str:
+    """Diet-compliant list when a diet is active; otherwise a small diet-agnostic
+    'Common' list. Never both — avoids a diet-incompatible Common entry (e.g.
+    cheddar cheese) leaking into a Dairy Free modification option."""
+    if requested_diets:
+        names = []
+        for d in requested_diets:
+            names.extend(KNOWN_SUBSTITUTES.get(d, []))
+    else:
+        common = KNOWN_SUBSTITUTES.get("Common", {})
+        names = [n for bucket in common.values() for n in bucket]
+
+    seen = set()
+    deduped = [n for n in names if not (n in seen or seen.add(n))]
+    if not deduped:
+        return "(none listed — propose your own)"
+    return "\n".join(f"- {n}" for n in deduped)
+
 def _known_substitute_candidates(requested_diets: Optional[List[str]]) -> list[str]:
     """Same source data as _known_ingredients_hint, but returned as a flat,
     deduped list for embedding/ranking instead of a formatted display string."""
