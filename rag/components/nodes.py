@@ -2678,14 +2678,23 @@ def propose_modifications_node(state: SystemState):
         {"label": s.label, "rationale": s.rationale, "issue": f"Duplicate of '{keep}'"}
         for s, keep in duplicate_strats
     ]
-    batch_inputs = []
+    def _has_no_match(strat) -> bool:
+        return "NO MATCH FOUND" in availability_by_label.get(strat.label, "")
 
+    check_by_label = {}
+    to_check, batch_inputs = [], []
     for strat in strategies_result.options:
+        if _has_no_match(strat):  # coherence rule 1, decided in code (no LLM needed)
+            check_by_label[strat.label] = ModificationCoherenceCheck(
+                is_coherent=False, issue="A required ingredient has no match in the database."
+            )
+            continue
+
         mods_str = "\n".join([
             f"- {m.action} idx={m.old_ingredient_index} target={m.ingredient_name or m.new_ingredient_query} (~{m.estimated_grams}g)"
             for m in strat.modifications
         ]) or "(no concrete changes listed)"
-
+        to_check.append(strat)
         batch_inputs.append({
             **common_vars,
             "strategy_label": strat.label,
@@ -2694,14 +2703,19 @@ def propose_modifications_node(state: SystemState):
             "ingredient_availability_str": availability_by_label.get(strat.label, "(none)"),
         })
 
-    try:
-        coherence_chain = modification_coherence_prompt | intent_llm_base.with_structured_output(
-            ModificationCoherenceCheck, method="json_schema", strict=True
-        )
-        coherence_results = coherence_chain.batch(batch_inputs)
-    except Exception as e:
-        print(f"--- COHERENCE BATCH ERROR (fail-open): {e} ---")
-        coherence_results = [ModificationCoherenceCheck(is_coherent=True, issue=None)] * len(strategies_result.options)
+    if batch_inputs:  # only options that passed availability get the semantic check
+        try:
+            coherence_chain = modification_coherence_prompt | intent_llm_base.with_structured_output(
+                ModificationCoherenceCheck, method="json_schema", strict=True
+            )
+            for strat, res in zip(to_check, coherence_chain.batch(batch_inputs)):
+                check_by_label[strat.label] = res
+        except Exception as e:
+            print(f"--- COHERENCE BATCH ERROR (fail-open): {e} ---")
+            for strat in to_check:
+                check_by_label[strat.label] = ModificationCoherenceCheck(is_coherent=True, issue=None)
+
+    coherence_results = [check_by_label[s.label] for s in strategies_result.options]
 
     for i, (strat, check) in enumerate(zip(strategies_result.options, coherence_results), start=1):
         if check.is_coherent:
@@ -2770,16 +2784,12 @@ def propose_modifications_node(state: SystemState):
 def modification_options_reply_node(state: SystemState):
     print("--- NODE: MODIFICATION OPTIONS REPLY ---")
     options = state.get("pending_modification_options") or []
-    reply_language = reply_language_from_state(state)
-
-    lines = [f"{i}. {o['label']} — {o['rationale']}" for i, o in enumerate(options, start=1)]
-    options_str = "\n".join(lines)
-
-    response = (modification_options_reply_prompt | small_llm).invoke({
-        "options_str": options_str,
-        "reply_language": reply_language,
-    })
-    return {"messages": [response], "phase": "await_modification_selection"}
+    lines = "\n".join(f"{i}. {o['label']} — {o['rationale']}" for i, o in enumerate(options, start=1))
+    if is_vietnamese(reply_language_from_state(state)):
+        text = f"Mình có vài hướng chỉnh sửa cho bạn:\n\n{lines}\n\nBạn muốn chọn cách nào?"
+    else:
+        text = f"Here are a few ways to make that change:\n\n{lines}\n\nWhich one would you like?"
+    return {"messages": [AIMessage(content=text)], "phase": "await_modification_selection"}
 
 
 def apply_modification_node(state: SystemState):
@@ -3374,6 +3384,42 @@ def generate_response_node(state: SystemState):
             )
             return {"messages": [AIMessage(content=servings_text)], "phase": phase_after}
 
+        only_reductions = bool(
+            applied_mods
+            and all(str(m).startswith("- Reduced:") for m in applied_mods)
+            and not state.get("removed_raw_phrases")
+            and not state.get("substitution_map")
+            and not any(i.get("is_new_ingredient") for i in current_ingredients)
+        )
+        if only_reductions:
+            servings = current_recipe.get("estimated_servings", 1)
+            changes = []
+            for ing in current_ingredients:
+                if ing.get("manually_reduced"):
+                    before = ing.get("base_display_string") or ing.get("display_string") or ing.get("name")
+                    after = ing.get("scaled_display_string") or ing.get("display_string") or ing.get("name")
+                    changes.append(f"- {before} → {after}")
+            changes_str = "\n".join(changes)
+            if is_vietnamese(reply_language):
+                ack = f"Mình đã giảm lượng nguyên liệu theo yêu cầu của bạn:\n{changes_str}"
+                nutri_header = "**🔥 Dinh dưỡng (Mỗi khẩu phần):**"
+                ing_header = f"**🥗 Nguyên liệu (Khẩu phần: {servings}):**"
+                steps_header = "**👨‍🍳 Cách làm:**"
+                suffix = "(Đã chỉnh sửa)"
+            else:
+                ack = f"I reduced the amounts as you asked:\n{changes_str}"
+                nutri_header = "**🔥 Nutrition (Per Serving):**"
+                ing_header = f"**🥗 Ingredients (Servings: {servings}):**"
+                steps_header = "**👨‍🍳 Cooking Steps:**"
+                suffix = "(Modified)"
+            reduced_text = (
+                f"**🍽️ {recipe_name} {suffix}**\n\n{ack}\n\n"
+                f"{nutri_header}\n{full_nutrition_context}\n\n"
+                f"{ing_header}\n{final_user_ingredients}\n\n"
+                f"{steps_header}\n{instruction_str}"
+            )
+            return {"messages": [AIMessage(content=reduced_text)], "phase": phase_after}
+
         raw_phrases_list = state.get("removed_raw_phrases", [])
         removed_names_str = ", ".join(raw_phrases_list) if raw_phrases_list else "None"
         substitution_map_str = "\n".join([
@@ -3406,12 +3452,12 @@ def generate_response_node(state: SystemState):
             "reply_language": reply_language,
         })
 
-        if len(steps_response.ingredients or []) != len(current_ingredients):
-            print(
-                f"--- STEPS: ingredient count mismatch (LLM={len(steps_response.ingredients or [])}, "
-                f"actual={len(current_ingredients)}) — discarding LLM ingredient list ---"
-            )
-            steps_response.ingredients = []
+        # if len(steps_response.ingredients or []) != len(current_ingredients):
+        #     print(
+        #         f"--- STEPS: ingredient count mismatch (LLM={len(steps_response.ingredients or [])}, "
+        #         f"actual={len(current_ingredients)}) — discarding LLM ingredient list ---"
+        #     )
+        #     steps_response.ingredients = []
 
         # 1. Deterministic pass — cheap, catches direct named mentions
         current_names = [ing.get("name", "") for ing in current_ingredients]

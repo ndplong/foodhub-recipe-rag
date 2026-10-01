@@ -429,9 +429,9 @@ class RecipeSteps(BaseModel):
     recipe_title: str = Field(
         description="Recipe name translated into the reply language."
     )
-    ingredients: List[str] = Field(
-        description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
-    )
+    # ingredients: List[str] = Field(
+    #     description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
+    # )
     new_ingredient_usage: List[str] = Field(
         description=(
             "Plan BEFORE writing steps. One entry per item under NEW INGREDIENTS, formatted "

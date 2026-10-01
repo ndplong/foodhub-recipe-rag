@@ -581,7 +581,6 @@ modification_coherence_prompt = ChatPromptTemplate.from_messages([
     it makes culinary sense, respects the diet rules, and doesn't blow past macro targets.
 
     Mark is_coherent=false ONLY for these concrete problems:
-    - INGREDIENT AVAILABILITY below shows "NO MATCH FOUND" for any ingredient this option requires.
     - The option still contains, or reintroduces, anything on EXCLUDED INGREDIENTS below (user allergies).
     - The change violates REQUESTED DIET, or is physically/culinarily impossible.
     - REDUNDANCY: two modifications in this option's own Changes list target the SAME
@@ -612,7 +611,7 @@ modification_coherence_prompt = ChatPromptTemplate.from_messages([
     SYSTEM-DETECTED DIET VIOLATORS:
     {system_violators}
 
-    INGREDIENT AVAILABILITY (live database search for this option's new ingredients):
+    INGREDIENTS FOUND IN THE DATABASE FOR THIS OPTION (already verified to exist):
     {ingredient_availability_str}
 
     APPROACH TO REVIEW:
@@ -688,7 +687,7 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are rewriting a recipe after its ingredients have been modified.
 
-    Translate acknowledgment, recipe_title, ingredients, and steps ALL into the reply language.
+    Translate acknowledgment, recipe_title, and steps ALL into the reply language.
     Translate ingredient names and cooking steps; keep quantities/units accurate.
     Friendly tone with a light emoji is fine. Do NOT use "PART 1" / "PART 2" labels.
 
@@ -705,9 +704,7 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
          than the ingredient list units. NEVER copy a gram/oz/ml figure from that log into your output.
        - If you substituted, name both the old and new ingredients (translated).
     2. 'recipe_title' string: The recipe name translated into the reply language.
-    3. 'ingredients' array: One string per CURRENT INGREDIENTS line, translated into the reply language.
-       - Same count and amounts as CURRENT INGREDIENTS. Do not add/remove items.
-    4. 'steps' array: Cooking instructions in the reply language.
+    3. 'steps' array: Cooking instructions in the reply language.
        - Start from ORIGINAL COOKING STEPS: keep its technique, order, and level of detail, but
          rewrite or insert steps so they match CURRENT INGREDIENTS. Never produce a sentence that
          trails off or leaves a fragment where something was cut out.
@@ -756,7 +753,7 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
     NEW INGREDIENTS (must all appear in the steps):
     {new_ingredients_str}
 
-    CURRENT INGREDIENTS (Your absolute source of truth — copy these lines into the 'ingredients' output, translated):
+    CURRENT INGREDIENTS (Your absolute source of truth):
     {updated_db_ingredients}
     """),
 ])
