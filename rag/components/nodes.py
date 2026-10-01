@@ -922,7 +922,8 @@ def _patch_stale_steps(
     # 1. Direct substitutions
     for entry in (substitution_map or {}).values():
         old_name = (entry.get("old") or "").strip()
-        new_name = (entry.get("new") or "").strip()
+        new_name = re.sub(r"\s*\(\s*\d+(?:\.\d+)?\s*g\s*\)\s*$", "", new_name)   # drop "(105g)" fallback
+        new_name = strip_quantity(new_name).lower()                              # drop leading "1 " / "2 cups "
         if not old_name or not new_name:
             continue
         old_lemmas = _key_lemmas(old_name)
@@ -2531,6 +2532,19 @@ def _resolve_modification_choice(options: list, selected):
             best_score, best = score, opt
     return best if best_score >= 0.5 else None
 
+def _resolved_substitute_names(strat, cache, selection_cache) -> list:
+    names = []
+    for m in strat.modifications:
+        if m.action != "substitute" or not m.new_ingredient_query:
+            continue
+        key = m.new_ingredient_query.lower()
+        res = cache.get(key) or []
+        sel = selection_cache.get(key)
+        if res and sel is not None and 0 <= sel < len(res):
+            r = res[sel]
+            names.append((r["metadata"].get("NaturalName") or r["name"]).strip().lower())
+    return names
+
 def propose_modifications_node(state: SystemState):
     print("--- NODE: PROPOSING MODIFICATION STRATEGIES ---")
 
@@ -2650,6 +2664,13 @@ def propose_modifications_node(state: SystemState):
         if _has_no_match(strat):  # coherence rule 1, decided in code (no LLM needed)
             check_by_label[strat.label] = ModificationCoherenceCheck(
                 is_coherent=False, issue="A required ingredient has no match in the database."
+            )
+            continue
+
+        names = _resolved_substitute_names(strat, ingredient_search_cache, selection_cache)
+        if len(names) != len(set(names)):
+            check_by_label[strat.label] = ModificationCoherenceCheck(
+                is_coherent=False, issue="Two substitutions resolve to the same replacement ingredient."
             )
             continue
 
@@ -3424,7 +3445,10 @@ def generate_response_node(state: SystemState):
             "new_ingredients_str": new_ingredients_str,
             "removed_names_str": removed_names_str,
             "applied_modifications_str": applied_mods_str,
-            "strategy_rationale": state.get("modification_plan", "N/A"),
+            "strategy_rationale": (
+                f"Meet the user's request ({(state.get('resolved_modification_diet') or '').split(' (via')[0] or 'requested change'}) "
+                "using only the changes listed in APPLIED MODIFICATIONS."
+            ),
             "substitution_map": substitution_map_str,
             "instruction_str": instruction_str,
             "reply_language": reply_language,

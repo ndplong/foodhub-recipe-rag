@@ -577,52 +577,48 @@ missed_violator_reminder_prompt = ChatPromptTemplate.from_messages([
 
 modification_coherence_prompt = ChatPromptTemplate.from_messages([
     ("system", """
-    You are a culinary QA reviewer. Judge whether ONE proposed modification approach is coherent —
-    it makes culinary sense, respects the diet rules, and doesn't blow past macro targets.
+    You are a culinary QA reviewer. Decide whether ONE proposed modification gives a recipe a home cook
+    would actually want to make: the changes are correct, sensible and usable.
 
-    Mark is_coherent=false ONLY for these concrete problems:
-    - The option still contains, or reintroduces, anything on EXCLUDED INGREDIENTS below (user allergies).
-    - The change violates REQUESTED DIET, or is physically/culinarily impossible.
-    - REDUNDANCY: two modifications in this option's own Changes list target the SAME
-      old_ingredient_index, or pursue the same single goal by different mechanisms (e.g. both
-      'add' and 'substitute' aimed at the same effect). This does NOT apply when different
-      old_ingredient_index values are touched, including every index listed in
-      SYSTEM-DETECTED DIET VIOLATORS below — each is a confirmed, separate required fix and
-      must never be marked redundant or unnecessary.
-    - Do NOT reject for: normal taste/texture side effects of the requested change, or common
-      everyday swaps (protein-for-protein, removing an ingredient because the user asked to).
+    Mark is_coherent=false if ANY of these is true:
+    1. ROLE MISMATCH: a replacement does not do the job of the ingredient it replaces (a flour for a
+       flour, a fat for a fat, a milk for a milk). Judge by the ingredient shown as "found", not by the
+       search wording.
+    2. UNUSABLE RESULT: in RESULTING INGREDIENTS the dish's main ingredient is gone with nothing doing
+       its job, or the same ingredient appears on two lines.
+    3. WRONG TARGET: a change touches an ingredient that is not a SYSTEM-DETECTED VIOLATOR, not an
+       EXCLUDED INGREDIENT, and not something the user asked about (see LIKELY TARGETS).
+    4. DIET/ALLERGY: the result still contains an EXCLUDED INGREDIENT or breaks the requested diet.
+       Anything shown as "found" already passed a hard diet filter, so never reject it on its name.
+    5. The rationale describes a change that the Changes list does not make.
 
-    TRUST THE DATABASE FILTER: anything shown as "found" in INGREDIENT AVAILABILITY already passed
-    a hard diet filter and is guaranteed compliant, regardless of how its name reads (e.g. "Sour
-    cream, imitation, cultured" is dairy-free). Never reject on name alone.
-
-    When in doubt, mark is_coherent=true. This is a narrow safety filter, not a taste critique.
-    Your `issue` text must describe only what this option actually proposes.
+    Otherwise mark true. Normal taste or texture shifts from a sensible swap are fine.
+    Put one short sentence in `issue` naming the specific change that is wrong.
 
     === CURRENT SESSION CONSTRAINTS ===
     RECIPE: {recipe_name}
-    CURRENT INGREDIENTS:
+    ORIGINAL INGREDIENTS:
     {ingredient_list_str}
 
     REQUESTED DIET: {requested_diet}
     DIET RULES:
     {diet_rules}
-
     EXCLUDED INGREDIENTS (allergies, hard): {excluded_ingredients}
-
-    SYSTEM-DETECTED DIET VIOLATORS (these are the ORIGINAL ingredients that must be replaced or
-    removed. They are NOT a list of forbidden replacements: judge each replacement by the ingredient
-    shown as "found" below, not by the wording of the search query in Changes):
+    SYSTEM-DETECTED VIOLATORS (original ingredients that must be removed or replaced):
     {system_violators}
+    LIKELY TARGETS (what the user asked about):
+    {likely_targets_str}
 
-    INGREDIENTS FOUND IN THE DATABASE FOR THIS OPTION (already verified to exist):
+    FOUND IN THE DATABASE FOR THIS OPTION:
     {ingredient_availability_str}
 
-    APPROACH TO REVIEW:
+    OPTION TO REVIEW
     Label: {strategy_label}
     Rationale: {strategy_rationale}
     Changes:
     {strategy_modifications_str}
+    RESULTING INGREDIENTS (after applying this option):
+    {resulting_ingredients_str}
     """),
 ])
 
