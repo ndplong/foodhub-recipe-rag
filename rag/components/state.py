@@ -360,11 +360,11 @@ class ModificationStrategyOptions(BaseModel):
     )
 
 class ModificationCoherenceCheck(BaseModel):
-    is_coherent: bool = Field(
-        description="True if this approach is culinarily sensible and does not conflict with the diet or macro targets."
-    )
     issue: Optional[str] = Field(
         default=None, description="If not coherent, a short explanation of the problem. Null if coherent."
+    )
+    is_coherent: bool = Field(
+        description="True if this approach is culinarily sensible and does not conflict with the diet or macro targets."
     )
 
 class MissedViolatorFix(BaseModel):

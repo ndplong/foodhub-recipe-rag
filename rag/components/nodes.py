@@ -546,6 +546,16 @@ def _same_recipe(a: dict | None, b: dict | None) -> bool:
     bn = (b.get("RecipeName") or b.get("title") or "").strip().lower()
     return bool(an) and an == bn
 
+_QTY_PREFIX_RE = re.compile(
+    r'^\s*([\d\s/.\-]+(?:\([^)]*\)\s*)?'
+    r'(?:cups?|c\.?|tbsp\.?|tsp\.?|tablespoons?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|grams?|g|cans?|packages?|pkg\.?)\s+)',
+    re.IGNORECASE,
+)
+
+def _original_quantity_prefix(display: str) -> str:
+    m = _QTY_PREFIX_RE.match(display or "")
+    return m.group(1) if m else ""
+
 def strip_quantity(display_str: str) -> str:
     """Strips leading numbers, fractions, common culinary units, and any leading
     parenthetical size descriptor (e.g. '(16 ounce)') from the original string."""
@@ -562,7 +572,7 @@ def _shorten_for_prompt(name: str) -> str:
             return ", ".join(part.strip() for part in parts[:2])
         return name.strip()
 
-def find_likely_target_indices(user_request: str, current_ingredients: list, threshold: float = 0.5) -> list[int]:
+def find_likely_target_indices(user_request: str, current_ingredients: list, threshold: float = 0.62, exact_only: bool = False) -> list[int]:
     """Semantic match using spaCy noun-chunk extraction + BGE-M3 embeddings (batched)."""
     if not user_request or not current_ingredients:
         return []
@@ -613,6 +623,9 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
             if chunk_tokens.issubset(set(re.findall(r"[a-z0-9]+", name.lower()))):
                 matched.add(idx)
 
+    if exact_only:
+        return sorted(matched)
+
     # 3. Single batched encode call: every chunk + all ingredient names together
     batch_texts = chunks + names
     encoded = embedding_model.encode(batch_texts, return_dense=True, return_sparse=False, return_colbert_vecs=False)
@@ -634,6 +647,8 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
         for i, sim in enumerate(similarities):
             if sim >= threshold:
                 matched.add(idx_map[i])
+
+    print(f"--- LIKELY TARGETS: {[names[idx_map.index(i)] for i in sorted(matched)]} for '{user_request[:60]}' ---")
 
     return sorted(matched)
 
@@ -955,34 +970,18 @@ def _patch_stale_steps(
     surface form that appears in the step."""
     patched = list(steps)
 
-    # 1. Direct substitutions
+        # 1. Direct substitutions — swap the exact old phrase only (no lemma guessing)
     for entry in (substitution_map or {}).values():
-        old_name = (entry.get("old") or "").strip()
-        new_name = re.sub(r"\s*\(\s*\d+(?:\.\d+)?\s*g\s*\)\s*$", "", new_name)   # drop "(105g)" fallback
-        new_name = strip_quantity(new_name).lower()                              # drop leading "1 " / "2 cups "
-        if not old_name or not new_name:
+        old_core = strip_quantity((entry.get("old") or "").split(",")[0]).lower().strip()
+        new_raw = re.sub(r"\s*\(\s*\d+(?:\.\d+)?\s*g\s*\)\s*$", "", (entry.get("new") or "").strip())
+        new_core = strip_quantity(new_raw).lower().strip()
+        if not old_core or not new_core or old_core == new_core:
             continue
-        old_lemmas = _key_lemmas(old_name)
-        if not old_lemmas:
+        tokens = [re.escape(t) for t in re.split(r"[\s-]+", old_core) if t]
+        if not tokens:
             continue
-        new_patched = []
-        for step in patched:
-            doc = nlp(step, disable=["parser", "ner"])
-            hit_idxs = sorted(i for i, tok in enumerate(doc) if tok.is_alpha and tok.lemma_ in old_lemmas)
-            if not hit_idxs:
-                new_patched.append(step)
-                continue
-
-            first = hit_idxs[0]
-            start_char = doc[first].idx
-            end_tok = doc[first]
-            for i in hit_idxs:
-                if i <= first + 3:  # small gap tolerance for "sausage, mild,"-style runs
-                    end_tok = doc[i]
-            end_char = end_tok.idx + len(end_tok.text)
-            replaced = step[:start_char] + new_name + step[end_char:]
-            new_patched.append(replaced)
-        patched = new_patched
+        pat = re.compile(r"\b" + r"[\s-]+".join(tokens) + r"\b", re.IGNORECASE)
+        patched = [s if new_core in s.lower() else pat.sub(new_core, s) for s in patched]
 
     # 2. Plain removals — strip the clause around whatever surface form matched
     for phrase in removed_raw_phrases or []:
@@ -1385,6 +1384,7 @@ def _search_all_option_ingredients(
     """
     safety_net_keys = safety_net_keys or set()
     rejected_by_query = rejected_by_query or {}
+    replaces_by_key = {}
     seen_queries = {}
     for strat in strategies_result.options:
         for mod in strat.modifications:
@@ -1393,6 +1393,9 @@ def _search_all_option_ingredients(
             key = mod.new_ingredient_query.lower()
             if key in seen_queries:
                 continue
+            if (mod.action == "substitute" and mod.old_ingredient_index is not None
+                    and 0 <= mod.old_ingredient_index < len(current_ingredients)):
+                replaces_by_key[key] = _ing_display(current_ingredients[mod.old_ingredient_index])
             exclude_ids = list(rejected_by_query.get(key, []))
             if mod.action == "substitute" and mod.old_ingredient_index is not None:
                 if 0 <= mod.old_ingredient_index < len(current_ingredients):
@@ -1418,7 +1421,9 @@ def _search_all_option_ingredients(
         pending = [(key, res) for key, res in cache.items() if res]
         if pending:
             batched_queries_str = "\n\n".join([
-                f"QUERY {i}: \"{key}\"\nOptions:\n" + "\n".join(
+                f"QUERY {i}: \"{key}\"\n"
+                + (f"REPLACES (original recipe ingredient): {replaces_by_key[key]}\n" if key in replaces_by_key else "")
+                + "Options:\n" + "\n".join(
                     f"[{idx}] {r['metadata'].get('NaturalName', r['name'])}" for idx, r in enumerate(res)
                 )
                 for i, (key, res) in enumerate(pending)
@@ -1445,6 +1450,44 @@ def _search_all_option_ingredients(
                 print(f"--- PROPOSE-TIME SELECTION ERROR (fail-open): {e} ---")
                 for key, res in pending:
                     selection_cache[key] = None
+
+    for key in seen_queries:
+        res = cache.get(key) or []
+        sel = selection_cache.get(key)
+        picked = res[sel]["name"] if (res and sel is not None and 0 <= sel < len(res)) else None
+        print(f"--- QUERY RESOLUTION: '{key}' hits={len(res)} picked={picked} top3={[r['name'] for r in res[:3]]} ---")
+
+    total_g = sum(float(i.get("weight_grams") or 0) for i in current_ingredients) or 1.0
+    changed = False
+    for strat in strategies_result.options:
+        kept = []
+        for mod in strat.modifications:
+            if mod.action not in ("add", "substitute") or not mod.new_ingredient_query:
+                kept.append(mod)
+                continue
+            key = mod.new_ingredient_query.lower()
+            res = cache.get(key) or []
+            sel = selection_cache.get(key)
+            if res and sel is not None and 0 <= sel < len(res):
+                kept.append(mod)
+                continue
+            if mod.action == "add":
+                changed = True          # drop an unresolved add
+                continue
+            idx = mod.old_ingredient_index
+            share = 0.0
+            if idx is not None and 0 <= idx < len(current_ingredients):
+                share = float(current_ingredients[idx].get("weight_grams") or 0) / total_g
+            if share <= 0.20:           # small ingredient: removing it is an acceptable fallback
+                mod.action = "remove"
+                mod.new_ingredient_query = None
+                mod.new_ingredient_display = None
+                changed = True
+            kept.append(mod)            # big ingredient: leave it, option still fails below
+        strat.modifications = kept
+    if changed:
+        strategies_result.options = [s for s in strategies_result.options if s.modifications]
+        _relabel_strategies(strategies_result.options, current_ingredients)
 
     availability_by_label = {}
     for strat in strategies_result.options:
@@ -2468,7 +2511,9 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
         ", ".join(excluded_ingredients) if excluded_ingredients else "None stated."
     )
 
-    likely_target_indices = find_likely_target_indices(latest_user_request, current_ingredients)
+    likely_target_indices = find_likely_target_indices(
+        latest_user_request, current_ingredients, exact_only=bool(requested_diets)
+    )
     if likely_target_indices:
         likely_targets_str = "\n".join([
             f"[{idx}] {current_ingredients[idx].get('display_string') or _shorten_for_prompt(current_ingredients[idx].get('name') or current_ingredients[idx].get('natural_name') or '')}"
@@ -2674,6 +2719,18 @@ def propose_modifications_node(state: SystemState):
     if not current_ingredients:
         return {"messages": [AIMessage(content="No recipe loaded to modify!")]}
 
+    if (
+        retry_count > 0
+        and ctx.get("requested_diets")
+        and not ctx.get("violator_indices")
+        and not (state.get("excluded_ingredients") or [])
+        and not macro_set
+    ):
+        print("--- PROPOSE: retry with no remaining violators — nothing left to change ---")
+        return _single_option_result(
+            ctx, retry_count, "No further changes needed",
+            "Everything left in the recipe already fits the requested diet.", [])
+
     prior_feedback = state.get("validation_feedback") if retry_count > 0 else None
 
     common_vars = {
@@ -2726,7 +2783,7 @@ def propose_modifications_node(state: SystemState):
     _dedup_same_index_mods(strategies_result.options)
 
     allowed_indices = set(
-        find_likely_target_indices(ctx["latest_user_request"], current_ingredients)
+        find_likely_target_indices(ctx["latest_user_request"], current_ingredients, exact_only=bool(ctx.get("requested_diets")))
     )
     allowed_indices |= set(ctx.get("violator_indices") or [])
     for i, ing in enumerate(current_ingredients):          # allergy/exclusion matches
@@ -3222,15 +3279,22 @@ def apply_modification_node(state: SystemState):
                 r["metadata"].get("NaturalName", r["name"]) for i, r in enumerate(valid_results) if i != sel_idx
             ][:2]
             alt_str = f" (other options I found: {', '.join(alt_names)})" if alt_names else ""
-
+            forced_display = None
             if mod.action == "substitute":
                 if mod.old_ingredient_index is not None and 0 <= mod.old_ingredient_index < len(current_ingredients):
                     old_ing = current_ingredients[mod.old_ingredient_index]
                     old_name = old_ing.get("display_string") or old_ing.get("natural_name") or old_ing.get("name")
                     new_name = new_item["metadata"].get("NaturalName", new_item["name"])
-                    new_display = format_culinary_amount(
-                        new_name, float(mod.estimated_grams) * recipe_servings, new_item["metadata"]
+                    if new_name.lower() in old_name.lower():     # e.g. tamari entry whose short name is "soy sauce"
+                        new_name = new_item["name"]
+                    keep_prefix = _original_quantity_prefix(
+                        old_ing.get("scaled_display_string") or old_ing.get("display_string")
                     )
+                    new_display = (
+                        f"{keep_prefix}{new_name.lower()}" if keep_prefix
+                        else format_culinary_amount(new_name, float(mod.estimated_grams) * recipe_servings, new_item["metadata"])
+                    )
+                    forced_display = new_display if keep_prefix else None
                     applied_mods.append(f"- Substituted: {old_name} with {new_display}{alt_str}")
                     substitution_map.setdefault(str(mod.old_ingredient_index), {"old": old_name})["new"] = new_display
                 else:
@@ -3259,6 +3323,7 @@ def apply_modification_node(state: SystemState):
                     "natural_name": new_item["metadata"].get("NaturalName", new_item["name"]),
                     "is_modified": True,
                     "is_new_ingredient": True,
+                    "forced_display": forced_display,
                     "weight_grams": mod.estimated_grams,
                     "nutrition": new_nutrition,
                     "base_metadata": new_item["metadata"],
@@ -3322,6 +3387,11 @@ def apply_modification_node(state: SystemState):
             )
             substitution_map.pop(str(old_idx), None)
             removed_raw_phrases.append(old_name)
+            if old_idx in set(ctx.get("violator_indices") or []):
+                lost_mod = mods_by_index.get(old_idx)
+                lost_query = lost_mod.new_ingredient_query if lost_mod else None
+                while lost_query in failed_searches:
+                    failed_searches.remove(lost_query)
     updated_ingredients = [ing for ing in updated_ingredients if ing is not None]
 
     grand_totals = {}
@@ -3466,7 +3536,7 @@ def generate_response_node(state: SystemState):
                 name = ing.get('natural_name', ing.get('name'))
                 meta = ing.get('base_metadata', {})
                 recipe_servings = current_recipe.get("estimated_servings", 1) or 1
-                formatted_string = format_culinary_amount(name, ing['weight_grams'] * recipe_servings, meta)
+                formatted_string = ing.get("forced_display") or format_culinary_amount(name, ing['weight_grams'] * recipe_servings, meta)
                 updated_db_ingredients_list.append(f"- {formatted_string}")
             elif ing.get("scaled_display_string") or ing.get("manually_reduced"):
                 final_display = ing.get("scaled_display_string") or ing.get(
@@ -3583,6 +3653,9 @@ def generate_response_node(state: SystemState):
 
         # 1. Deterministic pass — cheap, catches direct named mentions
         current_names = [ing.get("name", "") for ing in current_ingredients]
+        steps_response.steps = _patch_stale_steps(
+            steps_response.steps, [], state.get("substitution_map", {})
+        )
         stale_issues = _find_stale_references(
             steps_response.steps, raw_phrases_list, current_names
         )

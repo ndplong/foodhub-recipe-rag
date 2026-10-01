@@ -507,6 +507,9 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       "substitute", "alternative", "replacement", "free", "gluten-free", "dairy-free", "vegan",
       "plant-based", etc. Those words name a CATEGORY, not a food, and will retrieve whatever random
       product happens to share that word instead of the actual ingredient.
+    - A VERIFIED DATABASE INGREDIENT is only usable if it truly fills the SAME ROLE as what it replaces.
+      Never use egg substitute for marshmallows or meat. Optional sweet add-ins and garnishes: use
+      "remove". Meat under Pescetarian: use a fish or seafood.
     - Modifications = MINIMUM set for the request plus mandatory violator subs. No unrelated bundling.
     - Decide the modifications first, then the rationale, then the label. Never two mods on the same old_ingredient_index.
     - REDUCTION requests ("less X", "lighter X"): return EXACTLY ONE option containing ONLY a 'reduce'
@@ -670,6 +673,9 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
       the recipe calls for the query ingredient? A reasonable, edible equivalent still counts (e.g. "Cheese,
       parmesan, shredded" for "parmesan cheese", "Turkey breast, sliced, prepackaged" for "turkey breast") —
       don't demand a perfect name match.
+    - If a query lists REPLACES, the pick must be able to play that ingredient's role in the dish (protein
+      for protein, sweet add-in for sweet add-in, liquid for liquid). Egg substitute cannot stand in for
+      marshmallows or lamb. If no option can play that role, set best_index to -1.
     - Set best_index to -1 ONLY when NONE of the options pass that test — e.g. the query is "tamari" and the
       options are "tamarinds"/"tamales" (similar spelling, wrong ingredient entirely). Never force a pick onto
       the least-bad option just to fill the slot, but never reject a genuinely usable equivalent either.
