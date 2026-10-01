@@ -547,8 +547,8 @@ def _same_recipe(a: dict | None, b: dict | None) -> bool:
     return bool(an) and an == bn
 
 _QTY_PREFIX_RE = re.compile(
-    r'^\s*([\d\s/.\-]+(?:\([^)]*\)\s*)?'
-    r'(?:cups?|c\.?|tbsp\.?|tsp\.?|tablespoons?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|grams?|g|cans?|packages?|pkg\.?)\s+)',
+    r'^\s*([\d\s/.\-]+(?:\s*(?:to|or)\s*[\d\s/.\-]+)?(?:\([^)]*\)\s*)?'
+    r'(?:cups?|c\.?|tbsp\.?|tsp\.?|tablespoons?|teaspoons?|oz\.?|ounces?|lbs?\.?|pounds?|grams?|g|cans?|packages?|pkg\.?|sticks?)\s+(?:\([^)]*\)\s+)?)',
     re.IGNORECASE,
 )
 
@@ -1271,7 +1271,10 @@ def _sanitize_strategies(
         keep = []
         for m in strat.modifications:
             idx = m.old_ingredient_index
-
+            if m.action == "substitute" and not (m.new_ingredient_query or "").strip():
+                m.action = "remove"
+                m.new_ingredient_query = None
+                m.new_ingredient_display = None
             # no-op substitute (farfalle -> farfalle)
             if (
                 m.action == "substitute"
