@@ -16,3 +16,4 @@ test/*
 venv/
 run_benchmark.py
 .env.benchmark
+test_output
