@@ -488,7 +488,7 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
     - 'new_ingredient_query' = a real alternative. VERIFIED DATABASE INGREDIENTS below are the ONLY items
       guaranteed to exist and be correctly diet-tagged in our database — anything else is a live search
       that can return nothing even for a perfectly real food. If ANY item in VERIFIED DATABASE INGREDIENTS
-      plausibly fills this substitution's role — even if it's not a perfect match — you MUST use it: COPY
+      has the same role as the ingredient being replaced (flour for flour, milk for milk), you MUST use it: COPY
       its FULL name exactly as listed, word-for-word, as the query. Our ingredient database uses USDA-style
       naming, so shortening it to a generic term (e.g. trimming "sunflower seed butter, no salt added" down
       to just "sunflower seed butter") can make the hybrid search miss the intended entry or return the
@@ -608,7 +608,11 @@ modification_coherence_prompt = ChatPromptTemplate.from_messages([
     DIET RULES:
     {diet_rules}
 
-    SYSTEM-DETECTED DIET VIOLATORS:
+    EXCLUDED INGREDIENTS (allergies, hard): {excluded_ingredients}
+
+    SYSTEM-DETECTED DIET VIOLATORS (these are the ORIGINAL ingredients that must be replaced or
+    removed. They are NOT a list of forbidden replacements: judge each replacement by the ingredient
+    shown as "found" below, not by the wording of the search query in Changes):
     {system_violators}
 
     INGREDIENTS FOUND IN THE DATABASE FOR THIS OPTION (already verified to exist):

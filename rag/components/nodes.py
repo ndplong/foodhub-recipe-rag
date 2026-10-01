@@ -1164,7 +1164,7 @@ def _augment_strategies_with_missed_violators(options: list, ctx: dict) -> set:
                 query_name = _shorten_for_prompt(
                     ing.get("natural_name") or ing.get("name") or strip_quantity(display_name)
                 )
-                new_query = query_name
+                new_query = f"alternative to {query_name}"
 
             strat.modifications.append(SingleModification(
                 action="substitute",
@@ -2653,13 +2653,22 @@ def propose_modifications_node(state: SystemState):
             )
             continue
 
+        def _resolved_name(m) -> str:
+            key = (m.new_ingredient_query or "").lower()
+            res = ingredient_search_cache.get(key) or []
+            sel = selection_cache.get(key)
+            if res and sel is not None and 0 <= sel < len(res):
+                r = res[sel]
+                return r["metadata"].get("NaturalName", r["name"])
+            return m.new_ingredient_query or "?"
+
         def _fmt_mod(m) -> str:
             old = m.ingredient_name or "?"
             if m.action == "substitute":
                 return (f"- substitute idx={m.old_ingredient_index}: REMOVE '{old}' "
-                        f"-> REPLACE WITH '{m.new_ingredient_query}' (~{m.estimated_grams}g)")
+                        f"-> REPLACE WITH '{_resolved_name(m)}' (~{m.estimated_grams}g)")
             if m.action == "add":
-                return f"- add '{m.new_ingredient_query}' (~{m.estimated_grams}g)"
+                return f"- add '{_resolved_name(m)}' (~{m.estimated_grams}g)"
             return f"- {m.action} idx={m.old_ingredient_index}: '{old}' (~{m.estimated_grams}g)"
 
         mods_str = "\n".join(_fmt_mod(m) for m in strat.modifications) or "(no concrete changes listed)"
