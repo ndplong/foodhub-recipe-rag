@@ -589,12 +589,11 @@ modification_coherence_prompt = ChatPromptTemplate.from_messages([
     Mark is_coherent=false ONLY for these concrete problems:
     - The option still contains, or reintroduces, anything on EXCLUDED INGREDIENTS below (user allergies).
     - The change violates REQUESTED DIET, or is physically/culinarily impossible.
-    - REDUNDANCY: two modifications in this option's own Changes list target the SAME
-      old_ingredient_index, or pursue the same single goal by different mechanisms (e.g. both
-      'add' and 'substitute' aimed at the same effect). This does NOT apply when different
-      old_ingredient_index values are touched, including every index listed in
-      SYSTEM-DETECTED DIET VIOLATORS below — each is a confirmed, separate required fix and
-      must never be marked redundant or unnecessary.
+    - Do NOT judge redundancy, duplicate replacements, or two edits touching "similar" ingredients.
+      That is checked in code before you see the option. Only judge whether each individual change
+      makes culinary sense in this dish and fits the requested diet.
+    - Do NOT claim an ingredient is "already compliant" or "not confirmed" unless the DIET RULES above
+      say so explicitly. A database ingredient returned for a diet-filtered search is already compliant.
     - Do NOT reject for: normal taste/texture side effects of the requested change, or common
       everyday swaps (protein-for-protein, removing an ingredient because the user asked to).
 
