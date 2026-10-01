@@ -1,7 +1,7 @@
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -46,6 +46,10 @@ class ChatRequest(BaseModel):
     message: str = ""
     conversation_history: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
+    # Preferred nested profile (UserProfile keys). Validated/salvaged in rag_service.
+    # Keep as dict so one bad field cannot 422 the whole chat turn.
+    user_profile: Optional[dict[str, Any]] = None
+    # Legacy flat keys — used only when user_profile is absent/incomplete.
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
@@ -56,6 +60,7 @@ class ChatRequest(BaseModel):
 
 class WelcomeRequest(BaseModel):
     session_id: str
+    user_profile: Optional[dict[str, Any]] = None
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
     ingredients: list[str] = []
@@ -136,8 +141,12 @@ class RecipeUpsertResponse(BaseModel):
 class MealDaySuggestRequest(BaseModel):
     dietary_restrictions: list[str] = []
     primary_goal: Optional[str] = None
+    # Keep existing meal-day names (differ from chat target_* keys).
     calorie_target: Optional[int] = None
     protein_target: Optional[int] = None
+    excluded_ingredients: list[str] = []
+    favorite_foods: list[str] = []
+    disliked_ingredients: list[str] = []
     language: Optional[str] = None
     exclude_recipe_ids: list[int] = []
     exclude_recipe_names: list[str] = []

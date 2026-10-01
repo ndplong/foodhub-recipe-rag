@@ -5,27 +5,35 @@ BULKING_GOALS = {"gain_weight", "build_muscle"}
 MACRO_SLACK_CAP = 1.3   # one meal may exceed its even share of the daily cap by 30%
 MACRO_SLACK_MIN = 0.7   # one meal may fall 30% short of its share of daily protein
 
+_PII_KEYS = ("name", "email", "full_name", "username")
 
-def get_profile(state) -> UserProfile:
-    raw = state.get("user_profile") or {}
+
+def parse_user_profile(raw: Any) -> UserProfile:
+    """Validate inbound profile dict; salvage per-field if one value is bad."""
+    if not isinstance(raw, dict):
+        raw = {}
+    cleaned = {k: v for k, v in raw.items() if k not in _PII_KEYS}
     try:
-        return UserProfile.model_validate(raw)
+        return UserProfile.model_validate(cleaned)
     except Exception as e:
         print(f"--- PROFILE WARNING: invalid user_profile ({e}); salvaging valid fields ---")
-    # keep every field that validates on its own, so one bad value can't drop allergies
     good = {}
     for key in [*UserProfile.model_fields, "diets", "diet"]:
-        if key not in raw:
+        if key not in cleaned:
             continue
         try:
-            UserProfile.model_validate({key: raw[key]})
-            good[key] = raw[key]
+            UserProfile.model_validate({key: cleaned[key]})
+            good[key] = cleaned[key]
         except Exception:
             print(f"--- PROFILE WARNING: dropping invalid field {key!r} ---")
     try:
         return UserProfile.model_validate(good)
     except Exception:
         return UserProfile()
+
+
+def get_profile(state) -> UserProfile:
+    return parse_user_profile(state.get("user_profile") or {})
 
 
 def derive_meal_macro_args(p: UserProfile, beverage: Optional[str] = None) -> Dict[str, float]:

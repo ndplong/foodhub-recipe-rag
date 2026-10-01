@@ -13,6 +13,7 @@ from rag.components.context import (
 from rag.components.prompts import welcome_prompt
 from rag.components.models import small_llm
 from rag.components.language import normalize_language_code, reply_language_name
+from rag.components.profile import parse_user_profile
 
 
 def _thread_id(payload: dict[str, Any]) -> str:
@@ -23,29 +24,28 @@ def _thread_id(payload: dict[str, Any]) -> str:
 
 
 def _build_user_profile(payload: dict[str, Any]) -> dict[str, Any]:
-    dietary = payload.get("dietary_restrictions") or []
-    primary_goal = payload.get("primary_goal")
-    ingredients = payload.get("ingredients") or []
-    preference_parts = []
-    if dietary:
-        preference_parts.append(f"Dietary restrictions: {', '.join(dietary)}")
-    if primary_goal:
-        preference_parts.append(f"Primary goal: {primary_goal}")
-    if ingredients:
-        preference_parts.append(f"Available ingredients: {', '.join(ingredients)}")
-    return {
-        "preferences": "; ".join(preference_parts) if preference_parts else "None",
-        "dietary_restrictions": dietary,
-        "primary_goal": primary_goal,
-        "ingredients": ingredients,
-    }
+    """Prefer nested user_profile (FoodHub contract); fall back to legacy flat keys."""
+    nested = payload.get("user_profile")
+    raw: dict[str, Any] = dict(nested) if isinstance(nested, dict) else {}
+
+    if not raw.get("dietary_restrictions") and payload.get("dietary_restrictions"):
+        raw["dietary_restrictions"] = payload.get("dietary_restrictions")
+    if not raw.get("primary_goal") and payload.get("primary_goal"):
+        raw["primary_goal"] = payload.get("primary_goal")
+
+    return parse_user_profile(raw).model_dump()
 
 
 def _known_info(payload: dict[str, Any]) -> dict[str, Any]:
+    profile = _build_user_profile(payload)
+    ingredients = [
+        str(x).strip()
+        for x in (payload.get("ingredients") or [])
+        if str(x).strip()
+    ]
     return {
-        "dietary_restrictions": payload.get("dietary_restrictions") or [],
-        "primary_goal": payload.get("primary_goal"),
-        "ingredients": payload.get("ingredients") or [],
+        **profile,
+        "ingredients": ingredients,
     }
 
 
@@ -113,13 +113,33 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     known_lines = []
-    if known["dietary_restrictions"]:
-        known_lines.append(f"- Dietary restrictions: {', '.join(known['dietary_restrictions'])}")
-    if known["primary_goal"]:
-        known_lines.append(f"- Primary goal: {known['primary_goal']}")
-    if known["ingredients"]:
-        known_lines.append(f"- Available ingredients: {', '.join(known['ingredients'])}")
-    known_info_str = "\n".join(known_lines) if known_lines else "(No preferences provided yet.)"
+    if known.get("dietary_restrictions"):
+        known_lines.append(
+            f"- Dietary restrictions: {', '.join(known['dietary_restrictions'])}"
+        )
+    if known.get("primary_goal"):
+        known_lines.append(
+            f"- Primary goal: {str(known['primary_goal']).replace('_', ' ')}"
+        )
+    if known.get("cooking_skill"):
+        known_lines.append(f"- Cooking skill: {known['cooking_skill']}")
+    if known.get("excluded_ingredients"):
+        known_lines.append(
+            f"- Allergies / excluded: {', '.join(known['excluded_ingredients'])}"
+        )
+    if known.get("favorite_foods"):
+        known_lines.append(f"- Favorite foods: {', '.join(known['favorite_foods'])}")
+    if known.get("disliked_ingredients"):
+        known_lines.append(
+            f"- Disliked ingredients: {', '.join(known['disliked_ingredients'])}"
+        )
+    if known.get("ingredients"):
+        known_lines.append(
+            f"- Available ingredients: {', '.join(known['ingredients'])}"
+        )
+    known_info_str = (
+        "\n".join(known_lines) if known_lines else "(No preferences provided yet.)"
+    )
 
     reply = (
         welcome_prompt | small_llm
