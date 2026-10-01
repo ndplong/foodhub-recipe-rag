@@ -18,7 +18,7 @@ def provider_name(source: str) -> str:
 @contextmanager
 def collect_usage() -> Iterator[None]:
     token = _current.set(
-        {"prompt_tokens": 0, "completion_tokens": 0, "provider": None, "model": None}
+        {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0, "provider": None, "model": None}
     )
     try:
         yield
@@ -39,6 +39,7 @@ def record(message: Any, *, provider: str, model: str) -> None:
     prompt, completion = _tokens(message)
     bucket["prompt_tokens"] += prompt
     bucket["completion_tokens"] += completion
+    bucket["calls"] += 1
     bucket["provider"] = provider
     bucket["model"] = model
 
@@ -54,6 +55,7 @@ def snapshot() -> Optional[dict[str, Any]]:
         "model": bucket["model"],
         "prompt_tokens": prompt,
         "completion_tokens": completion,
+        "calls": int(bucket["calls"] or 0),
         "total_tokens": prompt + completion,
     }
 
