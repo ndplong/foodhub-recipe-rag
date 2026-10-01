@@ -209,8 +209,44 @@ GENERIC_INGREDIENT_WORDS = {
 
 SHORT_INGREDIENT_WORDS = {"nut", "nuts", "soy", "egg", "eggs", "fat", "oil", "ham", "cod"}
 
-REMOVAL_SIGNAL_WORDS = {"remove", "take out", "leave out", "without", "no more", "get rid of", "omit", "allergic", "allergy"}
-REDUCTION_SIGNAL_WORDS = {"less", "reduce", "lighter", "lower", "tone down", "cut back", "a bit less", "not as much"}
+_NEG = r"(?<!don't )(?<!do not )(?<!dont )(?<!never )(?<!not )(?<!no need to )"
+
+REMOVAL_PATTERN = re.compile(_NEG + r"\b(?:"
+    r"remov\w*|omit\w*|eliminat\w*|exclud\w*|delet\w*|ditch\w*|skip\w*|"
+    r"take(?:n)?\s+(?:out|off)|taking\s+(?:out|off)|leave(?:\s+it)?\s+(?:out|off)|leaving\s+(?:out|off)|"
+    r"cut\s+out|get(?:ting)?\s+rid\s+of|drop\s+(?:the|all|any)|hold\s+the|"
+    r"without|no\s+more(?!\s+than)|"
+    r"no\s+(?!more\b|longer\b|need\b|problem\b|thanks\b|thank\b|worries\b)[a-z]+|"
+    r"(?:don'?t|do\s+not|can'?t|cannot)\s+(?:want|need|like|have|eat)|"
+    r"allerg\w*|intoleran\w*|avoid\w*"
+    r")\b", re.I)
+
+REDUCTION_PATTERN = re.compile(_NEG + r"\b(?:"
+    r"less|fewer|reduc\w*|decreas\w*|minimi[sz]\w*|lighter|smaller|halv\w*|half|"
+    r"lower\s+(?:the|its|amount)|"
+    r"tone[sd]?\s+down|toning\s+down|cut(?:ting)?\s+(?:\w+\s+){0,3}?(?:back|down)|scal\w*\s+back|"
+    r"(?:go\s+)?(?:easy|light)\s+on|ease\s+up\s+on|not\s+(?:as|so)\s+much|"
+    r"too\s+(?:much|salty|sweet|sugary|rich|greasy|oily|fatty|heavy|tangy|sour|bitter|spicy|garlicky|cheesy|creamy|buttery|strong)"
+    r")\b", re.I)
+
+# Single-word lemmas to strip when pulling ingredient nouns out of the request
+SIGNAL_STOP_LEMMAS = {
+    "remove", "omit", "skip", "eliminate", "exclude", "delete", "ditch", "without",
+    "allergic", "allergy", "intolerant", "avoid",
+    "less", "fewer", "reduce", "decrease", "lower", "lighter", "minimize", "smaller",
+    "halve", "half", "much", "bit", "little", "touch", "easy",
+}
+
+def detect_intent(text: str) -> str:
+    t = (text or "").lower()
+    t = re.sub(r"half[\s-]*(?:and|&)[\s-]*half", " ", t)  # ingredient, not a quantity
+    wants_reduction = bool(REDUCTION_PATTERN.search(t))
+    wants_removal = bool(REMOVAL_PATTERN.search(t))
+    if wants_reduction and not wants_removal:
+        return "REDUCTION"
+    if wants_removal and not wants_reduction:
+        return "REMOVAL"
+    return "AMBIGUOUS — infer from context"
 
 SAFE_WORD_IDS = {
     173647,  # Beverages, water, tap, drinking
@@ -539,7 +575,7 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
         words = [
             tok.text for tok in chunk
             if tok.is_alpha and tok.lemma_ not in GENERIC_INGREDIENT_WORDS
-            and tok.lemma_ not in REMOVAL_SIGNAL_WORDS and tok.lemma_ not in REDUCTION_SIGNAL_WORDS
+            and tok.lemma_ not in SIGNAL_STOP_LEMMAS
             and tok.pos_ not in ("DET", "PRON")
         ]
         if words:
@@ -551,7 +587,7 @@ def find_likely_target_indices(user_request: str, current_ingredients: list, thr
             token.text for token in req_doc
             if token.pos_ in ("NOUN", "PROPN") and token.is_alpha
             and token.lemma_ not in GENERIC_INGREDIENT_WORDS
-            and token.lemma_ not in REMOVAL_SIGNAL_WORDS and token.lemma_ not in REDUCTION_SIGNAL_WORDS
+            and token.lemma_ not in SIGNAL_STOP_LEMMAS
         ]
         chunks = [" ".join(extracted_nouns)] if extracted_nouns else [user_request.lower()]
 
@@ -2466,15 +2502,7 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
 
     requested_diet_display = ", ".join(requested_diets) if requested_diets else "None"
 
-    request_lower_for_intent = latest_user_request.lower()
-    _wants_reduction = any(w in request_lower_for_intent for w in REDUCTION_SIGNAL_WORDS)
-    _wants_removal = any(w in request_lower_for_intent for w in REMOVAL_SIGNAL_WORDS)
-    if _wants_reduction and not _wants_removal:
-        detected_intent = "REDUCTION"
-    elif _wants_removal and not _wants_reduction:
-        detected_intent = "REMOVAL"
-    else:
-        detected_intent = "AMBIGUOUS — infer from context"
+    detected_intent = detect_intent(latest_user_request)
 
     return {
         "current_ingredients": current_ingredients,
@@ -2567,6 +2595,35 @@ def _resulting_ingredients_str(strat, current_ingredients, cache, selection_cach
             lines.append(f"- {_found_name(m, cache, selection_cache)} (new, ~{m.estimated_grams}g)")
     return "\n".join(lines)
 
+def _single_option_result(ctx, retry_count, label, rationale, mods):
+    opt = {"index": 1, "label": label, "rationale": rationale,
+           "modifications": [m.model_dump() for m in mods]}
+    ctx["ingredient_search_cache"], ctx["selection_cache"] = {}, {}
+    return {
+        "modification_context": ctx,
+        "pending_modification_options": [opt],
+        "proposed_modification_options": [opt],
+        "dropped_modification_options": [],
+        "selected_name_or_index": "1",
+        "suspected_violators": ctx["violators_str"],
+        "modification_plan": f"{label}: {rationale}",
+        "phase": "modify",
+        "propose_failed": False,
+        "prior_search_diagnostics": "(handled in code)",
+        "modification_retry_count": retry_count,
+    }
+
+
+def _reduction_keep_fraction(request: str) -> float:
+    r = request.lower()
+    if re.search(r"\b(half|halve|halved)\b", r):
+        return 0.5
+    if re.search(r"\b(a bit|a little|slightly|somewhat|tone down)\b", r):
+        return 0.75
+    if re.search(r"\b(much less|way less|a lot less|far less)\b", r):
+        return 0.4
+    return 0.6
+
 def propose_modifications_node(state: SystemState):
     print("--- NODE: PROPOSING MODIFICATION STRATEGIES ---")
 
@@ -2576,6 +2633,43 @@ def propose_modifications_node(state: SystemState):
 
     ctx = _modification_context(state, force_recompute=True)
     current_ingredients = ctx["current_ingredients"]
+
+    macro_set = any(state.get(k) for k in
+                    ("target_calories", "target_protein", "target_carbs", "target_fat"))
+    if ctx["detected_intent"] == "REDUCTION" and not ctx.get("requested_diets") and not macro_set:
+        idxs = find_likely_target_indices(ctx["latest_user_request"], current_ingredients)
+        if 0 < len(idxs) <= 2:
+            keep = _reduction_keep_fraction(ctx["latest_user_request"])
+            mods = []
+            for i in idxs:
+                w = float(current_ingredients[i].get("weight_grams") or 0)
+                if w <= 0:
+                    mods = []
+                    break
+                mods.append(SingleModification(
+                    action="reduce", old_ingredient_index=i,
+                    ingredient_name=_ing_display(current_ingredients[i]),
+                    new_ingredient_query=None, new_ingredient_display=None,
+                    estimated_grams=round(w * keep, 2)))
+            if mods:
+                label = "Reduce " + ", ".join(_ing_display(current_ingredients[i]) for i in idxs)
+                return _single_option_result(
+                    ctx, retry_count, label,
+                    f"Use about {int(keep * 100)}% of the original amount.", mods)
+
+    if ctx["detected_intent"] == "REMOVAL" and not ctx.get("requested_diets"):
+        idxs = find_likely_target_indices(ctx["latest_user_request"], current_ingredients)
+        if 0 < len(idxs) <= 3:
+            mods = [SingleModification(
+                        action="remove", old_ingredient_index=i,
+                        ingredient_name=_ing_display(current_ingredients[i]),
+                        new_ingredient_query=None, new_ingredient_display=None,
+                        estimated_grams=0) for i in idxs]
+            label = "Remove " + ", ".join(_ing_display(current_ingredients[i]) for i in idxs)
+            opt = {"index": 1, "label": label, "rationale": "Remove it as requested.",
+                   "modifications": [m.model_dump() for m in mods]}
+            ctx["ingredient_search_cache"], ctx["selection_cache"] = {}, {}
+            return _single_option_result(ctx, retry_count, label, "Remove it as requested.", mods)
 
     if not current_ingredients:
         return {"messages": [AIMessage(content="No recipe loaded to modify!")]}
