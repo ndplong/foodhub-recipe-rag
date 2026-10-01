@@ -15,7 +15,6 @@ from .state import (
     RecipeModifications,
     ModificationStrategyOptions,
     ModificationCoherenceCheck,
-     MissedViolatorFix,
     BatchSelectionItem,
     BatchIngredientSelection,
     RecipeSteps,
@@ -39,7 +38,6 @@ from .prompts import (
     generation_prompt_title,
     generation_prompt_ingredients,
     modification_strategies_prompt,
-    missed_violator_reminder_prompt,
     modification_coherence_prompt,
     modification_options_reply_prompt,
     short_summarization_prompt,
@@ -373,24 +371,6 @@ def _load_substitutes() -> dict:
 
 KNOWN_SUBSTITUTES = _load_substitutes()
 
-def _known_ingredients_hint(requested_diets: Optional[List[str]]) -> str:
-    """Diet-compliant list when a diet is active; otherwise a small diet-agnostic
-    'Common' list. Never both — avoids a diet-incompatible Common entry (e.g.
-    cheddar cheese) leaking into a Dairy Free modification option."""
-    if requested_diets:
-        names = []
-        for d in requested_diets:
-            names.extend(KNOWN_SUBSTITUTES.get(d, []))
-    else:
-        common = KNOWN_SUBSTITUTES.get("Common", {})
-        names = [n for bucket in common.values() for n in bucket]
-
-    seen = set()
-    deduped = [n for n in names if not (n in seen or seen.add(n))]
-    if not deduped:
-        return "(none listed — propose your own)"
-    return "\n".join(f"- {n}" for n in deduped)
-
 def _known_substitute_candidates(requested_diets: Optional[List[str]]) -> list[str]:
     """Same source data as _known_ingredients_hint, but returned as a flat,
     deduped list for embedding/ranking instead of a formatted display string."""
@@ -405,7 +385,7 @@ def _known_substitute_candidates(requested_diets: Optional[List[str]]) -> list[s
     return [n for n in names if not (n in seen or seen.add(n))]
 
 def _ranked_known_substitutes(
-    violator_names: list[str], candidate_names: list[str], threshold: float = 0.55
+    violator_names: list[str], candidate_names: list[str], threshold: float = 0.7
 ) -> list[list[str]]:
     """Like _best_known_substitutes, but returns every candidate above threshold,
     ranked best-first, instead of only the single best. Lets a caller skip a
@@ -1124,79 +1104,20 @@ def _augment_strategies_with_missed_violators(options: list, ctx: dict) -> set:
                     addressed.add(v_idx)
         return set(violator_indices) - addressed
 
-    def _claimed_verified(strat) -> set:
-        """Verified/known substitute names this strategy has already committed to —
-        neither pass 1 nor pass 2 may hand the SAME one to a second violator."""
-        genuine_keys = {
-            m.new_ingredient_query.strip().lower()
-            for m in strat.modifications if m.new_ingredient_query
-        }
-        return {k for k in genuine_keys if k in candidate_lower_set}
-
     missed_by_strategy = {i: _find_missed(strat) for i, strat in enumerate(options)}
 
-    # --- PASS 1: give the LLM a targeted reminder instead of silently patching ---
-    reminder_targets = [(i, missed) for i, missed in missed_by_strategy.items() if missed]
-    if reminder_targets:
-        batch_inputs = []
-        for i, missed in reminder_targets:
-            strat = options[i]
-            missed_str = "\n".join(
-                f"- idx={v_idx}: {violator_display_names[v_idx]}" for v_idx in sorted(missed)
-            )
-            mods_str = "\n".join(
-                f"- {m.action} idx={m.old_ingredient_index} target={m.ingredient_name or m.new_ingredient_query}"
-                for m in strat.modifications
-            ) or "(none yet)"
-            already_claimed = _claimed_verified(strat)
-            already_used_str = ", ".join(sorted(already_claimed)) if already_claimed else "(none yet)"
-            batch_inputs.append({
-                "strategy_rationale": strat.rationale,
-                "strategy_modifications_str": mods_str,
-                "missed_violators_str": missed_str,
-                "already_used_str": already_used_str,
-                "requested_diet": ctx["requested_diet"],
-                "diet_rules": ctx["active_diet_rules"],
-                "known_substitutes_hint": _known_ingredients_hint(ctx["requested_diets"]),
-            })
-        try:
-            reminder_chain = missed_violator_reminder_prompt | intent_llm_base.with_structured_output(
-                MissedViolatorFix, method="json_schema", strict=True
-            )
-            reminder_results = reminder_chain.batch(batch_inputs)
-        except Exception as e:
-            print(f"--- VIOLATOR REMINDER BATCH ERROR (falling back to mechanical safety net): {e} ---")
-            reminder_results = [MissedViolatorFix(modifications=[])] * len(batch_inputs)
-
-        for (i, missed), result in zip(reminder_targets, reminder_results):
-            strat = options[i]
-            claimed_this_call = _claimed_verified(strat)  # whatever was already committed going in
-            fixed_here = set()
-            for mod in result.modifications:
-                if mod.old_ingredient_index not in missed or mod.action not in ("remove", "substitute"):
-                    continue  # targeted reminder — ignore anything off-scope
-                query_key = (mod.new_ingredient_query or "").strip().lower()
-                if query_key in candidate_lower_set and query_key in claimed_this_call:
-                    print(f"--- VIOLATOR REMINDER: '{strat.label}' reused '{mod.new_ingredient_query}' "
-                          f"for idx={mod.old_ingredient_index} — rejecting, leaving to mechanical fallback ---")
-                    continue
-                strat.modifications.append(mod)
-                fixed_here.add(mod.old_ingredient_index)
-                if query_key in candidate_lower_set:
-                    claimed_this_call.add(query_key)
-                print(f"--- VIOLATOR REMINDER: '{strat.label}' fixed idx={mod.old_ingredient_index} via LLM re-ask ---")
-            missed_by_strategy[i] = missed - fixed_here
-
-    # --- PASS 2: mechanical fallback for whatever the reminder still didn't fix ---
-    # (already avoids reusing verified ingredients via claimed_substitutes below,
-    # and now also respects anything pass 1 assigned to another violator)
-    ranked_matches = dict(zip(
-        violator_indices,
-        _ranked_known_substitutes(
-            [violator_display_names[v_idx] for v_idx in violator_indices],
-            candidate_substitute_names,
-        ),
-    ))
+    # --- Deterministic enforcement: every missed violator gets a substitute ---
+    # Embeddings only run if some strategy actually missed a violator.
+    needed_indices = sorted({v for missed in missed_by_strategy.values() for v in missed})
+    ranked_matches = {}
+    if needed_indices:
+        ranked_matches = dict(zip(
+            needed_indices,
+            _ranked_known_substitutes(
+                [violator_display_names[v_idx] for v_idx in needed_indices],
+                candidate_substitute_names,
+            ),
+        ))
 
     for i, strat in enumerate(options):
         still_missed = missed_by_strategy.get(i) or set()
@@ -1209,7 +1130,7 @@ def _augment_strategies_with_missed_violators(options: list, ctx: dict) -> set:
         claimed_substitutes = {k for k in genuine_keys if k in candidate_lower_set}
 
         for v_idx in sorted(still_missed):
-            print(f"--- VIOLATOR SAFETY NET: '{strat.label}' still missing idx={v_idx} after reminder — adding mechanical fallback ---")
+            print(f"--- VIOLATOR SAFETY NET: '{strat.label}' missing idx={v_idx} — adding deterministic fallback ---")
             ing = current_ingredients[v_idx]
             display_name = ing.get("display_string") or ing.get("natural_name") or ing.get("name") or ""
 
@@ -1225,7 +1146,7 @@ def _augment_strategies_with_missed_violators(options: list, ctx: dict) -> set:
                 query_name = _shorten_for_prompt(
                     ing.get("natural_name") or ing.get("name") or strip_quantity(display_name)
                 )
-                new_query = f"alternative to {query_name}"
+                new_query = query_name
 
             strat.modifications.append(SingleModification(
                 action="substitute",
@@ -2714,10 +2635,16 @@ def propose_modifications_node(state: SystemState):
             )
             continue
 
-        mods_str = "\n".join([
-            f"- {m.action} idx={m.old_ingredient_index} target={m.ingredient_name or m.new_ingredient_query} (~{m.estimated_grams}g)"
-            for m in strat.modifications
-        ]) or "(no concrete changes listed)"
+        def _fmt_mod(m) -> str:
+            old = m.ingredient_name or "?"
+            if m.action == "substitute":
+                return (f"- substitute idx={m.old_ingredient_index}: REMOVE '{old}' "
+                        f"-> REPLACE WITH '{m.new_ingredient_query}' (~{m.estimated_grams}g)")
+            if m.action == "add":
+                return f"- add '{m.new_ingredient_query}' (~{m.estimated_grams}g)"
+            return f"- {m.action} idx={m.old_ingredient_index}: '{old}' (~{m.estimated_grams}g)"
+
+        mods_str = "\n".join(_fmt_mod(m) for m in strat.modifications) or "(no concrete changes listed)"
         to_check.append(strat)
         batch_inputs.append({
             **common_vars,
