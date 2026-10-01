@@ -479,6 +479,9 @@ modification_strategies_prompt = ChatPromptTemplate.from_messages([
       sensible invented alternative exists for the violator — "remove" should be the
       fallback for garnish/optional items or when no real substitute makes sense,
       not the default for a violator that has a natural counterpart (e.g. yogurt).
+    - If DETECTED INTENT="REMOVAL" and the user named the ingredient: use action="remove" ONLY.
+      Never "substitute" (not even with a similar food). "Prefer substitute over remove" applies
+      to diet violators only.
     If DETECTED INTENT="REDUCTION" with a LIKELY TARGET, default 'reduce' on it unless also a [VIOLATOR]
     (then substitute wins).
     Note: "remove(X)+add(Y)" fully replacing X is the SAME EDIT as substitute(X,Y) — never offer both.
