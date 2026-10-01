@@ -229,6 +229,9 @@ REDUCTION_PATTERN = re.compile(_NEG + r"\b(?:"
     r"too\s+(?:much|salty|sweet|sugary|rich|greasy|oily|fatty|heavy|tangy|sour|bitter|spicy|garlicky|cheesy|creamy|buttery|strong)"
     r")\b", re.I)
 
+SUBSTITUTION_PATTERN = re.compile(
+    r"\b(?:swap\w*|replac\w*|substitut\w*|instead\s+of|in\s+place\s+of)\b", re.I)
+
 # Single-word lemmas to strip when pulling ingredient nouns out of the request
 SIGNAL_STOP_LEMMAS = {
     "remove", "omit", "skip", "eliminate", "exclude", "delete", "ditch", "without",
@@ -242,6 +245,8 @@ def detect_intent(text: str) -> str:
     t = re.sub(r"half[\s-]*(?:and|&)[\s-]*half", " ", t)  # ingredient, not a quantity
     wants_reduction = bool(REDUCTION_PATTERN.search(t))
     wants_removal = bool(REMOVAL_PATTERN.search(t))
+    if SUBSTITUTION_PATTERN.search(t) and not wants_reduction and not wants_removal:
+        return "SUBSTITUTION"
     if wants_reduction and not wants_removal:
         return "REDUCTION"
     if wants_removal and not wants_reduction:
@@ -1256,6 +1261,7 @@ def _sanitize_strategies(
     current_ingredients: list,
     detected_intent: str = "",
     allowed_indices: Optional[set] = None,
+    enforce_scope: bool = False,
 ):
     """
     - Drop no-op substitutions (X -> X).
@@ -1266,6 +1272,7 @@ def _sanitize_strategies(
     If empty/None, the index restriction is skipped (target unknown).
     """
     reduction_only = str(detected_intent or "").upper().startswith("REDUCTION")
+    substitution_only = str(detected_intent or "").upper().startswith("SUBSTITUTION")
     cleaned = []
     for strat in options:
         keep = []
@@ -1286,15 +1293,18 @@ def _sanitize_strategies(
                 print(f"--- SANITIZE: '{strat.label}' dropping no-op substitute idx={idx} ---")
                 continue
 
-            if reduction_only:
-                if m.action == "add":
-                    print(f"--- SANITIZE: '{strat.label}' dropping unrequested add '{m.new_ingredient_query}' ---")
-                    continue
-                if allowed_indices and idx is not None and idx not in allowed_indices:
-                    print(f"--- SANITIZE: '{strat.label}' dropping unrequested {m.action} on idx={idx} ---")
-                    continue
+            if reduction_only and m.action == "add":
+                print(f"--- SANITIZE: '{strat.label}' dropping unrequested add '{m.new_ingredient_query}' ---")
+                continue
+            if (reduction_only or enforce_scope) and allowed_indices and idx is not None and idx not in allowed_indices:
+                print(f"--- SANITIZE: '{strat.label}' dropping out-of-scope {m.action} on idx={idx} ---")
+                continue
 
             keep.append(m)
+
+        if substitution_only and not any(m.action in ("substitute", "add") for m in keep):
+            print(f"--- SANITIZE: dropping '{strat.label}' (swap requested, option has no swap) ---")
+            continue
 
         if not keep:
             print(f"--- SANITIZE: dropping strategy '{strat.label}' (no modifications left) ---")
@@ -2608,18 +2618,54 @@ def _resolve_modification_choice(options: list, selected):
             best_score, best = score, opt
     return best if best_score >= 0.5 else None
 
-def _resolved_substitute_names(strat, cache, selection_cache) -> list:
-    names = []
+def _resolved_substitute_names(strat, cache, selection_cache, current_ingredients=None) -> list:
+    names, seen_old = [], set()
     for m in strat.modifications:
         if m.action != "substitute" or not m.new_ingredient_query:
             continue
         key = m.new_ingredient_query.lower()
         res = cache.get(key) or []
         sel = selection_cache.get(key)
-        if res and sel is not None and 0 <= sel < len(res):
-            r = res[sel]
-            names.append((r["metadata"].get("NaturalName") or r["name"]).strip().lower())
+        if not (res and sel is not None and 0 <= sel < len(res)):
+            continue
+        idx = m.old_ingredient_index
+        if current_ingredients is not None and idx is not None and 0 <= idx < len(current_ingredients):
+            old = current_ingredients[idx]
+            old_id = (old.get("base_metadata") or {}).get("ID") or (old.get("name") or "").lower()
+            if old_id in seen_old:
+                continue    # same original ingredient listed twice (e.g. butter + butter for greasing)
+            seen_old.add(old_id)
+        r = res[sel]
+        names.append((r["metadata"].get("NaturalName") or r["name"]).strip().lower())
     return names
+
+def _category_mismatch(strat, current_ingredients, cache, selection_cache):
+    """Meat replaced by a liquid or a counted 'piece' (e.g. lamb -> egg substitute)."""
+    for m in strat.modifications:
+        idx = m.old_ingredient_index
+        if m.action != "substitute" or idx is None or not m.new_ingredient_query:
+            continue
+        if not (0 <= idx < len(current_ingredients)):
+            continue
+        old = current_ingredients[idx]
+        old_name = (old.get("natural_name") or old.get("name") or "").lower()
+        old_cat = _resolve_category(
+            (old.get("base_metadata") or {}).get("unit_conversions", {}).get("category", ""), old_name)
+        if old_cat != "meat":
+            continue
+        key = m.new_ingredient_query.lower()
+        res = cache.get(key) or []
+        sel = selection_cache.get(key)
+        if not (res and sel is not None and 0 <= sel < len(res)):
+            continue
+        new = res[sel]
+        new_name = (new["metadata"].get("NaturalName") or new["name"]).lower()
+        new_cat = _resolve_category(
+            (new.get("metadata") or {}).get("unit_conversions", {}).get("category", ""), new_name)
+        if new_cat in ("liquid", "piece"):
+            print(f"--- CATEGORY GUARD: '{old_name}' ({old_cat}) -> '{new_name}' ({new_cat}) ---")
+            return f"'{old_name}' is a meat and cannot be replaced by '{new_name}'."
+    return None
 
 def _found_name(m, cache, selection_cache) -> str:
     key = (m.new_ingredient_query or "").lower()
@@ -2804,6 +2850,7 @@ def propose_modifications_node(state: SystemState):
         current_ingredients,
         ctx.get("detected_intent", ""),
         allowed_indices,
+        enforce_scope=not macro_set,
     )
     _relabel_strategies(strategies_result.options, current_ingredients)
 
@@ -2843,11 +2890,16 @@ def propose_modifications_node(state: SystemState):
             )
             continue
 
-        names = _resolved_substitute_names(strat, ingredient_search_cache, selection_cache)
+        names = _resolved_substitute_names(strat, ingredient_search_cache, selection_cache, current_ingredients)
         if len(names) != len(set(names)):
             check_by_label[strat.label] = ModificationCoherenceCheck(
                 is_coherent=False, issue="Two substitutions resolve to the same replacement ingredient."
             )
+            continue
+
+        mismatch = _category_mismatch(strat, current_ingredients, ingredient_search_cache, selection_cache)
+        if mismatch:
+            check_by_label[strat.label] = ModificationCoherenceCheck(is_coherent=False, issue=mismatch)
             continue
 
         def _resolved_name(m) -> str:
