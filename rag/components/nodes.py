@@ -1782,6 +1782,21 @@ def classify_turn_node(state: SystemState):
                 "(same as bound recipe; preserve working mods) ---"
             )
             selected = None
+        elif resolved is not None:
+            # A different candidate: only honor it if the user actually asked for that dish.
+            text_l = latest_text.lower()
+            cand_name = (resolved.get("RecipeName") or resolved.get("title") or "").strip().lower()
+            m_ord = re.match(r"\s*#?(\d{1,2})\b", str(selected))
+            named = bool(cand_name) and cand_name in text_l
+            ordinal = bool(m_ord) and bool(
+                re.search(rf"(?:#|\bno\.?\s*|\bnumber\s*|\boption\s*|\bmón\s*){m_ord.group(1)}\b", text_l)
+            )
+            if not (named or ordinal):
+                print(
+                    f"--- CLASSIFY GUARD: dropping selected_name_or_index={selected!r} "
+                    "(different candidate, user did not ask for it) ---"
+                )
+                selected = None
 
     updates = {
         "turn_action": action,
@@ -2049,6 +2064,15 @@ def extract_constraints_node(state: SystemState):
     print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
 
     extracted_diets = list(dict.fromkeys(result.diets or []))
+    # Deterministic alcohol fix: the small extractor sometimes returns "Alcoholic" for "alcohol-free".
+    _recent_text = " ".join(
+        str(getattr(m, "content", m)) for m in _recent_humans(state, 2)
+    ).lower()
+    if NON_ALCOHOLIC_PATTERN.search(_recent_text):
+        extracted_diets = ["Non-Alcoholic" if d == "Alcoholic" else d for d in extracted_diets]
+        if "Non-Alcoholic" not in extracted_diets:
+            extracted_diets.append("Non-Alcoholic")
+        extracted_diets = list(dict.fromkeys(extracted_diets))
     raw_extracted_diets = list(extracted_diets)
 
     profile = get_profile(state)
