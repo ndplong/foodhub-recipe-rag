@@ -2545,6 +2545,28 @@ def _resolved_substitute_names(strat, cache, selection_cache) -> list:
             names.append((r["metadata"].get("NaturalName") or r["name"]).strip().lower())
     return names
 
+def _found_name(m, cache, selection_cache) -> str:
+    key = (m.new_ingredient_query or "").lower()
+    res = cache.get(key) or []
+    sel = selection_cache.get(key)
+    if res and sel is not None and 0 <= sel < len(res):
+        r = res[sel]
+        return r["metadata"].get("NaturalName") or r["name"]
+    return m.new_ingredient_query or "?"
+
+
+def _resulting_ingredients_str(strat, current_ingredients, cache, selection_cache) -> str:
+    gone = {m.old_ingredient_index for m in strat.modifications
+            if m.action in ("remove", "substitute") and m.old_ingredient_index is not None}
+    reduced = {m.old_ingredient_index for m in strat.modifications
+               if m.action == "reduce" and m.old_ingredient_index is not None}
+    lines = [f"- {_ing_display(ing)}{' (reduced)' if i in reduced else ''}"
+             for i, ing in enumerate(current_ingredients) if i not in gone]
+    for m in strat.modifications:
+        if m.action in ("substitute", "add") and m.new_ingredient_query:
+            lines.append(f"- {_found_name(m, cache, selection_cache)} (new, ~{m.estimated_grams}g)")
+    return "\n".join(lines)
+
 def propose_modifications_node(state: SystemState):
     print("--- NODE: PROPOSING MODIFICATION STRATEGIES ---")
 
@@ -2700,6 +2722,8 @@ def propose_modifications_node(state: SystemState):
             "strategy_rationale": strat.rationale,
             "strategy_modifications_str": mods_str,
             "ingredient_availability_str": availability_by_label.get(strat.label, "(none)"),
+            "resulting_ingredients_str": _resulting_ingredients_str(
+                strat, current_ingredients, ingredient_search_cache, selection_cache),
         })
 
     if batch_inputs:  # only options that passed availability get the semantic check
@@ -2746,6 +2770,8 @@ def propose_modifications_node(state: SystemState):
             "validation_feedback": "SYSTEM FAILURES:\n- None of the proposed changes passed a coherence/availability check. Try rephrasing the request.",
             "proposed_modification_options": [],
             "dropped_modification_options": dropped_options,
+            "prior_search_diagnostics": search_diagnostics_str + "\nREJECTED OPTIONS AND WHY:\n" + "\n".join(
+                f"- {d['label']}: {d['issue']}" for d in dropped_options if "Duplicate of" not in (d.get("issue") or "")),
             "propose_failed": True,
             "modification_retry_count": retry_count,  # frozen — router decides whether to retry
         }
