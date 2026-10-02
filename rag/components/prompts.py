@@ -205,6 +205,9 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - RIGHT: "I need a nut free recipe using granulated sugar, strawberries." → search_query="granulated sugar, strawberries", search_type="ingredients", diets=["Nut Free"], excluded_ingredients=[]
        - Only fall back to a diet/style phrase as the search_query if the message contains NO concrete
          ingredients or dish name at all (e.g. "give me something vegan" with nothing else specified).
+       - names_food is true when search_query is that dish name or those ingredients.
+         names_food is false when the user named neither a dish nor an ingredient
+         ("give me some recipe", "something warm"). Do not treat recipe, food, or meal words as a food.
 
     2. 'search_type': MUST be exactly "title" or "ingredients".
        - If the user asks for a specific, named recipe, output "title".

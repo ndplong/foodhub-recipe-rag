@@ -6,58 +6,65 @@ from typing import Any, Callable
 
 from rag.components.personalize import has_behavior, personalize_rerank, term_hit
 
-# Meal and occasion words are the query itself. They do not have to appear in a recipe.
-_MEAL_STYLE = frozenset({
-    "breakfast",
-    "lunch",
-    "dinner",
-    "dish",
-    "dishes",
-    "meal",
-    "meals",
-    "supper",
-    "brunch",
-    "light",
-    "balanced",
-    "satisfying",
-    "something",
-})
-_FILLER = frozenset({"and", "or", "with", "for", "a", "an", "the", "of", "to", "in"})
 
-
-def content_tokens(query: str) -> list[str]:
+def query_tokens(query: str) -> list[str]:
     text = str(query or "").replace(",", " ")
-    return [token for token in text.casefold().split() if token and token not in _FILLER]
+    return [token for token in text.casefold().split() if token]
 
 
-def required_tokens(query: str) -> list[str]:
-    """Food words the recipe must contain. Meal and style words are not required."""
-    return [token for token in content_tokens(query) if token not in _MEAL_STYLE]
+def retrieval_lanes(
+    base: str,
+    foods: list[str],
+    nutrition: list[str] | None = None,
+    *,
+    keep_base: bool,
+) -> list[str]:
+    """Original query, then one preference, then the foods together.
 
-
-def is_semantic_query(query: str, search_type: str) -> bool:
-    """A meal or style phrase is matched by similarity. A named food must appear."""
-    if search_type == "ingredients":
-        return not required_tokens(query)
-    return not required_tokens(query)
-
-
-def retrieval_lanes(base: str, terms: list[str]) -> list[str]:
-    """Original query first, then the same query plus one preference at a time."""
+    keep_base is true for a named food or a meal, so the combo stays
+    "rice egg chicken" or "light breakfast egg chicken".
+    A request that names no food leaves the foods on their own: "egg chicken".
+    """
     text = " ".join(str(base or "").split())
     lanes: list[str] = []
     if text:
         lanes.append(text)
     folded = text.casefold()
+    kept_foods: list[str] = []
+    for phrase in _phrases(foods):
+        lane = _append_lane(lanes, text, phrase, folded)
+        if lane is None:
+            continue
+        folded = f"{folded} {phrase.casefold()}"
+        kept_foods.append(phrase)
+    for phrase in _phrases(nutrition or []):
+        if _append_lane(lanes, text, phrase, folded) is not None:
+            folded = f"{folded} {phrase.casefold()}"
+    if len(kept_foods) >= 2:
+        combined = " ".join(kept_foods)
+        combo = f"{text} {combined}".strip() if keep_base and text else combined
+        if combo not in lanes:
+            lanes.append(combo)
+    return lanes
+
+
+def _phrases(terms: list[str]) -> list[str]:
+    phrases: list[str] = []
     for term in terms:
         phrase = " ".join(str(term).split())
-        if not phrase or phrase.casefold() in folded:
-            continue
-        lane = f"{text} {phrase}".strip()
-        if lane not in lanes:
-            lanes.append(lane)
-            folded = f"{folded} {phrase.casefold()}"
-    return lanes
+        if phrase and phrase not in phrases:
+            phrases.append(phrase)
+    return phrases
+
+
+def _append_lane(lanes: list[str], base: str, phrase: str, folded: str) -> str | None:
+    if phrase.casefold() in folded:
+        return None
+    lane = f"{base} {phrase}".strip()
+    if lane in lanes:
+        return None
+    lanes.append(lane)
+    return lane
 
 
 def _hit_id(hit: dict[str, Any]) -> str | None:
@@ -88,13 +95,13 @@ def gate_hits(
     extra_hits: list[dict[str, Any]],
     scores: dict[str, float],
     gate_query: str,
-    search_type: str,
+    *,
+    require_terms: bool,
 ) -> list[dict[str, Any]]:
-    """Keep base hits that satisfy the user query, and preference hits that do too.
+    """Keep hits that still satisfy the original request.
 
-    Ingredient and dish queries must contain the user's food words.
-    Meal and style queries stay when they are at least as close to the original
-    phrase as the weakest base hit.
+    A named food must contain those words. A meal or a request that names no
+    food stays when it is at least as close to that phrase as the weakest base hit.
     """
     base_ids: list[str] = []
     by_id: dict[str, dict[str, Any]] = {}
@@ -112,7 +119,7 @@ def gate_hits(
         by_id[rid] = dict(hit)
         extra_ids.append(rid)
 
-    if is_semantic_query(gate_query, search_type):
+    if not require_terms:
         base_scores = [scores[rid] for rid in base_ids if rid in scores]
         floor = min(base_scores) if base_scores else None
         kept_ids = list(base_ids)
@@ -120,7 +127,7 @@ def gate_hits(
             if floor is None or scores.get(rid, -1.0) >= floor:
                 kept_ids.append(rid)
     else:
-        tokens = required_tokens(gate_query)
+        tokens = query_tokens(gate_query)
         kept_ids = [
             rid for rid in [*base_ids, *extra_ids] if matches_required_tokens(by_id[rid], tokens)
         ]
@@ -137,7 +144,7 @@ def gate_hits(
 def search_with_preferences(
     queries: list[str],
     gate_query: str,
-    search_type: str,
+    require_terms: bool,
     retrieve_batch: Callable[[list[str]], list[list[dict[str, Any]]]],
     rescore: Callable[[str, list[int]], dict[str, float]],
     preferred_terms: list[str] | None,
@@ -167,7 +174,9 @@ def search_with_preferences(
             seen.add(point_id)
             ids.append(point_id)
     scores = rescore(gate_query, ids) if ids else {}
-    gated = gate_hits(base_hits, extra_hits, scores, gate_query, search_type)
+    gated = gate_hits(
+        base_hits, extra_hits, scores, gate_query, require_terms=require_terms
+    )
     if not gated:
         return []
     if preferred_terms or disliked_ingredients or has_behavior(behavioral_preferences):

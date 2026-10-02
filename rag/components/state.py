@@ -124,6 +124,7 @@ class SystemState(MessagesState):
     mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail
     search_query: str
     search_type: Optional[str]
+    names_food: Optional[bool]
     beverage: Optional[str]
     diets: List[str]              # canonical, ordered, deduped
     diet: Optional[str]           # deprecated mirror = diets[0] if diets else None; kept for old readers
@@ -289,6 +290,13 @@ class RecipeConstraints(BaseModel):
             "False if the message only selects a recipe and/or changes the number of servings, people, or "
             "portions. Scaling quantities up or down to fit a serving count is NOT an ingredient change. "
             "Otherwise null."
+        ),
+    )
+    names_food: bool = Field(
+        description=(
+            "True when search_query is a dish name or concrete ingredients that a recipe must contain. "
+            "False when the user named no dish and no ingredient, such as 'give me some recipe' or "
+            "'something warm'."
         ),
     )
 class RecipeSelection(BaseModel):

@@ -161,22 +161,23 @@ def _slot_seed(payload: dict[str, Any], slot: str) -> str:
     return _build_slot_query(slot, _meal_context(payload))
 
 
-def preference_query_terms(payload: dict[str, Any]) -> list[str]:
-    """Strong behavior ingredients, then declared favorites, then one nutrition phrase."""
+def preference_query_terms(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Foods the user likes, then one nutrition phrase. The two stay separate."""
     prefs = payload.get("behavioral_preferences") or {}
     if not isinstance(prefs, dict):
         prefs = {}
-    bits = _top_terms(prefs.get("ingredient_weights"), limit=2)
+    foods = _top_terms(prefs.get("ingredient_weights"), limit=2)
     for food in _clean_strs(payload.get("favorite_foods")):
-        if len(bits) >= 3:
+        if len(foods) >= 3:
             break
-        if food not in bits:
-            bits.append(food)
+        if food not in foods:
+            foods.append(food)
+    nutrition: list[str] = []
     for band in _top_terms(prefs.get("nutrition_affinity"), limit=1):
         phrase = _NUTRITION_QUERY.get(band)
-        if phrase and phrase not in bits:
-            bits.append(phrase)
-    return bits
+        if phrase and phrase not in foods and phrase not in nutrition:
+            nutrition.append(phrase)
+    return foods, nutrition
 
 
 def merge_search_query(search_query: str, terms: list[str]) -> str:
@@ -196,8 +197,11 @@ def merge_search_query(search_query: str, terms: list[str]) -> str:
 
 def meal_slot_queries(payload: dict[str, Any]) -> dict[str, list[str]]:
     """Meal text first. Each preference is its own query, still starting with that meal."""
-    terms = preference_query_terms(payload)
-    return {slot: retrieval_lanes(_slot_seed(payload, slot), terms) for slot in SLOTS}
+    foods, nutrition = preference_query_terms(payload)
+    return {
+        slot: retrieval_lanes(_slot_seed(payload, slot), foods, nutrition, keep_base=True)
+        for slot in SLOTS
+    }
 
 
 def _hit_id(hit: dict[str, Any]) -> Optional[str]:
@@ -480,12 +484,12 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         hits = search_with_preferences(
             queries[slot],
             _SLOT_SEEDS.get(slot, slot),
-            "title",
-            retrieve_batch,
-            rescore,
-            pz["preferred_terms"],
-            pz["disliked_ingredients"],
-            pz["behavioral_preferences"],
+            require_terms=False,
+            retrieve_batch=retrieve_batch,
+            rescore=rescore,
+            preferred_terms=pz["preferred_terms"],
+            disliked_ingredients=pz["disliked_ingredients"],
+            behavioral_preferences=pz["behavioral_preferences"],
         )
         picks[slot] = _pick_ranked(hits, used)
         catalogs[slot] = _index_hits(hits)

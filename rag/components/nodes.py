@@ -2063,10 +2063,11 @@ def extract_constraints_node(state: SystemState):
             search_query=fallback_text, search_type="ingredients", beverage=None, diets=[],
             excluded_ingredients=None, target_calories=None, target_protein=None,
             target_carbs=None, target_fat=None, target_servings=None,
+            names_food=False,
         )
 
     print(f"--- SEARCH QUERY: {result.search_query} ---")
-    print(f"--- SEARCH TYPE: {result.search_type} ---")
+    print(f"--- SEARCH TYPE: {result.search_type} | names_food={result.names_food} ---")
     print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
 
     extracted_diets = list(dict.fromkeys(result.diets or []))
@@ -2094,6 +2095,7 @@ def extract_constraints_node(state: SystemState):
     return {
         "search_query": result.search_query,
         "search_type": result.search_type,
+        "names_food": result.names_food,
         "beverage": result.beverage,
         "diets": extracted_diets,
         "diet": extracted_diets[0] if extracted_diets else None,  # legacy mirror
@@ -2162,10 +2164,11 @@ def retrieve_recipes_node(state: dict):
     diagnostics = None
     retry_count = 0
     behavior = state.get("behavioral_preferences") or {}
-    preference_terms = preference_query_terms(
+    foods, nutrition = preference_query_terms(
         {"favorite_foods": pz["preferred_terms"], "behavioral_preferences": behavior}
     )
-    lanes = retrieval_lanes(str(query or ""), preference_terms)
+    names_food = bool(state.get("names_food"))
+    lanes = retrieval_lanes(str(query or ""), foods, nutrition, keep_base=names_food)
 
     for i, stage in enumerate(stages):
         call_args = {
@@ -2201,12 +2204,12 @@ def retrieve_recipes_node(state: dict):
         results = search_with_preferences(
             lanes,
             query,
-            search_type,
-            retrieve_batch,
-            rescore,
-            pz["preferred_terms"],
-            pz["disliked_ingredients"],
-            behavior,
+            require_terms=names_food,
+            retrieve_batch=retrieve_batch,
+            rescore=rescore,
+            preferred_terms=pz["preferred_terms"],
+            disliked_ingredients=pz["disliked_ingredients"],
+            behavioral_preferences=behavior,
         )[:5]
         if results:
             if i > 0:

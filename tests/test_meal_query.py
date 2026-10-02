@@ -1,4 +1,4 @@
-from rag.components.constrained_retrieve import gate_hits, is_semantic_query, retrieval_lanes
+from rag.components.constrained_retrieve import gate_hits, retrieval_lanes
 from rag.meal_suggest import (
     _build_slot_query,
     _pick_ranked,
@@ -26,6 +26,7 @@ def test_meal_queries_keep_the_meal_first_and_add_one_preference_at_a_time():
         f"{base} fish",
         f"{base} chicken",
         f"{base} tuna",
+        f"{base} fish chicken tuna",
     ]
 
 
@@ -53,7 +54,7 @@ def test_ids_used_by_an_earlier_meal_are_skipped():
 
 
 def test_chat_query_keeps_the_request_and_adds_one_preference_at_a_time():
-    terms = preference_query_terms(
+    foods, nutrition = preference_query_terms(
         {
             "favorite_foods": ["shrimp"],
             "behavioral_preferences": {
@@ -62,16 +63,35 @@ def test_chat_query_keeps_the_request_and_adds_one_preference_at_a_time():
             },
         }
     )
-    assert retrieval_lanes("rice", terms) == [
+    assert retrieval_lanes("rice", foods, nutrition, keep_base=True) == [
         "rice",
         "rice fish",
         "rice shrimp",
         "rice high protein",
+        "rice fish shrimp",
     ]
-    assert retrieval_lanes("fish rice", terms) == [
+    assert retrieval_lanes("fish rice", foods, nutrition, keep_base=True) == [
         "fish rice",
         "fish rice shrimp",
         "fish rice high protein",
+    ]
+
+
+def test_several_favorites_are_also_searched_together():
+    assert retrieval_lanes("rice", ["egg", "chicken"], keep_base=True) == [
+        "rice",
+        "rice egg",
+        "rice chicken",
+        "rice egg chicken",
+    ]
+
+
+def test_a_request_that_names_no_food_searches_the_favorites_together():
+    assert retrieval_lanes("give me some recipe", ["egg", "chicken"], keep_base=False) == [
+        "give me some recipe",
+        "give me some recipe egg",
+        "give me some recipe chicken",
+        "egg chicken",
     ]
 
 
@@ -80,15 +100,13 @@ def _hit(name: str, ner: list[str], score: float = 0.0) -> dict:
 
 
 def test_ingredient_query_drops_recipes_that_miss_the_user_term():
-    assert is_semantic_query("rice", "ingredients") is False
     base = [_hit("Plain Bread", ["bread"]), _hit("Shrimp Rice", ["shrimp", "rice"])]
     extra = [_hit("Fish With Rice", ["fish", "rice"]), _hit("Easy Shrimp", ["shrimp"])]
-    kept = gate_hits(base, extra, {}, "rice", "ingredients")
+    kept = gate_hits(base, extra, {}, "rice", require_terms=True)
     assert [hit["RecipeName"] for hit in kept] == ["Shrimp Rice", "Fish With Rice"]
 
 
 def test_dinner_query_keeps_a_close_preference_hit_and_drops_a_far_one():
-    assert is_semantic_query("satisfying dinner", "title") is True
     base = [_hit("Roast Chicken", ["chicken"], 0.4)]
     extra = [_hit("Shrimp Scampi", ["shrimp"], 0.2), _hit("Breakfast Burrito", ["egg"], 0.05)]
     scores = {
@@ -96,7 +114,7 @@ def test_dinner_query_keeps_a_close_preference_hit_and_drops_a_far_one():
         "Shrimp Scampi": 0.45,
         "Breakfast Burrito": 0.1,
     }
-    kept = gate_hits(base, extra, scores, "satisfying dinner", "title")
+    kept = gate_hits(base, extra, scores, "satisfying dinner", require_terms=False)
     assert [hit["RecipeName"] for hit in kept] == ["Shrimp Scampi", "Roast Chicken"]
 
 
