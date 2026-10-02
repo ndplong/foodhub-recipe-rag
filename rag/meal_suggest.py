@@ -170,6 +170,7 @@ def _to_recipe_item(hit: dict[str, Any], language: str | None = None) -> dict[st
         "recommendation_reason": recommendation_reason(
             (hit.get("personalization") or {}).get("matches") or [],
             language,
+            hit.get("score_breakdown"),
         ),
     }
 

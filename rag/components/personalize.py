@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Any
 
@@ -88,21 +87,34 @@ def _diet_weight(tag: str, weights: dict[str, float]) -> float:
     return folded.get(str(tag).casefold(), 0.0)
 
 
+def _positive_total(weights: dict[str, float]) -> float:
+    return sum(value for value in weights.values() if value > 0)
+
+
+def facet_component(matched_sum: float, profile_total: float, scale: float) -> float:
+    """Share of this profile facet the recipe covered, then the facet's rank weight.
+
+    A raw weight of 25 and a raw weight of 3 used to both saturate tanh.
+    Dividing by the user's own positive total keeps those weights comparable.
+    """
+    if matched_sum <= 0 or profile_total <= 0:
+        return 0.0
+    return min(matched_sum / profile_total, 1.0) * scale
+
+
 def _positive_shares(
     hits: list[tuple[str, float]],
-    signed_sum: float,
-    scale: float,
+    component: float,
 ) -> list[dict[str, Any]]:
-    if signed_sum <= 0:
+    if component <= 0:
         return []
     positive = [(name, weight) for name, weight in hits if weight > 0]
     total = sum(weight for _name, weight in positive)
     if total <= 0:
         return []
-    scaled = math.tanh(signed_sum) * scale
     matches = []
     for name, weight in positive:
-        contribution = scaled * (weight / total)
+        contribution = component * (weight / total)
         if contribution >= MATCH_MIN_CONTRIBUTION:
             matches.append(
                 {
@@ -112,6 +124,12 @@ def _positive_shares(
                 }
             )
     return matches
+
+
+def _top_names(hits: list[tuple[str, float]], limit: int = 3) -> list[str]:
+    positive = [(name, weight) for name, weight in hits if weight > 0]
+    positive.sort(key=lambda item: item[1], reverse=True)
+    return [name for name, _weight in positive[:limit]]
 
 
 def personalize_rerank(
@@ -128,42 +146,52 @@ def personalize_rerank(
     diet_weights = _float_map(prefs.get("diet_affinity"))
     nutrition_weights = _float_map(prefs.get("nutrition_affinity"))
     top = max((result.get("relevance_score") or 0) for result in results) or 1.0
+    ingredient_total = _positive_total(ingredient_weights)
+    diet_total = _positive_total(diet_weights)
+    nutrition_total = _positive_total(nutrition_weights)
 
-    for result in results:
+    for index, result in enumerate(results):
         hay = _haystack(result)
         liked = [term for term in (preferred_terms or []) if term and term_hit(term, hay)]
         disliked = [term for term in (disliked_ingredients or []) if term and term_hit(term, hay)]
         base = (result.get("relevance_score") or 0) / top
         explicit = min(len(liked) * LIKE_BONUS, LIKE_CAP) - len(disliked) * DISLIKE_PENALTY
 
-        ingredient_hits: list[tuple[str, float]] = []
-        for term, weight in ingredient_weights.items():
-            if term and term_hit(term, hay):
-                ingredient_hits.append((term, weight))
+        ingredient_hits = [
+            (term, weight)
+            for term, weight in ingredient_weights.items()
+            if term and weight > 0 and term_hit(term, hay)
+        ]
         ingredient_sum = sum(weight for _term, weight in ingredient_hits)
+        ingredient_component = facet_component(ingredient_sum, ingredient_total, INGREDIENT_SCALE)
 
         tags = [str(tag) for tag in (result.get("dietary_restrictions") or []) if str(tag).strip()]
-        diet_hits = [(tag, _diet_weight(tag, diet_weights)) for tag in tags]
+        diet_hits = [
+            (tag, weight)
+            for tag in tags
+            if (weight := _diet_weight(tag, diet_weights)) > 0
+        ]
         diet_sum = sum(weight for _tag, weight in diet_hits)
+        diet_component = facet_component(diet_sum, diet_total, DIET_SCALE)
 
         bands = nutrition_bands(result)
-        nutrition_hits = [(band, nutrition_weights.get(band, 0.0)) for band in bands]
+        nutrition_hits = [
+            (band, weight)
+            for band in bands
+            if (weight := nutrition_weights.get(band, 0.0)) > 0
+        ]
         nutrition_sum = sum(weight for _band, weight in nutrition_hits)
-
-        behavior = (
-            math.tanh(ingredient_sum) * INGREDIENT_SCALE
-            + math.tanh(diet_sum) * DIET_SCALE
-            + math.tanh(nutrition_sum) * NUTRITION_SCALE
-        )
+        nutrition_component = facet_component(nutrition_sum, nutrition_total, NUTRITION_SCALE)
+        behavior = ingredient_component + diet_component + nutrition_component
 
         matches: list[dict[str, Any]] = []
-        for match in _positive_shares(ingredient_hits, ingredient_sum, INGREDIENT_SCALE):
+        for match in _positive_shares(ingredient_hits, ingredient_component):
             match["facet"] = "ingredient"
             matches.append(match)
-        for match in _positive_shares(diet_hits, diet_sum, DIET_SCALE):
+        for match in _positive_shares(diet_hits, diet_component):
             match["facet"] = "diet"
             matches.append(match)
-        for match in _positive_shares(nutrition_hits, nutrition_sum, NUTRITION_SCALE):
+        for match in _positive_shares(nutrition_hits, nutrition_component):
             match["facet"] = "nutrition"
             matches.append(match)
         if liked:
@@ -185,5 +213,23 @@ def personalize_rerank(
             "matches": matches,
         }
         result["final_score"] = base + explicit + behavior
+        result["score_breakdown"] = {
+            "retrieval_rank": index + 1,
+            "relevance": round(base, 4),
+            "explicit": round(explicit, 4),
+            "ingredient": round(ingredient_component, 4),
+            "diet": round(diet_component, 4),
+            "nutrition": round(nutrition_component, 4),
+            "behavior": round(behavior, 4),
+            "final_score": round(result["final_score"], 4),
+            "matched_ingredients": _top_names(ingredient_hits),
+            "matched_diets": _top_names(diet_hits),
+            "matched_nutrition": _top_names(nutrition_hits),
+        }
 
-    return sorted(results, key=lambda result: result["final_score"], reverse=True)
+    ranked = sorted(results, key=lambda result: result["final_score"], reverse=True)
+    for index, result in enumerate(ranked):
+        breakdown = result["score_breakdown"]
+        breakdown["rerank_rank"] = index + 1
+        breakdown["rank_delta"] = breakdown["retrieval_rank"] - index - 1
+    return ranked

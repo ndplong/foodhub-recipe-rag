@@ -2200,6 +2200,7 @@ def retrieve_recipes_node(state: dict):
         recipe["recommendation_reason"] = recommendation_reason(
             (recipe.get("personalization") or {}).get("matches") or [],
             state.get("user_language"),
+            recipe.get("score_breakdown"),
         )
 
     return {

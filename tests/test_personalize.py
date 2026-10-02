@@ -41,6 +41,43 @@ def test_explicit_dislike_still_penalizes():
     assert ranked[0]["RecipeName"] == "Tofu Bowl"
 
 
+def test_profile_coverage_prefers_the_stronger_diet_and_records_the_move():
+    ranked = personalize_rerank(
+        [
+            _hit("Gluten Salad", 1.0, ["lettuce"], diets=["Gluten Free"], calories_kcal=300),
+            _hit("Nut Chicken", 1.0, ["chicken"], diets=["Nut Free"], protein_g=30),
+        ],
+        preferred_terms=[],
+        disliked_ingredients=[],
+        behavioral_preferences={
+            "diet_affinity": {"Nut Free": 25, "Gluten Free": 6},
+            "nutrition_affinity": {"high_protein": 20, "low_calorie": 1},
+        },
+    )
+    assert [item["RecipeName"] for item in ranked] == ["Nut Chicken", "Gluten Salad"]
+    winner = ranked[0]["score_breakdown"]
+    assert winner["retrieval_rank"] == 2
+    assert winner["rerank_rank"] == 1
+    assert winner["rank_delta"] == 1
+    assert winner["diet"] > ranked[1]["score_breakdown"]["diet"]
+    assert winner["nutrition"] > ranked[1]["score_breakdown"]["nutrition"]
+
+
+def test_empty_profile_keeps_retrieval_order():
+    ranked = personalize_rerank(
+        [
+            _hit("Second", 0.9, ["b"]),
+            _hit("First", 0.4, ["a"]),
+        ],
+        preferred_terms=[],
+        disliked_ingredients=[],
+        behavioral_preferences={},
+    )
+    assert [item["RecipeName"] for item in ranked] == ["Second", "First"]
+    assert all(item["score_breakdown"]["behavior"] == 0 for item in ranked)
+    assert all(item["score_breakdown"]["rank_delta"] == 0 for item in ranked)
+
+
 def test_reason_uses_real_matches_and_stays_empty_without_them():
     assert recommendation_reason([], "vi") is None
     text = recommendation_reason(
