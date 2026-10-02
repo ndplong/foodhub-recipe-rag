@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
 from typing import Any, Iterable, Optional
 
 from rag.components.explanations import recommendation_reason
 from rag.components.language import normalize_language_code
-from rag.components.personalize import CANDIDATE_POOL, _haystack, has_behavior, personalize_rerank, term_hit
+from rag.components.personalize import has_behavior, personalize_rerank
 from rag.components.tools import suggest_recipe
 from rag.components.profile import slot_macro_args
 from rag.recipe_translation import fetch_recipe_translations, overlay_translation
@@ -18,6 +17,7 @@ logger = logging.getLogger(__name__)
 SLOTS = ("breakfast", "lunch", "dinner")
 SUGGESTION_MIN = 5
 SUGGESTION_MAX = 10
+MEAL_POOL = 60
 
 _SLOT_SEEDS = {
     "breakfast": "light breakfast",
@@ -134,28 +134,6 @@ _NUTRITION_QUERY = {
 }
 
 
-def preference_query_terms(payload: dict[str, Any]) -> list[str]:
-    """Phrases the retriever must see. Rerank cannot add a dish the query never fetched."""
-    prefs = payload.get("behavioral_preferences") or {}
-    if not isinstance(prefs, dict):
-        prefs = {}
-    bits = _top_terms(prefs.get("ingredient_weights"), limit=2)
-    for food in _clean_strs(payload.get("favorite_foods")):
-        if len(bits) >= 3:
-            break
-        if food not in bits:
-            bits.append(food)
-    for band in _top_terms(prefs.get("nutrition_affinity"), limit=1):
-        phrase = _NUTRITION_QUERY.get(band)
-        if phrase and phrase not in bits:
-            bits.append(phrase)
-    return bits
-
-
-def preference_query_bits(payload: dict[str, Any]) -> str:
-    return " ".join(preference_query_terms(payload))
-
-
 def _nutrition_phrase(payload: dict[str, Any]) -> str:
     prefs = payload.get("behavioral_preferences") or {}
     if not isinstance(prefs, dict):
@@ -179,89 +157,13 @@ def _meal_context(payload: dict[str, Any]) -> str:
     )
 
 
-def _day_index(payload: dict[str, Any]) -> int:
-    """Calendar day. The ingredient window advances with the day, not with the meal."""
-    raw = payload.get("suggestion_date")
-    if raw is None or raw == "":
-        return 0
-    if hasattr(raw, "toordinal"):
-        return raw.toordinal()
-    try:
-        return date.fromisoformat(str(raw)[:10]).toordinal()
-    except ValueError:
-        return 0
-
-
-def _strongest_ingredient(payload: dict[str, Any]) -> str:
-    prefs = payload.get("behavioral_preferences") or {}
-    if not isinstance(prefs, dict):
-        return ""
-    terms = _top_terms(prefs.get("ingredient_weights"), limit=1)
-    if not terms:
-        return ""
-    return terms[0].lower()
-
-
-def _candidate_terms(payload: dict[str, Any]) -> list[str]:
-    """Declared foods, then the heaviest behavior ingredient when it is not already declared."""
-    terms = _clean_strs(payload.get("favorite_foods"))
-    behavior = _strongest_ingredient(payload)
-    if behavior and behavior not in terms:
-        terms.append(behavior)
-    return terms
-
-
-def _seated_terms(payload: dict[str, Any], k: int) -> list[str]:
-    """The same foods for every meal. Only a list longer than k slides forward on the next day."""
-    terms = _candidate_terms(payload)
-    if len(terms) <= k:
-        return terms
-    start = _day_index(payload) % len(terms)
-    return [terms[(start + offset) % len(terms)] for offset in range(k)]
-
-
-def slot_focus_terms(payload: dict[str, Any], k: Optional[int] = None) -> dict[str, list[str]]:
-    """Breakfast, lunch, and dinner search the same foods. The meal seed keeps each retrieval in its meal."""
-    if k is None:
-        k = SUGGESTION_MAX
-    window = _seated_terms(payload, k)
-    return {slot: list(window) for slot in SLOTS}
-
-
 def _slot_seed(payload: dict[str, Any], slot: str) -> str:
     return _build_slot_query(slot, _meal_context(payload))
 
 
-def meal_slot_queries(payload: dict[str, Any]) -> dict[str, list[str]]:
-    """One query per seated food. Foods are not blended into one sentence."""
-    queries: dict[str, list[str]] = {}
-    for slot, terms in slot_focus_terms(payload).items():
-        seed = _slot_seed(payload, slot)
-        if not terms:
-            queries[slot] = [seed]
-            continue
-        slot_queries: list[str] = []
-        for term in terms:
-            focused = f"{seed} {term}".strip()
-            if focused not in slot_queries:
-                slot_queries.append(focused)
-        queries[slot] = slot_queries
-    return queries
-
-
-def merge_search_query(search_query: str, terms: list[str]) -> str:
-    """Keep the user's request first, then add preference phrases it does not already contain."""
-    base = " ".join(str(search_query or "").split())
-    if not base:
-        return ""
-    folded = base.casefold()
-    extra: list[str] = []
-    for term in terms:
-        phrase = " ".join(str(term).split())
-        if phrase and phrase.casefold() not in folded:
-            extra.append(phrase)
-            folded = f"{folded} {phrase.casefold()}"
-    return " ".join([base, *extra])
+def meal_slot_queries(payload: dict[str, Any]) -> dict[str, str]:
+    """One meal query per slot. Ingredient preferences are applied only in rerank."""
+    return {slot: _slot_seed(payload, slot) for slot in SLOTS}
 
 
 def _hit_id(hit: dict[str, Any]) -> Optional[str]:
@@ -371,11 +273,11 @@ def _retrieve_query(
     excluded_ingredients: Optional[list[str]] = None,
     macro_args: Optional[dict[str, float]] = None,
 ) -> list[dict[str, Any]]:
-    """Raw hybrid hits for one query. Each ingredient lane is reranked on its own."""
+    """Meal-only hybrid hits. Ingredient preferences are applied after this pool returns."""
     base: dict[str, Any] = {
         "search_query": query,
         "search_type": "title",
-        "k": CANDIDATE_POOL,
+        "k": MEAL_POOL,
         "user_id": user_id,
     }
     if exclude_recipe_names:
@@ -419,140 +321,25 @@ def _rerank_lane(hits: list[dict[str, Any]], pz: dict[str, Any]) -> list[dict[st
     return hits
 
 
-def _retrieve_lanes(
-    slot: str,
-    terms: list[str],
-    seed: str,
-    diets: list[str],
-    exclude_recipe_ids: list[int],
-    exclude_recipe_names: list[str],
-    user_id: Optional[int] = None,
-    excluded_ingredients: Optional[list[str]] = None,
-    macro_args: Optional[dict[str, float]] = None,
-    pz: Optional[dict[str, Any]] = None,
-) -> list[tuple[str, list[dict[str, Any]]]]:
-    personal = pz or {}
-    labels = terms or [""]
-    lanes: list[tuple[str, list[dict[str, Any]]]] = []
-    for term in labels:
-        query = f"{seed} {term}".strip()
-        hits = _retrieve_query(
-            slot,
-            query,
-            diets,
-            exclude_recipe_ids,
-            exclude_recipe_names,
-            CANDIDATE_POOL,
-            user_id=user_id,
-            excluded_ingredients=excluded_ingredients,
-            macro_args=macro_args,
-        )
-        lanes.append((term, _rerank_lane(hits, personal)))
-    return lanes
-
-
-def _first_unused(hits: list[dict[str, Any]], used: set[str]) -> Optional[str]:
-    for hit in hits:
-        rid = _hit_id(hit)
-        if rid and rid not in used:
-            return rid
-    return None
-
-
-def _matches_any(hit: dict[str, Any], terms: list[str]) -> bool:
-    haystack = _haystack(hit)
-    return any(term_hit(term, haystack) for term in terms if term)
-
-
-def _pull_hits(
-    chosen: list[Optional[str]],
+def _pick_ranked(
     hits: list[dict[str, Any]],
-    used: set[str],
-    terms: list[str],
-) -> None:
-    """Replace an empty ingredient seat. Do not add dishes beyond those seats."""
-    for hit in hits:
-        if None not in chosen:
-            return
-        rid = _hit_id(hit)
-        if not rid or rid in used or _matches_any(hit, terms):
-            continue
-        chosen[chosen.index(None)] = rid
-        used.add(rid)
-
-
-def _append_until(
-    picked: list[str],
-    hits: list[dict[str, Any]],
-    used: set[str],
-    minimum: int,
-    terms: list[str],
-    skip_matching: bool,
-) -> None:
-    for hit in hits:
-        if len(picked) >= minimum:
-            return
-        rid = _hit_id(hit)
-        if not rid or rid in used:
-            continue
-        if skip_matching and _matches_any(hit, terms):
-            continue
-        picked.append(rid)
-        used.add(rid)
-
-
-def _pick_slot(
-    lanes: list[tuple[str, list[dict[str, Any]]]],
-    open_hits: list[dict[str, Any]],
     used: set[str],
     minimum: int = SUGGESTION_MIN,
     maximum: int = SUGGESTION_MAX,
 ) -> list[str]:
-    """One top dish per ingredient, at least `minimum` and at most `maximum`."""
-    terms = [term for term, _hits in lanes if term]
-    chosen: list[Optional[str]] = []
-    for _term, hits in lanes:
-        if len(chosen) >= maximum:
+    """Keep rerank order. Return up to `maximum`, and at least `minimum` when the pool has them."""
+    picked: list[str] = []
+    limit = maximum if len(hits) >= minimum else len(hits)
+    limit = min(limit, maximum)
+    for hit in hits:
+        if len(picked) >= limit:
             break
-        rid = _first_unused(hits, used)
-        chosen.append(rid)
-        if rid:
-            used.add(rid)
-
-    _pull_hits(chosen, open_hits, used, terms)
-    picked = [rid for rid in chosen if rid]
-    if len(picked) < minimum:
-        _append_until(picked, open_hits, used, minimum, terms, skip_matching=True)
-    if len(picked) < minimum:
-        for _term, hits in lanes:
-            _append_until(picked, hits, used, minimum, terms, skip_matching=False)
-            if len(picked) >= minimum:
-                break
-    if len(picked) < minimum:
-        _append_until(picked, open_hits, used, minimum, terms, skip_matching=False)
-    return picked[:maximum]
-
-
-def _winner_count(lanes: list[tuple[str, list[dict[str, Any]]]], used: set[str]) -> int:
-    seen = set(used)
-    count = 0
-    for _term, hits in lanes:
-        rid = _first_unused(hits, seen)
-        if not rid:
+        rid = _hit_id(hit)
+        if not rid or rid in used or rid in picked:
             continue
-        seen.add(rid)
-        count += 1
-    return count
-
-
-def _has_empty_lane(lanes: list[tuple[str, list[dict[str, Any]]]], used: set[str]) -> bool:
-    seen = set(used)
-    for _term, hits in lanes:
-        rid = _first_unused(hits, seen)
-        if not rid:
-            return True
-        seen.add(rid)
-    return False
+        picked.append(rid)
+        used.add(rid)
+    return picked
 
 
 def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
@@ -568,16 +355,6 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         "disliked_ingredients": _clean_strs(payload.get("disliked_ingredients")),
         "behavioral_preferences": payload.get("behavioral_preferences") or {},
     }
-    focused = slot_focus_terms(payload, SUGGESTION_MAX)
-    retrieve_kwargs = {
-        "diets": diets,
-        "exclude_recipe_ids": exclude_ids,
-        "exclude_recipe_names": exclude_names,
-        "user_id": payload.get("user_id"),
-        "excluded_ingredients": pz["excluded_ingredients"],
-        "pz": pz,
-    }
-
     picks: dict[str, list[str]] = {}
     catalogs: dict[str, dict[str, dict[str, Any]]] = {}
     used: set[str] = set()
@@ -588,34 +365,22 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("protein_target"),
             payload.get("primary_goal"),
         )
-        seed = _slot_seed(payload, slot)
-        lanes = _retrieve_lanes(
-            slot,
-            focused[slot],
-            seed,
-            macro_args=macro_args,
-            **retrieve_kwargs,
+        hits = _rerank_lane(
+            _retrieve_query(
+                slot,
+                _slot_seed(payload, slot),
+                diets,
+                exclude_ids,
+                exclude_names,
+                MEAL_POOL,
+                user_id=payload.get("user_id"),
+                excluded_ingredients=pz["excluded_ingredients"],
+                macro_args=macro_args,
+            ),
+            pz,
         )
-        open_hits: list[dict[str, Any]] = []
-        if focused[slot] and (
-            _has_empty_lane(lanes, used) or _winner_count(lanes, used) < SUGGESTION_MIN
-        ):
-            open_hits = _rerank_lane(
-                _retrieve_query(
-                    slot,
-                    seed,
-                    diets,
-                    exclude_ids,
-                    exclude_names,
-                    CANDIDATE_POOL,
-                    user_id=payload.get("user_id"),
-                    excluded_ingredients=pz["excluded_ingredients"],
-                    macro_args=macro_args,
-                ),
-                pz,
-            )
-        picks[slot] = _pick_slot(lanes, open_hits, used)
-        catalogs[slot] = _index_hits([hit for _term, hits in lanes for hit in hits] + open_hits)
+        picks[slot] = _pick_ranked(hits, used)
+        catalogs[slot] = _index_hits(hits)
     locale = normalize_language_code(payload.get("language"))
     wanted_ids = [rid for slot in SLOTS for rid in picks[slot]]
     translations = fetch_recipe_translations(wanted_ids, locale)
