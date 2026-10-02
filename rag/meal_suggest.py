@@ -16,6 +16,8 @@ from rag.recipe_translation import fetch_recipe_translations, overlay_translatio
 logger = logging.getLogger(__name__)
 
 SLOTS = ("breakfast", "lunch", "dinner")
+SUGGESTION_MIN = 5
+SUGGESTION_MAX = 10
 
 _SLOT_SEEDS = {
     "breakfast": "light breakfast",
@@ -177,14 +179,6 @@ def _meal_context(payload: dict[str, Any]) -> str:
     )
 
 
-def _suggestion_k(payload: dict[str, Any]) -> int:
-    try:
-        k = int(payload.get("k") or 5)
-    except (TypeError, ValueError):
-        k = 5
-    return max(1, min(k, 10))
-
-
 def _rotation_origin(payload: dict[str, Any]) -> int:
     """Slide the ingredient window by one seat per slot, and by a full day after that."""
     raw = payload.get("suggestion_date")
@@ -222,7 +216,7 @@ def _candidate_terms(payload: dict[str, Any]) -> list[str]:
 def slot_focus_terms(payload: dict[str, Any], k: Optional[int] = None) -> dict[str, list[str]]:
     """Up to k foods per slot. The window slides one seat per slot when more foods than seats exist."""
     if k is None:
-        k = _suggestion_k(payload)
+        k = SUGGESTION_MAX
     terms = _candidate_terms(payload)
     origin = _rotation_origin(payload)
     focused: dict[str, list[str]] = {}
@@ -489,17 +483,38 @@ def _pull_hits(
         used.add(rid)
 
 
+def _append_until(
+    picked: list[str],
+    hits: list[dict[str, Any]],
+    used: set[str],
+    minimum: int,
+    terms: list[str],
+    skip_matching: bool,
+) -> None:
+    for hit in hits:
+        if len(picked) >= minimum:
+            return
+        rid = _hit_id(hit)
+        if not rid or rid in used:
+            continue
+        if skip_matching and _matches_any(hit, terms):
+            continue
+        picked.append(rid)
+        used.add(rid)
+
+
 def _pick_slot(
     lanes: list[tuple[str, list[dict[str, Any]]]],
     open_hits: list[dict[str, Any]],
-    k: int,
     used: set[str],
+    minimum: int = SUGGESTION_MIN,
+    maximum: int = SUGGESTION_MAX,
 ) -> list[str]:
-    """One top dish per ingredient lane. An empty lane is filled from the plain meal query."""
+    """One top dish per ingredient, at least `minimum` and at most `maximum`."""
     terms = [term for term, _hits in lanes if term]
     chosen: list[Optional[str]] = []
     for _term, hits in lanes:
-        if len(chosen) >= k:
+        if len(chosen) >= maximum:
             break
         rid = _first_unused(hits, used)
         chosen.append(rid)
@@ -507,7 +522,29 @@ def _pick_slot(
             used.add(rid)
 
     _pull_hits(chosen, open_hits, used, terms)
-    return [rid for rid in chosen if rid][:k]
+    picked = [rid for rid in chosen if rid]
+    if len(picked) < minimum:
+        _append_until(picked, open_hits, used, minimum, terms, skip_matching=True)
+    if len(picked) < minimum:
+        for _term, hits in lanes:
+            _append_until(picked, hits, used, minimum, terms, skip_matching=False)
+            if len(picked) >= minimum:
+                break
+    if len(picked) < minimum:
+        _append_until(picked, open_hits, used, minimum, terms, skip_matching=False)
+    return picked[:maximum]
+
+
+def _winner_count(lanes: list[tuple[str, list[dict[str, Any]]]], used: set[str]) -> int:
+    seen = set(used)
+    count = 0
+    for _term, hits in lanes:
+        rid = _first_unused(hits, seen)
+        if not rid:
+            continue
+        seen.add(rid)
+        count += 1
+    return count
 
 
 def _has_empty_lane(lanes: list[tuple[str, list[dict[str, Any]]]], used: set[str]) -> bool:
@@ -521,7 +558,6 @@ def _has_empty_lane(lanes: list[tuple[str, list[dict[str, Any]]]], used: set[str
 
 
 def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
-    k = _suggestion_k(payload)
     dietary = [str(t) for t in _as_list(payload.get("dietary_restrictions")) if t]
     diets = [t for t in dietary if t in _STRICT_DIET_VALUES and t not in {"Alcoholic", "Non-Alcoholic"}]
     exclude_ids = _as_int_ids(payload.get("exclude_recipe_ids") or [])
@@ -534,7 +570,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         "disliked_ingredients": _clean_strs(payload.get("disliked_ingredients")),
         "behavioral_preferences": payload.get("behavioral_preferences") or {},
     }
-    focused = slot_focus_terms(payload, k)
+    focused = slot_focus_terms(payload, SUGGESTION_MAX)
     retrieve_kwargs = {
         "diets": diets,
         "exclude_recipe_ids": exclude_ids,
@@ -563,7 +599,9 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
             **retrieve_kwargs,
         )
         open_hits: list[dict[str, Any]] = []
-        if focused[slot] and _has_empty_lane(lanes, used):
+        if focused[slot] and (
+            _has_empty_lane(lanes, used) or _winner_count(lanes, used) < SUGGESTION_MIN
+        ):
             open_hits = _rerank_lane(
                 _retrieve_query(
                     slot,
@@ -578,7 +616,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
                 pz,
             )
-        picks[slot] = _pick_slot(lanes, open_hits, k, used)
+        picks[slot] = _pick_slot(lanes, open_hits, used)
         catalogs[slot] = _index_hits([hit for _term, hits in lanes for hit in hits] + open_hits)
     locale = normalize_language_code(payload.get("language"))
     wanted_ids = [rid for slot in SLOTS for rid in picks[slot]]

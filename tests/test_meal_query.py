@@ -53,10 +53,10 @@ def test_each_slot_searches_every_seated_food_on_its_own():
     payload = _sample_payload(date(2026, 10, 2))
     queries = meal_slot_queries(payload)
     breakfast = queries["breakfast"]
-    assert len(breakfast) == 5
     prefix = "light breakfast gain weight high protein "
-    assert all(query.startswith(prefix) for query in breakfast)
-    assert all(" " not in query.removeprefix(prefix).strip() for query in breakfast)
+    tails = [query.removeprefix(prefix).strip() for query in breakfast]
+    assert sorted(tails) == ["chicken", "fish", "meat", "pork", "shrimp", "tuna"]
+    assert all(" " not in tail for tail in tails)
 
 
 def test_one_food_yields_its_seat_to_the_next_slot():
@@ -104,17 +104,36 @@ def test_picks_the_top_dish_of_each_ingredient():
         ("shrimp", [_dish("s1", "Shrimp Salad")]),
     ]
     open_hits = [_dish("o1", "Oatmeal"), _dish("c3", "Chicken Omelette")]
-    assert _pick_slot(lanes, open_hits, 5, set()) == ["c1", "m1", "p1", "o1", "s1"]
+    assert _pick_slot(lanes, open_hits, set()) == ["c1", "m1", "p1", "o1", "s1"]
 
 
 def test_a_used_winner_falls_through_to_the_next_dish_in_that_lane():
     lanes = [("chicken", [_dish("c1", "Chicken Stew"), _dish("c2", "Chicken Rice")])]
-    assert _pick_slot(lanes, [], 1, {"c1"}) == ["c2"]
+    assert _pick_slot(lanes, [], {"c1"}, minimum=1, maximum=1) == ["c2"]
 
 
-def test_a_full_lane_does_not_fill_the_other_seats():
+def test_four_ingredient_winners_are_topped_up_to_five():
+    lanes = [
+        ("chicken", [_dish("c1", "Chicken Stew"), _dish("c2", "Chicken Rice")]),
+        ("tuna", [_dish("t1", "Tuna Salad")]),
+        ("shrimp", [_dish("s1", "Shrimp Noodles")]),
+        ("fish", [_dish("f1", "Baked Fish")]),
+    ]
+    open_hits = [_dish("o1", "Oatmeal"), _dish("o2", "Yogurt")]
+    assert _pick_slot(lanes, open_hits, set()) == ["c1", "t1", "s1", "f1", "o1"]
+
+
+def test_more_than_ten_foods_keep_ten_seats():
+    foods = [f"food{index}" for index in range(12)]
+    payload = {"favorite_foods": foods, "suggestion_date": "2026-10-02"}
+    focused = slot_focus_terms(payload)
+    assert len(focused["breakfast"]) == 10
+    assert focused["breakfast"][1:] == focused["lunch"][:-1]
+
+
+def test_a_short_list_repeats_a_lane_only_to_reach_five():
     lanes = [("chicken", [_dish(f"c{index}", f"Chicken {index}") for index in range(5)])]
-    assert _pick_slot(lanes, [], 5, set()) == ["c0"]
+    assert _pick_slot(lanes, [], set()) == ["c0", "c1", "c2", "c3", "c4"]
 
 
 def test_chat_query_keeps_the_ingredient_on_hand_and_adds_the_strongest_preference():
