@@ -1957,7 +1957,7 @@ def candidate_reply_node(state: SystemState):
         name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
         liked = (r.get("personalization") or {}).get("liked_matches") or []
-        note = f" — matches user likes: {', '.join(liked)}" if liked else ""
+        note = f" — saved favorite food: {', '.join(liked)}" if liked else ""
         lines.append(f"{i}. [{name}]({rid}){note}")
     candidates_str = "\n".join(lines)
 

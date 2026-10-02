@@ -137,9 +137,13 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
     Rules:
     - Never auto-pick one dish as "the" answer.
     - Do not dump full ingredient lists or full steps here.
-    - Some CANDIDATES end with "matches user likes: X". For those only, add one short clause on why it
-      is listed (e.g. "because you like chicken"). Never claim a preference for a dish without that note,
-      and never repeat the note's wording literally.
+    - Ingredients the user says they HAVE, are USING, or want to cook WITH this turn are search
+      criteria only. Never describe those as a like, a favorite, or a preference.
+    - A CANDIDATE may end with "saved favorite food: X". That note is a standing saved favorite,
+      separate from whatever ingredient they happen to have right now. For those candidates only,
+      you may add one short clause such as "also one of your saved favorites: chicken".
+      Do not use "because you like X" for an ingredient they only said they have.
+      Never claim a like for a dish that has no "saved favorite food" note, and never copy the note literally.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
@@ -893,8 +897,10 @@ profile_refine_prompt = ChatPromptTemplate.from_messages([
       remove one only when the user says they no longer follow it.
     - excluded_ingredients (allergies / never include): keep all current items and ADD new
       allergies or hard exclusions the user mentions.
-    - favorite_foods / disliked_ingredients: add items the user clearly likes / dislikes;
-      remove an item only when the user explicitly reverses it.
+    - favorite_foods / disliked_ingredients: add an item only when the user clearly says they
+      like, love, prefer, or dislike it. "I have X", "I've got some X", "I'm using X", or asking
+      for recipes with X means the ingredient is on hand for this search — do NOT add it to
+      favorite_foods or disliked_ingredients. Remove an item only when the user explicitly reverses it.
     - List items: short lowercase ingredient or food names, no duplicates.
 
     CURRENT PROFILE (JSON):
