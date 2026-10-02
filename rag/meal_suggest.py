@@ -179,19 +179,17 @@ def _meal_context(payload: dict[str, Any]) -> str:
     )
 
 
-def _rotation_origin(payload: dict[str, Any]) -> int:
-    """Slide the ingredient window by one seat per slot, and by a full day after that."""
+def _day_index(payload: dict[str, Any]) -> int:
+    """Calendar day. The ingredient window advances with the day, not with the meal."""
     raw = payload.get("suggestion_date")
     if raw is None or raw == "":
         return 0
     if hasattr(raw, "toordinal"):
-        ordinal = raw.toordinal()
-    else:
-        try:
-            ordinal = date.fromisoformat(str(raw)[:10]).toordinal()
-        except ValueError:
-            return 0
-    return ordinal * len(SLOTS)
+        return raw.toordinal()
+    try:
+        return date.fromisoformat(str(raw)[:10]).toordinal()
+    except ValueError:
+        return 0
 
 
 def _strongest_ingredient(payload: dict[str, Any]) -> str:
@@ -213,21 +211,21 @@ def _candidate_terms(payload: dict[str, Any]) -> list[str]:
     return terms
 
 
+def _seated_terms(payload: dict[str, Any], k: int) -> list[str]:
+    """The same foods for every meal. Only a list longer than k slides forward on the next day."""
+    terms = _candidate_terms(payload)
+    if len(terms) <= k:
+        return terms
+    start = _day_index(payload) % len(terms)
+    return [terms[(start + offset) % len(terms)] for offset in range(k)]
+
+
 def slot_focus_terms(payload: dict[str, Any], k: Optional[int] = None) -> dict[str, list[str]]:
-    """Up to k foods per slot. The window slides one seat per slot when more foods than seats exist."""
+    """Breakfast, lunch, and dinner search the same foods. The meal seed keeps each retrieval in its meal."""
     if k is None:
         k = SUGGESTION_MAX
-    terms = _candidate_terms(payload)
-    origin = _rotation_origin(payload)
-    focused: dict[str, list[str]] = {}
-    for index, slot in enumerate(SLOTS):
-        if not terms:
-            focused[slot] = []
-            continue
-        width = min(k, len(terms))
-        start = (origin + index) % len(terms)
-        focused[slot] = [terms[(start + offset) % len(terms)] for offset in range(width)]
-    return focused
+    window = _seated_terms(payload, k)
+    return {slot: list(window) for slot in SLOTS}
 
 
 def _slot_seed(payload: dict[str, Any], slot: str) -> str:

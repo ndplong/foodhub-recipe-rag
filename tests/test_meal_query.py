@@ -59,21 +59,17 @@ def test_each_slot_searches_every_seated_food_on_its_own():
     assert all(" " not in tail for tail in tails)
 
 
-def test_one_food_yields_its_seat_to_the_next_slot():
-    focused = slot_focus_terms(_sample_payload(date(2026, 10, 2)), 5)
-    breakfast, lunch, dinner = focused["breakfast"], focused["lunch"], focused["dinner"]
-    assert breakfast[1:] == lunch[:-1]
-    assert lunch[1:] == dinner[:-1]
-    assert set(breakfast) | set(lunch) | set(dinner) == {
-        "chicken",
-        "meat",
-        "pork",
-        "tuna",
-        "shrimp",
-        "fish",
-    }
-    next_day = slot_focus_terms(_sample_payload(date(2026, 10, 2) + timedelta(days=1)), 5)
-    assert next_day["breakfast"] != breakfast
+def test_every_meal_searches_the_same_foods_with_its_own_seed():
+    payload = _sample_payload(date(2026, 10, 2))
+    queries = meal_slot_queries(payload)
+    def tails(slot: str, seed: str) -> list[str]:
+        return [query.removeprefix(seed).strip() for query in queries[slot]]
+
+    breakfast = tails("breakfast", "light breakfast gain weight high protein")
+    lunch = tails("lunch", "balanced lunch gain weight high protein")
+    dinner = tails("dinner", "satisfying dinner gain weight high protein")
+    assert breakfast == lunch == dinner
+    assert breakfast[0] == "chicken"
 
 
 def test_fewer_foods_than_seats_search_each_food_once():
@@ -123,12 +119,16 @@ def test_four_ingredient_winners_are_topped_up_to_five():
     assert _pick_slot(lanes, open_hits, set()) == ["c1", "t1", "s1", "f1", "o1"]
 
 
-def test_more_than_ten_foods_keep_ten_seats():
+def test_more_than_ten_foods_keep_the_same_ten_seats_all_day():
     foods = [f"food{index}" for index in range(12)]
-    payload = {"favorite_foods": foods, "suggestion_date": "2026-10-02"}
-    focused = slot_focus_terms(payload)
+    day = date(2026, 10, 2)
+    focused = slot_focus_terms({"favorite_foods": foods, "suggestion_date": day.isoformat()})
+    assert focused["breakfast"] == focused["lunch"] == focused["dinner"]
     assert len(focused["breakfast"]) == 10
-    assert focused["breakfast"][1:] == focused["lunch"][:-1]
+    next_day = slot_focus_terms({"favorite_foods": foods, "suggestion_date": (day + timedelta(days=1)).isoformat()})
+    assert next_day["breakfast"] != focused["breakfast"]
+    assert next_day["breakfast"][0] == focused["breakfast"][1]
+    assert next_day["lunch"] == next_day["dinner"] == next_day["breakfast"]
 
 
 def test_a_short_list_repeats_a_lane_only_to_reach_five():
