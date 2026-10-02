@@ -230,6 +230,7 @@ def search_recipes_batch(
                 ],
                 query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
                 limit=pool,
+                with_payload=True,
             )
         )
     responses = qdrant_client.query_batch_points(
