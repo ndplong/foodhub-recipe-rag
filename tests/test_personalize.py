@@ -17,7 +17,7 @@ def test_behavior_boosts_a_matching_ingredient_above_a_higher_semantic_hit():
     ranked = personalize_rerank(
         [
             _hit("Plain Rice", 1.0, ["rice"]),
-            _hit("Chicken Soup", 0.7, ["chicken", "soup"]),
+            _hit("Chicken Soup", 0.85, ["chicken", "soup"]),
         ],
         preferred_terms=[],
         disliked_ingredients=[],
@@ -26,6 +26,19 @@ def test_behavior_boosts_a_matching_ingredient_above_a_higher_semantic_hit():
     assert ranked[0]["RecipeName"] == "Chicken Soup"
     assert ranked[0]["personalization"]["matches"][0]["facet"] == "ingredient"
     assert ranked[0]["personalization"]["matches"][0]["value"] == "chicken"
+
+
+def test_a_large_relevance_gap_beats_a_full_ingredient_match():
+    ranked = personalize_rerank(
+        [
+            _hit("Plain Rice", 1.0, ["rice"]),
+            _hit("Chicken Soup", 0.60, ["chicken", "soup"]),
+        ],
+        preferred_terms=[],
+        disliked_ingredients=[],
+        behavioral_preferences={"ingredient_weights": {"chicken": 4.0}},
+    )
+    assert ranked[0]["RecipeName"] == "Plain Rice"
 
 
 def test_explicit_dislike_still_penalizes():

@@ -11,7 +11,9 @@ MATCH_MIN_CONTRIBUTION = 0.02
 LIKE_BONUS = 0.15
 LIKE_CAP = 0.30
 DISLIKE_PENALTY = 0.25
-INGREDIENT_SCALE = 0.40
+# Unique scale that maximizes the worst-case margin on the 100-case policy
+# in eval/run_weight_calibration.py. A higher scale lets a weak meal match win.
+INGREDIENT_SCALE = 0.22
 DIET_SCALE = 0.15
 NUTRITION_SCALE = 0.15
 
