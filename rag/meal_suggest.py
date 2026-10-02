@@ -1,14 +1,13 @@
-"""Stateless daily meal suggestions: hybrid retrieve + one LLM pick."""
+"""Stateless daily meal suggestions: hybrid retrieve, then reranked top-k per slot."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any, Iterable, Optional
 
+from rag.components.explanations import recommendation_reason
 from rag.components.language import normalize_language_code
-from rag.components.models import small_llm
-from rag.components.prompts import meal_day_pick_prompt
-from rag.components.state import DayMealPicks
+from rag.components.personalize import CANDIDATE_POOL
 from rag.components.tools import suggest_recipe
 from rag.components.profile import slot_macro_args
 from rag.recipe_translation import fetch_recipe_translations, overlay_translation
@@ -121,48 +120,7 @@ def _hit_title(hit: dict[str, Any]) -> str:
     )
 
 
-def _format_candidates(hits: list[dict[str, Any]]) -> str:
-    lines = []
-    for hit in hits:
-        rid = _hit_id(hit)
-        if not rid:
-            continue
-        diets = hit.get("dietary_restrictions") or []
-        diet_str = ", ".join(str(d) for d in diets) if diets else "none"
-        macros = ""
-        try:
-            if hit.get("calories_kcal") is not None:
-                macros += f" | kcal={round(float(hit['calories_kcal']))}"
-            if hit.get("protein_g") is not None:
-                macros += f" | protein={round(float(hit['protein_g']))}g"
-        except (TypeError, ValueError):
-            macros = ""
-        liked = (hit.get("personalization") or {}).get("liked_matches") or []
-        liked_str = f" | matches_likes={', '.join(liked)}" if liked else ""
-        disliked = (hit.get("personalization") or {}).get("disliked_matches") or []
-        disliked_str = f" | contains_dislikes={', '.join(disliked)}" if disliked else ""
-        lines.append(f"- id={rid} | {_hit_title(hit)} | diets={diet_str}{macros}{liked_str}")
-    return "\n".join(lines) if lines else "(no candidates)"
-
-
-def _profile_str(payload: dict[str, Any]) -> str:
-    dietary = [str(t) for t in _as_list(payload.get("dietary_restrictions")) if t]
-    likes = _clean_strs(payload.get("favorite_foods"))
-    dislikes = _clean_strs(payload.get("disliked_ingredients"))
-    return "\n".join(
-        [
-            f"Dietary restrictions: {', '.join(dietary) if dietary else 'none'}",
-            f"Primary goal: {payload.get('primary_goal') or 'none'}",
-            f"Calorie target (per DAY): {payload.get('calorie_target') or 'none'}",
-            f"Protein target (per DAY): {payload.get('protein_target') or 'none'}",
-            f"Likes: {', '.join(likes) if likes else 'none'}",
-            f"Dislikes (avoid if possible): {', '.join(dislikes) if dislikes else 'none'}",
-            f"Language: {payload.get('language') or 'en'}",
-        ]
-    )
-
-
-def _to_recipe_item(hit: dict[str, Any]) -> dict[str, Any]:
+def _to_recipe_item(hit: dict[str, Any], language: str | None = None) -> dict[str, Any]:
     servings = hit.get("estimated_servings")
     if servings is None:
         servings = hit.get("servings")
@@ -209,6 +167,10 @@ def _to_recipe_item(hit: dict[str, Any]) -> dict[str, Any]:
         "estimated_servings": servings,
         "mapped_ingredients": mapped,
         "dietary_restrictions": list(hit.get("dietary_restrictions") or []),
+        "recommendation_reason": recommendation_reason(
+            (hit.get("personalization") or {}).get("matches") or [],
+            language,
+        ),
     }
 
 
@@ -251,7 +213,7 @@ def _retrieve_slot(
     base: dict[str, Any] = {
         "search_query": query,
         "search_type": "title",
-        "k": max(k * 4, 20),
+        "k": CANDIDATE_POOL,
         "user_id": user_id,
     }
     if exclude_recipe_names:
@@ -299,42 +261,18 @@ def _fill_from_rank(
 
 
 def _pick_ids(
-    payload: dict[str, Any],
     by_slot: dict[str, list[dict[str, Any]]],
     k: int,
 ) -> dict[str, list[str]]:
+    """Take the reranked order. Skip ids already used by an earlier slot."""
     ranked = {
         slot: [rid for rid in (_hit_id(hit) for hit in hits) if rid]
         for slot, hits in by_slot.items()
     }
     used: set[str] = set()
-    picked: dict[str, list[str]] = {slot: [] for slot in SLOTS}
-
-    try:
-        chain = meal_day_pick_prompt | small_llm.with_structured_output(DayMealPicks)
-        result: DayMealPicks = chain.invoke(
-            {
-                "k": k,
-                "profile_str": _profile_str(payload),
-                "breakfast_candidates": _format_candidates(by_slot["breakfast"]),
-                "lunch_candidates": _format_candidates(by_slot["lunch"]),
-                "dinner_candidates": _format_candidates(by_slot["dinner"]),
-            }
-        )
-        valid = {slot: set(ranked[slot]) for slot in SLOTS}
-        for slot in SLOTS:
-            for raw in getattr(result, slot, []) or []:
-                rid = str(raw).strip()
-                if rid in valid[slot] and rid not in used:
-                    picked[slot].append(rid)
-                    used.add(rid)
-                if len(picked[slot]) >= k:
-                    break
-    except Exception:
-        logger.exception("LLM meal-day pick failed; falling back to retrieval rank")
-
+    picked: dict[str, list[str]] = {}
     for slot in SLOTS:
-        picked[slot] = _fill_from_rank(k, ranked[slot], picked[slot], used)
+        picked[slot] = _fill_from_rank(k, ranked[slot], [], used)
     return picked
 
 
@@ -357,6 +295,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         "excluded_ingredients": _clean_strs(payload.get("excluded_ingredients")),
         "preferred_terms": _clean_strs(payload.get("favorite_foods")),
         "disliked_ingredients": _clean_strs(payload.get("disliked_ingredients")),
+        "behavioral_preferences": payload.get("behavioral_preferences") or {},
     }
 
     by_slot: dict[str, list[dict[str, Any]]] = {}
@@ -378,7 +317,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
             ),
         )
 
-    picks = _pick_ids(payload, by_slot, k)
+    picks = _pick_ids(by_slot, k)
     catalogs = {slot: _index_hits(by_slot[slot]) for slot in SLOTS}
     locale = normalize_language_code(payload.get("language"))
     wanted_ids = [rid for slot in SLOTS for rid in picks[slot]]
@@ -390,7 +329,7 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         for rid in picks[slot]:
             hit = catalogs[slot].get(rid)
             if hit:
-                item = _to_recipe_item(hit)
+                item = _to_recipe_item(hit, locale)
                 trans = None
                 try:
                     trans = translations.get(int(rid))

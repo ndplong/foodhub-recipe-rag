@@ -10,7 +10,6 @@ from .models import (
 from .state import (
     SystemState,
     RecipeConstraints,
-    RecipeSelection,
     SingleModification,
     RecipeModifications,
     ModificationStrategyOptions,
@@ -33,7 +32,6 @@ from .prompts import (
     candidate_reply_prompt,
     need_selection_prompt,
     extraction_prompt,
-    recipe_selection_prompt,
     discuss_prompt,
     generation_prompt_title,
     generation_prompt_ingredients,
@@ -47,6 +45,7 @@ from .prompts import (
     rejection_prompt,
 )
 from .profile import get_profile, build_personalization, format_profile_for_prompt, format_substitution_prefs
+from .explanations import recommendation_reason
 from config import INGREDIENT_COLLECTION_NAME
 from .language import (
     is_vietnamese,
@@ -1909,7 +1908,7 @@ def companion_response_node(state: SystemState):
     return {"messages": [response], "phase": "gather"}
 
 def reorder_candidates_node(state: SystemState):
-    """Light LLM reorder for ingredient search; keep the full shortlist (no collapse)."""
+    """Keep the reranked shortlist order. Does not ask an LLM to move a recipe."""
     print("--- NODE: REORDERING CANDIDATES ---")
     recipes = list(state.get("retrieved_recipes") or [])
     if not recipes:
@@ -1920,34 +1919,6 @@ def reorder_candidates_node(state: SystemState):
             "current_recipe_ingredients": [],
             "phase": "await_selection",
         }
-
-    if state.get("search_type") != "title" and len(recipes) > 1:
-        options_list = []
-        for i, r in enumerate(recipes):
-            name = r.get("RecipeName", "")
-            raw_ings = r.get("ingredients", [])
-            ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
-            options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
-        options_str = "\n\n".join(options_list)
-        try:
-            chain = recipe_selection_prompt | small_llm.with_structured_output(
-                RecipeSelection,
-                method="json_schema",
-                strict=True,
-            )
-            selection = chain.invoke({
-                "options_str": options_str,
-                "user_profile_str": format_profile_for_prompt(state),
-                "turn_diets": ", ".join(state.get("diets") or []) or "None",
-                "turn_excluded_ingredients": ", ".join(state.get("excluded_ingredients") or []) or "None",
-                "chat_history": _recent_humans(state, 2),
-            })
-            best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
-            selected = recipes.pop(best_idx)
-            recipes.insert(0, selected)
-        except Exception as e:
-            print(f"--- REORDER WARNING: {e} ---")
-            traceback.print_exc()
 
     notes = _criteria_notes(state, recipes)
     return {
@@ -2199,6 +2170,7 @@ def retrieve_recipes_node(state: dict):
             "user_id": state.get("user_id"),
             "preferred_terms": pz["preferred_terms"],
             "disliked_ingredients": pz["disliked_ingredients"],
+            "behavioral_preferences": state.get("behavioral_preferences") or {},
             "k": 5,
         }
         if stage["macros"]:
@@ -2225,6 +2197,10 @@ def retrieve_recipes_node(state: dict):
         if title and title not in seen_titles:
             updated_past_suggestions.append(title)
             seen_titles.add(title)
+        recipe["recommendation_reason"] = recommendation_reason(
+            (recipe.get("personalization") or {}).get("matches") or [],
+            state.get("user_language"),
+        )
 
     return {
         "retrieved_recipes": results,

@@ -56,6 +56,7 @@ class ChatRequest(BaseModel):
     selected_option_index: Optional[int] = None
     user_id: Optional[int] = None
     language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
+    behavioral_preferences: Optional[dict[str, Any]] = None
 
 
 class WelcomeRequest(BaseModel):
@@ -89,6 +90,12 @@ class RecipeItem(BaseModel):
     estimated_servings: Optional[int] = None
     mapped_ingredients: list[dict] = []
     dietary_restrictions: list[str] = []
+    recommendation_reason: Optional[str] = None
+
+
+class RecipeReason(BaseModel):
+    recipe_id: str
+    reason: str
 
 
 class ChatResponse(BaseModel):
@@ -96,6 +103,7 @@ class ChatResponse(BaseModel):
     reply: str
     phase: str = "gather"
     options: Optional[list[dict]] = None
+    recipe_reasons: list[RecipeReason] = []
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
     usage: Optional[dict] = None
@@ -164,6 +172,7 @@ class MealDaySuggestRequest(BaseModel):
     exclude_recipe_names: list[str] = []
     k: int = Field(default=5, ge=1, le=10)
     user_id: Optional[int] = None
+    behavioral_preferences: Optional[dict[str, Any]] = None
 
 
 class MealDaySuggestResponse(BaseModel):

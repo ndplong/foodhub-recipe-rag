@@ -118,6 +118,7 @@ class SystemState(MessagesState):
     user_language: Optional[str]
     user_id: Optional[int]
     user_profile: Dict[str, Any]
+    behavioral_preferences: Optional[Dict[str, Any]]
     profile_updates: Optional[Dict[str, Any]]
     phase: Optional[PhaseLiteral]
     mode: str  # legacy compat: suggest | modify | clarify | discuss | candidates | detail

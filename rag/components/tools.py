@@ -9,8 +9,8 @@ from .models import (
 from config import INGREDIENT_COLLECTION_NAME, RECIPE_COLLECTION_NAME
 from .state import STRICT_DIETS
 from rag.recipe_sync import visibility_filter
+from rag.components.personalize import CANDIDATE_POOL, has_behavior, personalize_rerank
 from functools import lru_cache
-import re
 
 _NEGATIVE_DIET_TAGS = {"Non-Alcoholic": "Alcoholic"}
 
@@ -44,23 +44,6 @@ def parse_quantity(quantity_str: str) -> float:
 def _encode_query(text: str):
     return embedding_model.encode([text], return_dense=True, return_sparse=True, return_colbert_vecs=False)
 
-def _term_hit(term: str, haystack: str) -> bool:
-    return bool(re.search(rf"\b{re.escape(term.lower())}", haystack))
-
-def _personalize_rerank(results, preferred_terms, disliked_ingredients,
-                        like_bonus=0.15, like_cap=0.30, dislike_penalty=0.25):
-    top = max((r.get("relevance_score") or 0) for r in results) or 1.0
-    for r in results:
-        ner = r.get("ner") or r.get("ingredients") or []
-        hay = f"{r.get('RecipeName', '')} {' '.join(map(str, ner))}".lower()
-        liked = [t for t in (preferred_terms or []) if t and _term_hit(t, hay)]
-        disliked = [t for t in (disliked_ingredients or []) if t and _term_hit(t, hay)]
-        base = (r.get("relevance_score") or 0) / top
-        r["personalization"] = {"liked_matches": liked, "disliked_matches": disliked}
-        r["final_score"] = (base + min(len(liked) * like_bonus, like_cap)
-                            - len(disliked) * dislike_penalty)
-    return sorted(results, key=lambda r: r["final_score"], reverse=True)
-
 @tool
 def suggest_recipe(
     search_query: str,
@@ -77,6 +60,7 @@ def suggest_recipe(
     user_id: Optional[int] = None,
     preferred_terms: Optional[List[str]] = None,
     disliked_ingredients: Optional[List[str]] = None,
+    behavioral_preferences: Optional[Dict[str, Any]] = None,
     k: int = 10
 ):
     """
@@ -172,15 +156,15 @@ def suggest_recipe(
         exact=False
     )
 
-    personalize = bool(preferred_terms or disliked_ingredients)
-    fetch_k = k * 3 if personalize else k
+    personalize = bool(preferred_terms or disliked_ingredients or has_behavior(behavioral_preferences))
+    pool = max(CANDIDATE_POOL, k)
 
     if search_type == "ingredients":
         dense_search_query = f"Recipe containing the following ingredients: {search_query}"
-        prefetch_limit = max(k * 4, 20, fetch_k)
+        prefetch_limit = max(k * 4, pool)
     else:
         dense_search_query = f"Recipe for {search_query}"
-        prefetch_limit = max(k, fetch_k)
+        prefetch_limit = pool
 
     # --- 2. EMBED THE QUERY INTO HYBRID VECTORS ---
     encoded_query = _encode_query(dense_search_query)
@@ -212,7 +196,7 @@ def suggest_recipe(
             )
         ],
         query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
-        limit=fetch_k
+        limit=pool
     )
     
     # --- 4. FORMAT RESULTS ---
@@ -233,8 +217,11 @@ def suggest_recipe(
         return []
 
     if personalize:
-        formatted_results = _personalize_rerank(
-            formatted_results, preferred_terms, disliked_ingredients,
+        formatted_results = personalize_rerank(
+            formatted_results,
+            preferred_terms,
+            disliked_ingredients,
+            behavioral_preferences,
         )
     formatted_results = formatted_results[:k]
     

@@ -88,6 +88,7 @@ def _hydrate_chat_inputs(payload: dict[str, Any]) -> dict[str, Any]:
             "user_profile": profile,
             "user_id": payload.get("user_id"),
             "user_language": reply_language,
+            "behavioral_preferences": payload.get("behavioral_preferences") or {},
         }
     )
 
@@ -177,6 +178,20 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _recipe_reasons(state: dict[str, Any]) -> list[dict[str, str]]:
+    recipes = state.get("candidate_recipes") or state.get("retrieved_recipes") or []
+    reasons: list[dict[str, str]] = []
+    for recipe in recipes:
+        if not isinstance(recipe, dict):
+            continue
+        reason = recipe.get("recommendation_reason")
+        recipe_id = recipe.get("recipe_id") or recipe.get("RecipeId")
+        if not reason or recipe_id is None:
+            continue
+        reasons.append({"recipe_id": str(recipe_id), "reason": str(reason)})
+    return reasons
+
+
 def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     thread_id = _thread_id(payload)
     user_text = str(payload.get("message") or "")
@@ -223,6 +238,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         "reply": reply,
         "phase": state.get("phase") or "gather",
         "options": state.get("pending_modification_options") or None,
+        "recipe_reasons": _recipe_reasons(state),
         **_context_payload(state),
     }
 
