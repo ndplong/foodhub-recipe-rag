@@ -103,6 +103,71 @@ def _build_slot_query(slot: str, extra: str) -> str:
     return f"{seed} {extra}".strip()
 
 
+def _top_terms(weights: Any, limit: int, min_ratio: float = 0.5) -> list[str]:
+    """Keep the heaviest labels. Drop a label far below the strongest one."""
+    if not isinstance(weights, dict) or limit <= 0:
+        return []
+    scored: list[tuple[str, float]] = []
+    for key, value in weights.items():
+        name = " ".join(str(key).split()).strip()
+        try:
+            weight = float(value)
+        except (TypeError, ValueError):
+            continue
+        if name and weight > 0:
+            scored.append((name, weight))
+    if not scored:
+        return []
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    ceiling = scored[0][1]
+    return [name for name, weight in scored if weight >= ceiling * min_ratio][:limit]
+
+
+_NUTRITION_QUERY = {
+    "high_protein": "high protein",
+    "low_calorie": "low calorie",
+    "high_carb": "high carb",
+    "low_fat": "low fat",
+}
+
+
+def preference_query_terms(payload: dict[str, Any]) -> list[str]:
+    """Phrases the retriever must see. Rerank cannot add a dish the query never fetched."""
+    prefs = payload.get("behavioral_preferences") or {}
+    if not isinstance(prefs, dict):
+        prefs = {}
+    bits = _top_terms(prefs.get("ingredient_weights"), limit=2)
+    for food in _clean_strs(payload.get("favorite_foods")):
+        if len(bits) >= 3:
+            break
+        if food not in bits:
+            bits.append(food)
+    for band in _top_terms(prefs.get("nutrition_affinity"), limit=1):
+        phrase = _NUTRITION_QUERY.get(band)
+        if phrase and phrase not in bits:
+            bits.append(phrase)
+    return bits
+
+
+def preference_query_bits(payload: dict[str, Any]) -> str:
+    return " ".join(preference_query_terms(payload))
+
+
+def merge_search_query(search_query: str, terms: list[str]) -> str:
+    """Keep the user's request first, then add preference phrases it does not already contain."""
+    base = " ".join(str(search_query or "").split())
+    if not base:
+        return ""
+    folded = base.casefold()
+    extra: list[str] = []
+    for term in terms:
+        phrase = " ".join(str(term).split())
+        if phrase and phrase.casefold() not in folded:
+            extra.append(phrase)
+            folded = f"{folded} {phrase.casefold()}"
+    return " ".join([base, *extra])
+
+
 def _hit_id(hit: dict[str, Any]) -> Optional[str]:
     raw = hit.get("RecipeId") or hit.get("recipe_id")
     if raw is None:
@@ -286,6 +351,9 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         dietary,
         payload.get("primary_goal"),
         hard_diet,
+    )
+    extra_query = " ".join(
+        part for part in (extra_query, preference_query_bits(payload)) if part
     )
     diets = [t for t in dietary if t in _STRICT_DIET_VALUES and t not in {"Alcoholic", "Non-Alcoholic"}]
     exclude_ids = _as_int_ids(payload.get("exclude_recipe_ids") or [])
