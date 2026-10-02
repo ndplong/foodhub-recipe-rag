@@ -7,8 +7,9 @@ from typing import Any, Iterable, Optional
 
 from rag.components.explanations import recommendation_reason
 from rag.components.language import normalize_language_code
-from rag.components.personalize import CANDIDATE_POOL, has_behavior, personalize_rerank
-from rag.components.tools import suggest_recipe
+from rag.components.constrained_retrieve import retrieval_lanes, search_with_preferences
+from rag.components.personalize import CANDIDATE_POOL
+from rag.components.tools import search_recipes_batch
 from rag.components.profile import slot_macro_args
 from rag.recipe_translation import fetch_recipe_translations, overlay_translation
 
@@ -193,10 +194,10 @@ def merge_search_query(search_query: str, terms: list[str]) -> str:
     return " ".join([base, *extra])
 
 
-def meal_slot_queries(payload: dict[str, Any]) -> dict[str, str]:
-    """Meal text first, then the preference phrases, in one Qdrant query."""
+def meal_slot_queries(payload: dict[str, Any]) -> dict[str, list[str]]:
+    """Meal text first. Each preference is its own query, still starting with that meal."""
     terms = preference_query_terms(payload)
-    return {slot: merge_search_query(_slot_seed(payload, slot), terms) for slot in SLOTS}
+    return {slot: retrieval_lanes(_slot_seed(payload, slot), terms) for slot in SLOTS}
 
 
 def _hit_id(hit: dict[str, Any]) -> Optional[str]:
@@ -295,9 +296,53 @@ def _index_hits(hits: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
-def _retrieve_query(
+def _filter_args(
+    diets: list[str],
+    exclude_recipe_ids: list[int],
+    exclude_recipe_names: list[str],
+    user_id: Optional[int],
+    excluded_ingredients: Optional[list[str]],
+    macro_args: Optional[dict[str, float]],
+    limit: int,
+) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "search_type": "title",
+        "k": limit,
+        "user_id": user_id,
+    }
+    if exclude_recipe_names:
+        args["past_suggestions"] = exclude_recipe_names
+    if exclude_recipe_ids:
+        args["exclude_recipe_ids"] = exclude_recipe_ids
+    if diets:
+        args["diets"] = diets
+    if excluded_ingredients:
+        args["excluded_ingredients"] = excluded_ingredients
+    if macro_args:
+        args.update(macro_args)
+    return args
+
+
+def _merge_short_lanes(
+    first: list[list[dict[str, Any]]],
+    second: list[list[dict[str, Any]]],
+    indexes: list[int],
+    limit: int,
+) -> list[list[dict[str, Any]]]:
+    merged = [list(group) for group in first]
+    for offset, index in enumerate(indexes):
+        seen = {_hit_id(hit) for hit in merged[index] if _hit_id(hit)}
+        for hit in second[offset] if offset < len(second) else []:
+            rid = _hit_id(hit)
+            if rid and rid not in seen and len(merged[index]) < limit:
+                seen.add(rid)
+                merged[index].append(hit)
+    return merged
+
+
+def _retrieve_batch(
     slot: str,
-    query: str,
+    queries: list[str],
     diets: list[str],
     exclude_recipe_ids: list[int],
     exclude_recipe_names: list[str],
@@ -305,53 +350,37 @@ def _retrieve_query(
     excluded_ingredients: Optional[list[str]] = None,
     macro_args: Optional[dict[str, float]] = None,
     limit: int = CANDIDATE_POOL,
-) -> list[dict[str, Any]]:
-    """Hybrid hits for one query. The pool stays small because preferences are already in the text."""
-    base: dict[str, Any] = {
-        "search_query": query,
-        "search_type": "title",
-        "k": limit,
-        "user_id": user_id,
-    }
-    if exclude_recipe_names:
-        base["past_suggestions"] = exclude_recipe_names
-    if exclude_recipe_ids:
-        base["exclude_recipe_ids"] = exclude_recipe_ids
-    if diets:
-        base["diets"] = diets
-    if excluded_ingredients:
-        base["excluded_ingredients"] = excluded_ingredients
-
-    attempts = [{**base, **macro_args}, base] if macro_args else [base]
-    hits: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for args in attempts:
-        try:
-            results = suggest_recipe.invoke(args)
-        except Exception:
-            logger.exception("Hybrid retrieve failed for slot=%s query=%r", slot, query)
-            results = []
-        for hit in results or []:
-            rid = _hit_id(hit) if isinstance(hit, dict) else None
-            if rid and rid not in seen:
-                seen.add(rid)
-                hits.append(hit)
-        if len(hits) >= limit:
-            break
-    return hits
-
-
-def _rerank_lane(hits: list[dict[str, Any]], pz: dict[str, Any]) -> list[dict[str, Any]]:
-    if not hits:
+) -> list[list[dict[str, Any]]]:
+    """One Qdrant batch for every lane. A short macro lane is filled by a second batch."""
+    if not queries:
         return []
-    if pz.get("preferred_terms") or pz.get("disliked_ingredients") or has_behavior(pz.get("behavioral_preferences")):
-        return personalize_rerank(
-            hits,
-            pz.get("preferred_terms"),
-            pz.get("disliked_ingredients"),
-            pz.get("behavioral_preferences"),
+    shared = dict(
+        diets=diets,
+        exclude_recipe_ids=exclude_recipe_ids,
+        exclude_recipe_names=exclude_recipe_names,
+        user_id=user_id,
+        excluded_ingredients=excluded_ingredients,
+        limit=limit,
+    )
+    try:
+        grouped = search_recipes_batch(queries, **_filter_args(macro_args=macro_args, **shared))
+    except Exception:
+        logger.exception("Hybrid batch failed for slot=%s", slot)
+        grouped = [[] for _ in queries]
+    if not macro_args:
+        return grouped
+    short = [index for index, hits in enumerate(grouped) if len(hits) < limit]
+    if not short:
+        return grouped
+    try:
+        relaxed = search_recipes_batch(
+            [queries[index] for index in short],
+            **_filter_args(macro_args=None, **shared),
         )
-    return hits
+    except Exception:
+        logger.exception("Hybrid batch fallback failed for slot=%s", slot)
+        return grouped
+    return _merge_short_lanes(grouped, relaxed, short, limit)
 
 
 def _pick_ranked(
@@ -399,18 +428,64 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
             payload.get("protein_target"),
             payload.get("primary_goal"),
         )
-        hits = _rerank_lane(
-            _retrieve_query(
-                slot,
-                queries[slot],
+
+        def retrieve_batch(
+            texts: list[str],
+            _slot: str = slot,
+            _macros: dict | None = macro_args,
+        ) -> list[list[dict[str, Any]]]:
+            return _retrieve_batch(
+                _slot,
+                texts,
                 diets,
                 exclude_ids,
                 exclude_names,
                 user_id=payload.get("user_id"),
                 excluded_ingredients=pz["excluded_ingredients"],
-                macro_args=macro_args,
-            ),
-            pz,
+                macro_args=_macros,
+            )
+
+        def rescore(query: str, ids: list[int], _macros: dict | None = macro_args) -> dict[str, float]:
+            if not ids:
+                return {}
+            args: dict[str, Any] = {
+                "search_type": "title",
+                "k": len(ids),
+                "user_id": payload.get("user_id"),
+                "restrict_ids": ids,
+            }
+            if exclude_names:
+                args["past_suggestions"] = exclude_names
+            if exclude_ids:
+                args["exclude_recipe_ids"] = exclude_ids
+            if diets:
+                args["diets"] = diets
+            if pz["excluded_ingredients"]:
+                args["excluded_ingredients"] = pz["excluded_ingredients"]
+            if _macros:
+                args.update(_macros)
+            try:
+                found_groups = search_recipes_batch([query], **args)
+                found = found_groups[0] if found_groups else []
+            except Exception:
+                logger.exception("Rescore failed for slot=%s query=%r", slot, query)
+                found = []
+            scored: dict[str, float] = {}
+            for hit in found:
+                rid = _hit_id(hit) if isinstance(hit, dict) else None
+                if rid:
+                    scored[rid] = float(hit.get("relevance_score") or 0)
+            return scored
+
+        hits = search_with_preferences(
+            queries[slot],
+            _SLOT_SEEDS.get(slot, slot),
+            "title",
+            retrieve_batch,
+            rescore,
+            pz["preferred_terms"],
+            pz["disliked_ingredients"],
+            pz["behavioral_preferences"],
         )
         picks[slot] = _pick_ranked(hits, used)
         catalogs[slot] = _index_hits(hits)

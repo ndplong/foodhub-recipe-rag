@@ -24,8 +24,11 @@ from .state import (
 from .tools import (
     search_ingredient_hybrid_batch,
     calculate_nutrition,
-    suggest_recipe,
+    search_recipes_batch,
 )
+from rag.components.constrained_retrieve import retrieval_lanes, search_with_preferences
+from rag.components.personalize import CANDIDATE_POOL
+from rag.meal_suggest import preference_query_terms
 from .prompts import (
     turn_decision_prompt,
     gather_prompt,
@@ -1957,7 +1960,7 @@ def candidate_reply_node(state: SystemState):
         name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
         liked = (r.get("personalization") or {}).get("liked_matches") or []
-        note = f" — saved favorite food: {', '.join(liked)}" if liked else ""
+        note = f" — matches user likes: {', '.join(liked)}" if liked else ""
         lines.append(f"{i}. [{name}]({rid}){note}")
     candidates_str = "\n".join(lines)
 
@@ -2114,22 +2117,11 @@ def retrieve_recipes_node(state: dict):
 
     query = state.get("search_query", "")
     search_type = state.get("search_type", "title")
-    pz = build_personalization(state)
-    from rag.meal_suggest import merge_search_query, preference_query_terms
-
-    retrieval_query = merge_search_query(
-        query,
-        preference_query_terms(
-            {
-                "behavioral_preferences": state.get("behavioral_preferences") or {},
-                "favorite_foods": pz["preferred_terms"],
-            }
-        ),
-    )
     beverage = state.get("beverage", None)
     diets = state.get('diets') or ([state['diet']] if state.get('diet') else [])
     past_suggestions = state.get("past_suggestions", [])
 
+    pz = build_personalization(state)
     # profile allergies merged at retrieval only (see note below)
     excluded_ingredients = list(dict.fromkeys(
         [*(state.get("excluded_ingredients") or []), *pz["excluded_ingredients"]]
@@ -2169,25 +2161,53 @@ def retrieve_recipes_node(state: dict):
     results = []
     diagnostics = None
     retry_count = 0
+    behavior = state.get("behavioral_preferences") or {}
+    preference_terms = preference_query_terms(
+        {"favorite_foods": pz["preferred_terms"], "behavioral_preferences": behavior}
+    )
+    lanes = retrieval_lanes(str(query or ""), preference_terms)
 
     for i, stage in enumerate(stages):
         call_args = {
-            "search_query": retrieval_query,
             "search_type": search_type,
             "beverage": beverage,
             "diets": stage["diets"],
             "excluded_ingredients": excluded_ingredients,
             "past_suggestions": past_suggestions,
             "user_id": state.get("user_id"),
-            "preferred_terms": pz["preferred_terms"],
-            "disliked_ingredients": pz["disliked_ingredients"],
-            "behavioral_preferences": state.get("behavioral_preferences") or {},
-            "k": 5,
         }
         if stage["macros"]:
             call_args.update(macro_args)
 
-        results = suggest_recipe.invoke(call_args)
+        def retrieve_batch(texts: list[str], _args: dict = call_args) -> list:
+            if not texts:
+                return []
+            return search_recipes_batch(texts, **_args, k=CANDIDATE_POOL)
+
+        def rescore(text: str, ids: list[int], _args: dict = call_args) -> dict:
+            if not ids:
+                return {}
+            found = search_recipes_batch(
+                [text], **_args, k=len(ids), restrict_ids=ids
+            )
+            found = found[0] if found else []
+            scored = {}
+            for hit in found or []:
+                rid = str(hit.get("recipe_id") or hit.get("RecipeId") or "").strip()
+                if rid:
+                    scored[rid] = float(hit.get("relevance_score") or 0)
+            return scored
+
+        results = search_with_preferences(
+            lanes,
+            query,
+            search_type,
+            retrieve_batch,
+            rescore,
+            pz["preferred_terms"],
+            pz["disliked_ingredients"],
+            behavior,
+        )[:5]
         if results:
             if i > 0:
                 retry_count = i
@@ -2211,7 +2231,6 @@ def retrieve_recipes_node(state: dict):
         recipe["recommendation_reason"] = recommendation_reason(
             (recipe.get("personalization") or {}).get("matches") or [],
             state.get("user_language"),
-            recipe.get("score_breakdown"),
         )
 
     return {
