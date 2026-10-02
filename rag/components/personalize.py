@@ -79,7 +79,20 @@ def _haystack(result: dict[str, Any]) -> str:
     ner = result.get("ner") or result.get("ingredients") or []
     if isinstance(ner, str):
         ner = [ner]
-    return f"{result.get('RecipeName', '')} {' '.join(map(str, ner))}".lower()
+    name = result.get("RecipeName") or result.get("title") or ""
+    return f"{name} {' '.join(map(str, ner))}".lower()
+
+
+def keep_requested_foods(hits: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Drop recipes that miss a food the user actually asked for, such as rice."""
+    tokens = [token for token in str(query or "").replace(",", " ").casefold().split() if token]
+    if not tokens:
+        return list(hits)
+    return [
+        hit
+        for hit in hits
+        if all(term_hit(token, _haystack(hit)) for token in tokens)
+    ]
 
 
 def _diet_weight(tag: str, weights: dict[str, float]) -> float:

@@ -26,9 +26,13 @@ from .tools import (
     calculate_nutrition,
     search_recipes_batch,
 )
-from rag.components.constrained_retrieve import retrieval_lanes, search_with_preferences
-from rag.components.personalize import CANDIDATE_POOL
-from rag.meal_suggest import preference_query_terms
+from rag.components.personalize import (
+    CANDIDATE_POOL,
+    has_behavior,
+    keep_requested_foods,
+    personalize_rerank,
+)
+from rag.meal_suggest import merge_search_query, preference_query_terms
 from .prompts import (
     turn_decision_prompt,
     gather_prompt,
@@ -2164,17 +2168,11 @@ def retrieve_recipes_node(state: dict):
     diagnostics = None
     retry_count = 0
     behavior = state.get("behavioral_preferences") or {}
-    foods, nutrition, combine = preference_query_terms(
+    terms = preference_query_terms(
         {"favorite_foods": pz["preferred_terms"], "behavioral_preferences": behavior}
     )
     names_food = bool(state.get("names_food"))
-    lanes = retrieval_lanes(
-        str(query or ""),
-        foods,
-        nutrition,
-        keep_base=names_food,
-        combine=combine,
-    )
+    merged = merge_search_query(str(query or ""), terms)
 
     for i, stage in enumerate(stages):
         call_args = {
@@ -2188,35 +2186,22 @@ def retrieve_recipes_node(state: dict):
         if stage["macros"]:
             call_args.update(macro_args)
 
-        def retrieve_batch(texts: list[str], _args: dict = call_args) -> list:
-            if not texts:
-                return []
-            return search_recipes_batch(texts, **_args, k=CANDIDATE_POOL)
-
-        def rescore(text: str, ids: list[int], _args: dict = call_args) -> dict:
-            if not ids:
-                return {}
-            found = search_recipes_batch(
-                [text], **_args, k=len(ids), restrict_ids=ids
+        found = search_recipes_batch([merged], **call_args, k=CANDIDATE_POOL) if merged else []
+        hits = list(found[0] if found else [])
+        if names_food:
+            hits = keep_requested_foods(hits, str(query or ""))
+        if (
+            pz["preferred_terms"]
+            or pz["disliked_ingredients"]
+            or has_behavior(behavior)
+        ):
+            hits = personalize_rerank(
+                hits,
+                pz["preferred_terms"],
+                pz["disliked_ingredients"],
+                behavior,
             )
-            found = found[0] if found else []
-            scored = {}
-            for hit in found or []:
-                rid = str(hit.get("recipe_id") or hit.get("RecipeId") or "").strip()
-                if rid:
-                    scored[rid] = float(hit.get("relevance_score") or 0)
-            return scored
-
-        results = search_with_preferences(
-            lanes,
-            query if names_food else "",
-            require_terms=names_food,
-            retrieve_batch=retrieve_batch,
-            rescore=rescore,
-            preferred_terms=pz["preferred_terms"],
-            disliked_ingredients=pz["disliked_ingredients"],
-            behavioral_preferences=behavior,
-        )[:5]
+        results = hits[:5]
         if results:
             if i > 0:
                 retry_count = i
