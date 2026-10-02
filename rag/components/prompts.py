@@ -870,3 +870,37 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
     {lines_str}
     """),
 ])
+
+
+profile_refine_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You update a user's standing cooking profile from a finished chat session.
+    Return the FULL profile with every field, using the same schema as CURRENT PROFILE.
+
+    RULES:
+    - Start from CURRENT PROFILE. Keep every field unchanged unless the conversation
+      clearly states a new value about the USER (not about a recipe, a guest, or a hypothetical).
+    - Only the user's own statements count. Ignore assistant suggestions the user did not confirm.
+    - Never invent values. If unsure, keep the current value (including null).
+    - age, gender, weight_kg, height_cm: change only when the user states them explicitly.
+    - gender: one of male | female | other.
+    - cooking_skill: one of beginner | intermediate | advanced.
+    - primary_goal: one of lose_weight | gain_weight | build_muscle | balanced | improve_health | maintain_weight.
+    - target_calories / target_protein / target_carbs / target_fat are PER DAY integers.
+    - meals_per_day: integer 1-6.
+    - dietary_restrictions: only from Vegan, Vegetarian, Pescetarian, Gluten Free, Dairy Free,
+      Nut Free, Alcoholic, Non-Alcoholic. Add one only when the user says they follow it;
+      remove one only when the user says they no longer follow it.
+    - excluded_ingredients (allergies / never include): keep all current items and ADD new
+      allergies or hard exclusions the user mentions.
+    - favorite_foods / disliked_ingredients: add items the user clearly likes / dislikes;
+      remove an item only when the user explicitly reverses it.
+    - List items: short lowercase ingredient or food names, no duplicates.
+
+    CURRENT PROFILE (JSON):
+    {current_profile_json}
+
+    CONVERSATION:
+    {conversation_str}
+    """),
+])
