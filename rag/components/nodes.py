@@ -2104,6 +2104,53 @@ def extract_constraints_node(state: SystemState):
         "requests_ingredient_changes": result.requests_ingredient_changes,
     }
 
+def _cover_chat_favorites(state, query, pz, results, winning_args):
+    """One extra search: the user's words plus one favorite missing from the first five."""
+    from rag.components.personalize import personalize_rerank
+    from rag.meal_suggest import (
+        apply_chat_coverage,
+        coverage_terms,
+        first_coverage_hit,
+        terms_present,
+    )
+
+    if not results or not winning_args or not str(query or "").strip():
+        return results
+    terms = coverage_terms(
+        pz.get("preferred_terms"),
+        state.get("behavioral_preferences") or {},
+    )
+    missing = [term for term in terms if term not in terms_present(results, terms)]
+    used = set()
+    for recipe in results:
+        rid = recipe.get("RecipeId") or recipe.get("recipe_id")
+        if rid is not None and str(rid).strip():
+            used.add(str(rid).strip())
+    for term in missing:
+        call_args = {
+            key: value
+            for key, value in winning_args.items()
+            if key not in {"preferred_terms", "disliked_ingredients", "behavioral_preferences"}
+        }
+        call_args["search_query"] = f"{query} {term}".strip()
+        call_args["k"] = 5
+        try:
+            extra = suggest_recipe.invoke(call_args) or []
+        except Exception:
+            extra = []
+        hit = first_coverage_hit(extra, term, used, query)
+        if not hit:
+            continue
+        decorated = personalize_rerank(
+            [hit],
+            pz.get("preferred_terms"),
+            pz.get("disliked_ingredients"),
+            state.get("behavioral_preferences") or {},
+        )
+        return apply_chat_coverage(results, decorated[0] if decorated else hit)
+    return results
+
+
 def retrieve_recipes_node(state: dict):
     """Executes a semantic search in Qdrant applying the extracted filters with cross-encoder reranking.
     Retries with progressively relaxed constraints if the strict filter set returns
@@ -2158,6 +2205,7 @@ def retrieve_recipes_node(state: dict):
     results = []
     diagnostics = None
     retry_count = 0
+    winning_args = None
 
     for i, stage in enumerate(stages):
         call_args = {
@@ -2178,6 +2226,7 @@ def retrieve_recipes_node(state: dict):
 
         results = suggest_recipe.invoke(call_args)
         if results:
+            winning_args = call_args
             if i > 0:
                 retry_count = i
                 dropped = sorted(set(ordered_diets) - set(stage["diets"]))
@@ -2189,6 +2238,8 @@ def retrieve_recipes_node(state: dict):
                 )
             break
         print(f"--- RETRIEVAL: stage '{stage['label']}' returned 0 results, relaxing ---")
+
+    results = _cover_chat_favorites(state, query, pz, results, winning_args)
 
     updated_past_suggestions = list(past_suggestions)
     seen_titles = set(updated_past_suggestions)

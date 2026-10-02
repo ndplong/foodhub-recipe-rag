@@ -7,7 +7,7 @@ from typing import Any, Iterable, Optional
 
 from rag.components.explanations import recommendation_reason
 from rag.components.language import normalize_language_code
-from rag.components.personalize import has_behavior, personalize_rerank
+from rag.components.personalize import _haystack, has_behavior, personalize_rerank, term_hit
 from rag.components.tools import suggest_recipe
 from rag.components.profile import slot_macro_args
 from rag.recipe_translation import fetch_recipe_translations, overlay_translation
@@ -18,6 +18,7 @@ SLOTS = ("breakfast", "lunch", "dinner")
 SUGGESTION_MIN = 5
 SUGGESTION_MAX = 10
 MEAL_POOL = 60
+COVERAGE_K = 5
 
 _SLOT_SEEDS = {
     "breakfast": "light breakfast",
@@ -262,22 +263,153 @@ def _index_hits(hits: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
+def coverage_terms(preferred: list[str] | None, behavioral: Any) -> list[str]:
+    """Favorite foods, then the heaviest behavior ingredient when it is not already listed."""
+    terms = [term for term in (preferred or []) if term]
+    prefs = behavioral if isinstance(behavioral, dict) else {}
+    top = _top_terms(prefs.get("ingredient_weights"), limit=1)
+    if top:
+        name = top[0].lower()
+        if name not in terms:
+            terms.append(name)
+    return terms
+
+
+def terms_present(hits: list[dict[str, Any]], terms: list[str]) -> set[str]:
+    found: set[str] = set()
+    for hit in hits:
+        haystack = _haystack(hit)
+        for term in terms:
+            if term not in found and term_hit(term, haystack):
+                found.add(term)
+    return found
+
+
+_REQUEST_STOP = {
+    "the",
+    "and",
+    "with",
+    "some",
+    "have",
+    "has",
+    "for",
+    "from",
+    "recipe",
+    "recipes",
+    "food",
+    "dish",
+    "want",
+    "need",
+    "like",
+    "please",
+    "using",
+    "got",
+}
+
+
+def request_tokens(query: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in str(query or "").lower().replace("_", " ").split():
+        word = "".join(ch for ch in raw if ch.isalnum())
+        if len(word) >= 3 and word not in _REQUEST_STOP and word not in tokens:
+            tokens.append(word)
+    return tokens
+
+
+def coverage_hit_ok(hit: dict[str, Any], term: str, query: str = "") -> bool:
+    """The dish must contain the preferred food and, in chat, the user's request."""
+    haystack = _haystack(hit)
+    if not term or not term_hit(term, haystack):
+        return False
+    tokens = request_tokens(query)
+    if not tokens:
+        return True
+    return any(term_hit(token, haystack) for token in tokens)
+
+
+def first_coverage_hit(
+    hits: list[dict[str, Any]],
+    term: str,
+    used: set[str],
+    query: str = "",
+) -> Optional[dict[str, Any]]:
+    for hit in hits:
+        rid = _hit_id(hit)
+        if not rid or rid in used:
+            continue
+        if coverage_hit_ok(hit, term, query):
+            return hit
+    return None
+
+
+def choose_coverage(
+    by_slot: dict[str, Optional[dict[str, Any]]],
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Pick the meal whose constrained search matched this food most strongly."""
+    best_slot = ""
+    best_hit: Optional[dict[str, Any]] = None
+    best_key: tuple[float, int] | None = None
+    for index, slot in enumerate(SLOTS):
+        hit = by_slot.get(slot)
+        if not hit:
+            continue
+        key = (float(hit.get("relevance_score") or 0), index)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_slot = slot
+            best_hit = hit
+    if best_hit is None:
+        return None
+    return best_slot, best_hit
+
+
+def apply_chat_coverage(
+    results: list[dict[str, Any]],
+    hit: Optional[dict[str, Any]],
+    maximum: int = 5,
+) -> list[dict[str, Any]]:
+    """Keep the user's request in front. One covered favorite may take the last seat."""
+    if not hit:
+        return results
+    rid = _hit_id(hit)
+    if not rid:
+        return results
+    ids = [item_id for item in results if (item_id := _hit_id(item))]
+    if rid in ids:
+        return results
+    ordered = place_coverage(ids, rid, maximum)
+    by_id = {item_id: item for item in results if (item_id := _hit_id(item))}
+    by_id[rid] = hit
+    return [by_id[item_id] for item_id in ordered if item_id in by_id]
+
+
+def place_coverage(ids: list[str], recipe_id: str, maximum: int) -> list[str]:
+    """Keep the intent-matched dishes. A covered favorite fills a free seat or replaces the last one."""
+    if not recipe_id or recipe_id in ids:
+        return ids
+    if len(ids) < maximum:
+        return [*ids, recipe_id]
+    if not ids:
+        return [recipe_id]
+    return [*ids[:-1], recipe_id]
+
+
 def _retrieve_query(
     slot: str,
     query: str,
     diets: list[str],
     exclude_recipe_ids: list[int],
     exclude_recipe_names: list[str],
-    min_hits: int,
     user_id: Optional[int] = None,
     excluded_ingredients: Optional[list[str]] = None,
     macro_args: Optional[dict[str, float]] = None,
+    limit: int = MEAL_POOL,
 ) -> list[dict[str, Any]]:
-    """Meal-only hybrid hits. Ingredient preferences are applied after this pool returns."""
+    """Hybrid hits for one query. Preference coverage uses a small limit; the meal pool uses the wide one."""
     base: dict[str, Any] = {
         "search_query": query,
         "search_type": "title",
-        "k": MEAL_POOL,
+        "k": limit,
         "user_id": user_id,
     }
     if exclude_recipe_names:
@@ -303,7 +435,7 @@ def _retrieve_query(
             if rid and rid not in seen:
                 seen.add(rid)
                 hits.append(hit)
-        if len(hits) >= min_hits:
+        if len(hits) >= limit:
             break
     return hits
 
@@ -342,6 +474,64 @@ def _pick_ranked(
     return picked
 
 
+def _cover_missing_favorites(
+    payload: dict[str, Any],
+    pz: dict[str, Any],
+    picks: dict[str, list[str]],
+    catalogs: dict[str, dict[str, dict[str, Any]]],
+    used: set[str],
+    diets: list[str],
+    exclude_ids: list[int],
+    exclude_names: list[str],
+) -> None:
+    """Second channel: primary meal text plus one missing favorite. One seat per meal."""
+    terms = coverage_terms(pz.get("preferred_terms"), pz.get("behavioral_preferences"))
+    if not terms:
+        return
+    selected = [hit for slot in SLOTS for rid in picks.get(slot) or [] if (hit := catalogs.get(slot, {}).get(rid))]
+    missing = [term for term in terms if term not in terms_present(selected, terms)]
+    open_slots = list(SLOTS)
+    for term in missing:
+        if not open_slots:
+            break
+        found: dict[str, Optional[dict[str, Any]]] = {}
+        for slot in open_slots:
+            query = f"{_slot_seed(payload, slot)} {term}".strip()
+            hits = _retrieve_query(
+                slot,
+                query,
+                diets,
+                exclude_ids,
+                exclude_names,
+                user_id=payload.get("user_id"),
+                excluded_ingredients=pz.get("excluded_ingredients"),
+                macro_args=slot_macro_args(
+                    slot,
+                    payload.get("calorie_target"),
+                    payload.get("protein_target"),
+                    payload.get("primary_goal"),
+                ),
+                limit=COVERAGE_K,
+            )
+            found[slot] = first_coverage_hit(hits, term, used)
+        choice = choose_coverage(found)
+        if choice is None:
+            continue
+        slot, hit = choice
+        decorated = _rerank_lane([hit], pz)
+        chosen = decorated[0] if decorated else hit
+        rid = _hit_id(chosen)
+        if not rid:
+            continue
+        replaced = picks.get(slot) or []
+        if replaced and len(replaced) >= SUGGESTION_MAX:
+            used.discard(replaced[-1])
+        picks[slot] = place_coverage(replaced, rid, SUGGESTION_MAX)
+        used.add(rid)
+        catalogs.setdefault(slot, {})[rid] = chosen
+        open_slots = [name for name in open_slots if name != slot]
+
+
 def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
     dietary = [str(t) for t in _as_list(payload.get("dietary_restrictions")) if t]
     diets = [t for t in dietary if t in _STRICT_DIET_VALUES and t not in {"Alcoholic", "Non-Alcoholic"}]
@@ -372,7 +562,6 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
                 diets,
                 exclude_ids,
                 exclude_names,
-                MEAL_POOL,
                 user_id=payload.get("user_id"),
                 excluded_ingredients=pz["excluded_ingredients"],
                 macro_args=macro_args,
@@ -381,6 +570,16 @@ def suggest_day(payload: dict[str, Any]) -> dict[str, Any]:
         )
         picks[slot] = _pick_ranked(hits, used)
         catalogs[slot] = _index_hits(hits)
+    _cover_missing_favorites(
+        payload,
+        pz,
+        picks,
+        catalogs,
+        used,
+        diets,
+        exclude_ids,
+        exclude_names,
+    )
     locale = normalize_language_code(payload.get("language"))
     wanted_ids = [rid for slot in SLOTS for rid in picks[slot]]
     translations = fetch_recipe_translations(wanted_ids, locale)
