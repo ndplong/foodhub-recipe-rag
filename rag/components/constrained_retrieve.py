@@ -18,33 +18,36 @@ def retrieval_lanes(
     nutrition: list[str] | None = None,
     *,
     keep_base: bool,
+    combine: list[str] | None = None,
 ) -> list[str]:
-    """Original query, then one preference, then the foods together.
+    """One lane per food, then those foods together.
 
-    keep_base is true for a named food or a meal, so the combo stays
-    "rice egg chicken" or "light breakfast egg chicken".
-    A request that names no food leaves the foods on their own: "egg chicken".
+    keep_base is true for a named food or a meal: "rice egg chicken".
+    A request that names no food searches the foods themselves: "egg", "chicken",
+    "egg chicken". The vague sentence is not sent to Qdrant.
     """
     text = " ".join(str(base or "").split())
-    lanes: list[str] = []
-    if text:
-        lanes.append(text)
-    folded = text.casefold()
+    prefix = text if keep_base and text else ""
+    lanes: list[str] = [prefix] if prefix else []
+    folded = prefix.casefold()
     kept_foods: list[str] = []
     for phrase in _phrases(foods):
-        lane = _append_lane(lanes, text, phrase, folded)
+        lane = _append_lane(lanes, prefix, phrase, folded)
         if lane is None:
             continue
         folded = f"{folded} {phrase.casefold()}"
         kept_foods.append(phrase)
     for phrase in _phrases(nutrition or []):
-        if _append_lane(lanes, text, phrase, folded) is not None:
+        if _append_lane(lanes, prefix, phrase, folded) is not None:
             folded = f"{folded} {phrase.casefold()}"
-    if len(kept_foods) >= 2:
-        combined = " ".join(kept_foods)
-        combo = f"{text} {combined}".strip() if keep_base and text else combined
+    group = _phrases(kept_foods if combine is None else combine)
+    group = [phrase for phrase in group if phrase.casefold() not in prefix.casefold()]
+    if len(group) >= 2:
+        combo = f"{prefix} {' '.join(group)}".strip()
         if combo not in lanes:
             lanes.append(combo)
+    if not lanes and text:
+        lanes.append(text)
     return lanes
 
 
@@ -173,7 +176,7 @@ def search_with_preferences(
         if point_id not in seen:
             seen.add(point_id)
             ids.append(point_id)
-    scores = rescore(gate_query, ids) if ids else {}
+    scores = rescore(gate_query, ids) if ids and str(gate_query or "").strip() else {}
     gated = gate_hits(
         base_hits, extra_hits, scores, gate_query, require_terms=require_terms
     )

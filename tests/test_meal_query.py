@@ -23,10 +23,11 @@ def test_meal_queries_keep_the_meal_first_and_add_one_preference_at_a_time():
     base = "light breakfast gain weight high protein"
     assert meal_slot_queries(payload)["breakfast"] == [
         base,
-        f"{base} fish",
         f"{base} chicken",
         f"{base} tuna",
-        f"{base} fish chicken tuna",
+        f"{base} shrimp",
+        f"{base} fish",
+        f"{base} chicken tuna shrimp",
     ]
 
 
@@ -54,7 +55,7 @@ def test_ids_used_by_an_earlier_meal_are_skipped():
 
 
 def test_chat_query_keeps_the_request_and_adds_one_preference_at_a_time():
-    foods, nutrition = preference_query_terms(
+    foods, nutrition, combine = preference_query_terms(
         {
             "favorite_foods": ["shrimp"],
             "behavioral_preferences": {
@@ -63,14 +64,14 @@ def test_chat_query_keeps_the_request_and_adds_one_preference_at_a_time():
             },
         }
     )
-    assert retrieval_lanes("rice", foods, nutrition, keep_base=True) == [
+    assert retrieval_lanes("rice", foods, nutrition, keep_base=True, combine=combine) == [
         "rice",
-        "rice fish",
         "rice shrimp",
+        "rice fish",
         "rice high protein",
-        "rice fish shrimp",
+        "rice shrimp fish",
     ]
-    assert retrieval_lanes("fish rice", foods, nutrition, keep_base=True) == [
+    assert retrieval_lanes("fish rice", foods, nutrition, keep_base=True, combine=combine) == [
         "fish rice",
         "fish rice shrimp",
         "fish rice high protein",
@@ -87,10 +88,24 @@ def test_several_favorites_are_also_searched_together():
 
 
 def test_a_request_that_names_no_food_searches_the_favorites_together():
-    assert retrieval_lanes("give me some recipe", ["egg", "chicken"], keep_base=False) == [
-        "give me some recipe",
-        "give me some recipe egg",
-        "give me some recipe chicken",
+    foods, nutrition, combine = preference_query_terms(
+        {
+            "favorite_foods": ["egg", "chicken"],
+            "behavioral_preferences": {
+                "ingredient_weights": {"salt": 0.87, "pepper": 0.72},
+                "nutrition_affinity": {"high_protein": 10},
+            },
+        }
+    )
+    assert foods[:2] == ["egg", "chicken"]
+    assert retrieval_lanes(
+        "give me some recipe", foods, nutrition, keep_base=False, combine=combine
+    ) == [
+        "egg",
+        "chicken",
+        "salt",
+        "pepper",
+        "high protein",
         "egg chicken",
     ]
 

@@ -2164,11 +2164,17 @@ def retrieve_recipes_node(state: dict):
     diagnostics = None
     retry_count = 0
     behavior = state.get("behavioral_preferences") or {}
-    foods, nutrition = preference_query_terms(
+    foods, nutrition, combine = preference_query_terms(
         {"favorite_foods": pz["preferred_terms"], "behavioral_preferences": behavior}
     )
     names_food = bool(state.get("names_food"))
-    lanes = retrieval_lanes(str(query or ""), foods, nutrition, keep_base=names_food)
+    lanes = retrieval_lanes(
+        str(query or ""),
+        foods,
+        nutrition,
+        keep_base=names_food,
+        combine=combine,
+    )
 
     for i, stage in enumerate(stages):
         call_args = {
@@ -2203,7 +2209,7 @@ def retrieve_recipes_node(state: dict):
 
         results = search_with_preferences(
             lanes,
-            query,
+            query if names_food else "",
             require_terms=names_food,
             retrieve_batch=retrieve_batch,
             rescore=rescore,

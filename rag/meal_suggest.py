@@ -161,23 +161,31 @@ def _slot_seed(payload: dict[str, Any], slot: str) -> str:
     return _build_slot_query(slot, _meal_context(payload))
 
 
-def preference_query_terms(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Foods the user likes, then one nutrition phrase. The two stay separate."""
+def preference_query_terms(
+    payload: dict[str, Any],
+) -> tuple[list[str], list[str], list[str]]:
+    """Favorite foods first, then strong behavior foods, then one nutrition phrase.
+
+    The third list is what gets searched together. Declared favorites win that
+    slot, so salt and pepper cannot replace egg and chicken.
+    """
     prefs = payload.get("behavioral_preferences") or {}
     if not isinstance(prefs, dict):
         prefs = {}
-    foods = _top_terms(prefs.get("ingredient_weights"), limit=2)
-    for food in _clean_strs(payload.get("favorite_foods")):
-        if len(foods) >= 3:
-            break
-        if food not in foods:
-            foods.append(food)
+    favorites = _clean_strs(payload.get("favorite_foods"))
+    behavior = [
+        term
+        for term in _top_terms(prefs.get("ingredient_weights"), limit=2)
+        if term not in favorites
+    ]
+    foods = favorites + behavior
     nutrition: list[str] = []
     for band in _top_terms(prefs.get("nutrition_affinity"), limit=1):
         phrase = _NUTRITION_QUERY.get(band)
         if phrase and phrase not in foods and phrase not in nutrition:
             nutrition.append(phrase)
-    return foods, nutrition
+    combine = favorites if len(favorites) >= 2 else foods
+    return foods, nutrition, combine
 
 
 def merge_search_query(search_query: str, terms: list[str]) -> str:
@@ -197,9 +205,15 @@ def merge_search_query(search_query: str, terms: list[str]) -> str:
 
 def meal_slot_queries(payload: dict[str, Any]) -> dict[str, list[str]]:
     """Meal text first. Each preference is its own query, still starting with that meal."""
-    foods, nutrition = preference_query_terms(payload)
+    foods, nutrition, combine = preference_query_terms(payload)
     return {
-        slot: retrieval_lanes(_slot_seed(payload, slot), foods, nutrition, keep_base=True)
+        slot: retrieval_lanes(
+            _slot_seed(payload, slot),
+            foods,
+            nutrition,
+            keep_base=True,
+            combine=combine,
+        )
         for slot in SLOTS
     }
 
