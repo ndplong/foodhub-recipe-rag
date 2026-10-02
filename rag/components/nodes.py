@@ -1963,9 +1963,7 @@ def candidate_reply_node(state: SystemState):
     for i, r in enumerate(candidates, start=1):
         name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
-        liked = (r.get("personalization") or {}).get("liked_matches") or []
-        note = f" — matches user likes: {', '.join(liked)}" if liked else ""
-        lines.append(f"{i}. [{name}]({rid}){note}")
+        lines.append(f"{i}. [{name}]({rid})")
     candidates_str = "\n".join(lines)
 
     response = (candidate_reply_prompt | small_llm).invoke({

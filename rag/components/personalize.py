@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-CANDIDATE_POOL = 10
+CANDIDATE_POOL = 20
 MATCH_MIN_CONTRIBUTION = 0.02
 
 LIKE_BONUS = 0.15

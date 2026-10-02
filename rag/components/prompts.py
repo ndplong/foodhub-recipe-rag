@@ -137,9 +137,7 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
     Rules:
     - Never auto-pick one dish as "the" answer.
     - Do not dump full ingredient lists or full steps here.
-    - Some CANDIDATES end with "matches user likes: X". For those only, add one short clause on why it
-      is listed (e.g. "because you like chicken"). Never claim a preference for a dish without that note,
-      and never repeat the note's wording literally.
+    - Do not explain why a dish was chosen or mention the user's likes, dislikes, or past behavior.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
