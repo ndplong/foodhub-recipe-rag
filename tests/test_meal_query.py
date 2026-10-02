@@ -1,4 +1,14 @@
-from rag.meal_suggest import _build_slot_query, merge_search_query, preference_query_bits, preference_query_terms
+from datetime import date, timedelta
+
+from rag.meal_suggest import (
+    _build_slot_query,
+    _pick_slot,
+    meal_slot_queries,
+    merge_search_query,
+    preference_query_bits,
+    preference_query_terms,
+    slot_focus_terms,
+)
 
 
 def test_slot_query_includes_the_strong_preference_terms():
@@ -25,6 +35,86 @@ def test_slot_query_includes_the_strong_preference_terms():
 def test_empty_preferences_do_not_change_the_meal_query():
     assert preference_query_bits({"behavioral_preferences": {}}) == ""
     assert _build_slot_query("breakfast", "gain weight") == "light breakfast gain weight"
+
+
+def _sample_payload(suggestion_date: date) -> dict:
+    return {
+        "suggestion_date": suggestion_date.isoformat(),
+        "primary_goal": "gain_weight",
+        "favorite_foods": ["chicken", "meat", "pork", "tuna", "shrimp"],
+        "behavioral_preferences": {
+            "ingredient_weights": {"fish": 25, "butter": 0.25},
+            "nutrition_affinity": {"high_protein": 2},
+        },
+    }
+
+
+def test_each_slot_searches_every_seated_food_on_its_own():
+    payload = _sample_payload(date(2026, 10, 2))
+    queries = meal_slot_queries(payload)
+    breakfast = queries["breakfast"]
+    assert len(breakfast) == 5
+    prefix = "light breakfast gain weight high protein "
+    assert all(query.startswith(prefix) for query in breakfast)
+    assert all(" " not in query.removeprefix(prefix).strip() for query in breakfast)
+
+
+def test_one_food_yields_its_seat_to_the_next_slot():
+    focused = slot_focus_terms(_sample_payload(date(2026, 10, 2)), 5)
+    breakfast, lunch, dinner = focused["breakfast"], focused["lunch"], focused["dinner"]
+    assert breakfast[1:] == lunch[:-1]
+    assert lunch[1:] == dinner[:-1]
+    assert set(breakfast) | set(lunch) | set(dinner) == {
+        "chicken",
+        "meat",
+        "pork",
+        "tuna",
+        "shrimp",
+        "fish",
+    }
+    next_day = slot_focus_terms(_sample_payload(date(2026, 10, 2) + timedelta(days=1)), 5)
+    assert next_day["breakfast"] != breakfast
+
+
+def test_fewer_foods_than_seats_search_each_food_once():
+    payload = {
+        "favorite_foods": ["chicken"],
+        "behavioral_preferences": {"ingredient_weights": {"fish": 25}},
+    }
+    assert meal_slot_queries(payload)["dinner"] == [
+        "satisfying dinner chicken",
+        "satisfying dinner fish",
+    ]
+
+
+def test_no_preferences_search_only_the_meal():
+    assert meal_slot_queries({})["breakfast"] == ["light breakfast"]
+
+
+def _dish(recipe_id: str, title: str) -> dict:
+    return {"RecipeId": recipe_id, "RecipeName": title, "ner": []}
+
+
+def test_picks_the_top_dish_of_each_ingredient():
+    lanes = [
+        ("chicken", [_dish("c1", "Chicken Stew"), _dish("c2", "Chicken Rice")]),
+        ("meat", [_dish("m1", "Meat Loaf")]),
+        ("pork", [_dish("p1", "Pork Chop")]),
+        ("tuna", []),
+        ("shrimp", [_dish("s1", "Shrimp Salad")]),
+    ]
+    open_hits = [_dish("o1", "Oatmeal"), _dish("c3", "Chicken Omelette")]
+    assert _pick_slot(lanes, open_hits, 5, set()) == ["c1", "m1", "p1", "o1", "s1"]
+
+
+def test_a_used_winner_falls_through_to_the_next_dish_in_that_lane():
+    lanes = [("chicken", [_dish("c1", "Chicken Stew"), _dish("c2", "Chicken Rice")])]
+    assert _pick_slot(lanes, [], 1, {"c1"}) == ["c2"]
+
+
+def test_a_full_lane_does_not_fill_the_other_seats():
+    lanes = [("chicken", [_dish(f"c{index}", f"Chicken {index}") for index in range(5)])]
+    assert _pick_slot(lanes, [], 5, set()) == ["c0"]
 
 
 def test_chat_query_keeps_the_ingredient_on_hand_and_adds_the_strongest_preference():
