@@ -3642,17 +3642,26 @@ def _section_text(lang: str) -> dict:
         "tip": "Tell me if you'd like to tweak this dish.",
     }
 
+def _stem(w: str) -> str:
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if re.search(r"(?:sh|ch|x|ss|o)es$", w):
+        return w[:-2]
+    if w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
 
 def _missing_from_query(query: str, ingredient_lines: list) -> list:
     """Ingredient lines that match none of the comma-separated terms the user searched with."""
     terms = [set(re.findall(r"[a-z0-9]+", t.lower())) for t in (query or "").split(",") if t.strip()]
     terms = [t for t in terms if t]
+    terms = [{_stem(w) for w in t} for t in terms]
     if not terms:
         return []
     missing = []
     for line in ingredient_lines:
-        words = {w.rstrip("s") for w in re.findall(r"[a-z0-9]+", line.lower())}
-        if not any({w.rstrip("s") for w in t} <= words for t in terms):
+        words = {_stem(w) for w in re.findall(r"[a-z0-9]+", line.lower())}
+        if not any(t <= words for t in terms):
             missing.append(strip_quantity(line).lower())
     return missing
 
@@ -3702,6 +3711,8 @@ def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: lis
     except Exception as e:
         print(f"--- RECIPE INTRO ERROR (skipping paragraph): {e} ---")
         return ""
+    
+_LEADING_NUM_RE = re.compile(r"^[\d\.\s\)]+")
 
 def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang, intro: str = "") -> str:
     s = _section_text(lang)
@@ -3715,7 +3726,7 @@ def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, st
     parts += [
         f"{s['nutri']}\n{nutrition_str}",
         f"{s['ing'].format(n=servings)}\n" + "\n".join(f"- {l}" for l in ingredient_lines),
-        f"{s['steps']}\n" + "\n".join(f"{i + 1}. {re.sub(r'^[\d\.\s\)]+', '', st)}" for i, st in enumerate(step_lines)),
+        f"{s['steps']}\n" + "\n".join(f"{i + 1}. {_LEADING_NUM_RE.sub('', st)}" for i, st in enumerate(step_lines)),
     ]
 
     if state.get("search_type") == "ingredients" and state.get("mode") != "detail":
