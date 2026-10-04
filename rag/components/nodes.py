@@ -3907,17 +3907,22 @@ def generate_response_node(state: SystemState):
             )
             return {"messages": [AIMessage(content=reduced_text)], "phase": phase_after}
 
-        raw_phrases_list = state.get("removed_raw_phrases", [])
-        removed_names_str = ", ".join(raw_phrases_list) if raw_phrases_list else "None"
-        substitution_map_str = "\n".join([
-            f"- '{value['old']}' -> '{value['new']}'"
-            for value in state.get("substitution_map", {}).values()
-        ])
+        change_lines = []
+        for phrase in state.get("removed_raw_phrases") or []:
+            change_lines.append(f"- REMOVED: {phrase}")
+        for v in (state.get("substitution_map") or {}).values():
+            if v.get("new"):
+                change_lines.append(f"- SUBSTITUTED: {v['old']} -> {v['new']}")
+        for ing in current_ingredients:
+            if ing.get("manually_reduced"):
+                before = ing.get("base_display_string") or ing.get("display_string") or ing.get("name")
+                after = ing.get("scaled_display_string") or before
+                change_lines.append(f"- REDUCED: {before} -> {after}")
+        changes_str = "\n".join(change_lines) or "None"
 
         new_ingredients_str = "\n".join(
             f"- {ing.get('natural_name') or ing.get('name')}"
-            for ing in current_ingredients
-            if ing.get("is_new_ingredient")
+            for ing in current_ingredients if ing.get("is_new_ingredient")
         ) or "None"
 
         print("Original cooking instructions: ", instruction_str)
@@ -3933,17 +3938,11 @@ def generate_response_node(state: SystemState):
             "original_ingredient_list": original_ingredient_list_str,
             "updated_db_ingredients": final_user_ingredients,
             "new_ingredients_str": new_ingredients_str,
-            "removed_names_str": removed_names_str,
-            "applied_modifications_str": applied_mods_str,
-            "strategy_rationale": (
-                f"Meet the user's request ({(state.get('resolved_modification_diet') or '').split(' (via')[0] or 'requested change'}) "
-                "using only the changes listed in APPLIED MODIFICATIONS."
-            ),
-            "substitution_map": substitution_map_str,
+            "changes_str": changes_str,
             "instruction_str": instruction_str,
             "reply_language": reply_language,
         })
-
+    
         print("LLM's rewritten: ", steps_response)
 
         # if len(steps_response.ingredients or []) != len(current_ingredients):
