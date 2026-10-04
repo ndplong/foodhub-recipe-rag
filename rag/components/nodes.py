@@ -3717,10 +3717,9 @@ _LEADING_NUM_RE = re.compile(r"^[\d\.\s\)]+")
 def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang, intro: str = "") -> str:
     s = _section_text(lang)
     name = recipe.get("RecipeName", "")
-    rid = recipe.get("recipe_id", "")
     servings = recipe.get("estimated_servings", 1)
 
-    parts = [f"**🍽️ [{name}]({rid})**"]
+    parts = [f"**🍽️ [{name}]**"]
     if intro:
         parts.append(intro)
     parts += [
@@ -3923,6 +3922,8 @@ def generate_response_node(state: SystemState):
             if ing.get("is_new_ingredient")
         ) or "None"
 
+        print("Original cooking instructions: ", instruction_str)
+
         steps_chain = modification_steps_prompt | intent_llm_base.with_structured_output(
             RecipeSteps,
             method="json_schema",
@@ -3944,6 +3945,8 @@ def generate_response_node(state: SystemState):
             "instruction_str": instruction_str,
             "reply_language": reply_language,
         })
+
+        print("LLM's rewritten: ", steps_response)
 
         # if len(steps_response.ingredients or []) != len(current_ingredients):
         #     print(
@@ -4012,6 +4015,8 @@ def generate_response_node(state: SystemState):
             ing_header = f"**🥗 Ingredients (Servings: {servings}):**"
             steps_header = "**👨‍🍳 Cooking Steps:**"
             modified_suffix = "(Modified)"
+
+        print("Final instructions: ", rewritten_steps)
 
         final_text = (
             f"**🍽️ {display_title} {modified_suffix}**\n\n"
