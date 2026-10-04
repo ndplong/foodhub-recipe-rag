@@ -3703,7 +3703,7 @@ def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: lis
         print(f"--- RECIPE INTRO ERROR (skipping paragraph): {e} ---")
         return ""
 
-def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang) -> str:
+def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang, intro: str = "") -> str:
     s = _section_text(lang)
     name = recipe.get("RecipeName", "")
     rid = recipe.get("recipe_id", "")
