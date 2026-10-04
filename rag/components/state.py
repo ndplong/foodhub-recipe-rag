@@ -439,22 +439,27 @@ class RecipeSteps(BaseModel):
     recipe_title: str = Field(
         description="Recipe name translated into the reply language."
     )
-    # ingredients: List[str] = Field(
-    #     description="Translated ingredient lines matching CURRENT INGREDIENTS (same count and amounts)."
-    # )
     new_ingredient_usage: List[str] = Field(
         description=(
-            "Plan BEFORE writing steps. One entry per item under NEW INGREDIENTS, formatted "
-            "'<ingredient> -> Step N: <what is done with it>'. Raw meat, poultry or fish must be "
-            "cooked in its own step (browned/seared until cooked through) before being combined. "
+            "Plan BEFORE writing steps. One entry per item under NEW INGREDIENTS, formatted exactly "
+            "'<ingredient> -> <what is done with it, and in which step (existing step number, or 'NEW STEP')>'. "
+            "Raw meat, poultry or fish needs its own NEW STEP (brown/sear until cooked through). "
             "Empty list if NEW INGREDIENTS is 'None'."
         )
     )
     step_review: List[str] = Field(
-        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Follow step_review exactly: KEEP steps stay as written, REWRITE steps are rewritten as complete sentences, DROP steps are omitted. One step per original step (do not merge or split), one or two short sentences each, no semicolon chains. Every step number referenced in new_ingredient_usage must match what the step actually says."
+        description=(
+            "One entry per ORIGINAL step, formatted 'Step N: KEEP' / 'Step N: REWRITE - <why>' / "
+            "'Step N: DROP - <why>'. Add extra entries 'NEW STEP after N: <what it does>' for every "
+            "step that must be inserted to use a NEW INGREDIENT. Do NOT copy the step text here."
+        )
     )
     steps: List[str] = Field(
-        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Follow step_review exactly: KEEP steps stay as written, REWRITE steps are rewritten as complete sentences, DROP steps are omitted. Keep each step to one clear sentence. Every step number referenced in new_ingredient_usage must match what the step actually says."
+        description=(
+            "Final cooking steps in the reply language, following step_review exactly: KEEP unchanged, "
+            "REWRITE as complete sentences, DROP omitted, and INSERT every 'NEW STEP'. "
+            "Every item in new_ingredient_usage must be named explicitly in one of these steps."
+        )
     )
 
 class AmbiguousStepFix(BaseModel):

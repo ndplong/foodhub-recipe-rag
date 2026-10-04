@@ -3719,7 +3719,7 @@ def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, st
     name = recipe.get("RecipeName", "")
     servings = recipe.get("estimated_servings", 1)
 
-    parts = [f"**🍽️ [{name}]**"]
+    parts = [f"**🍽️ {name}**"]
     if intro:
         parts.append(intro)
     parts += [
@@ -3803,8 +3803,6 @@ def generate_response_node(state: SystemState):
                 scaled_lookup[orig] = ing["scaled_display_string"]
         raw_ingredients = [scaled_lookup.get(s, s) for s in raw_ingredients]
     original_ingredient_list_str = "\n".join([f"- {ing}" for ing in raw_ingredients])
-
-    search_type = state.get("search_type", "title")
 
     if state.get("mode") == "modify":
         validation_passed = state.get("validation_passed", True)

@@ -773,12 +773,13 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
        - First fill 'step_review': go through EVERY ORIGINAL COOKING STEP and read the whole sentence,
          not just the ingredient name. Check each noun, verb object and phrase (e.g. "buttered dish",
          "add the ___", "serve with ___", "stir in ___") against CURRENT INGREDIENTS and REMOVED INGREDIENTS.
-       - Keep the SAME number of steps as ORIGINAL COOKING STEPS (minus any DROPPED). Never merge several
-         original steps into one, never chain actions with semicolons, and do not re-list every
-         ingredient's quantity in a step. Name only what that step actually uses, in the original's style.
+       - Keep the original steps one-to-one (never merge several original steps, never chain actions with
+         semicolons, don't re-list every ingredient's quantity). The ONLY allowed change in step count is:
+         DROP steps that existed only for removed ingredients, and INSERT new steps that are required to
+         use a NEW INGREDIENT (e.g. cooking added meat). Inserting such a step is mandatory, not optional.
        - Then write 'steps' from that review: KEEP untouched what is fine, REWRITE what is affected, and
-         DROP what only existed for something now removed. Technique, order and level of detail stay as in
-         the original.
+         DROP what only existed for something now removed. Technique and level of detail stay as in the original,
+         except where NEW INGREDIENTS require a new step.
        - Every rewritten step must be a complete sentence: read it back once. If a verb has no object, a
          quantity has no ingredient, or a clause trails off, fix it before finalising.
        - Ensure the instructions make logical sense with the NEW ingredients.
