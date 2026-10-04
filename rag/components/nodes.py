@@ -981,6 +981,23 @@ def _dedup_same_query_adds(options: list):
                     existing.estimated_grams = m.estimated_grams
         strat.modifications = keep
 
+def _dedup_same_display(options: list) -> list:
+    """Options that make the same edit to the same ingredient with the same everyday
+    replacement name ('Beef' x3, different cuts) are one choice, not three."""
+    seen, keep = set(), []
+    for s in options:
+        sig = frozenset(
+            (m.action, m.old_ingredient_index,
+             (m.new_ingredient_display or m.new_ingredient_query or "").strip().lower())
+            for m in s.modifications
+        )
+        if sig in seen:
+            print(f"--- DISPLAY DEDUP: dropping '{s.label}' (same swap, different cut) ---")
+            continue
+        seen.add(sig)
+        keep.append(s)
+    return keep
+
 def _key_lemmas(text: str) -> set[str]:
     """Extract lemmatized, lowercased content nouns from an ingredient string, so
     'onion' matches 'onions' and 'tomato' matches 'tomatoes' regardless of which
@@ -2973,6 +2990,7 @@ def propose_modifications_node(state: SystemState):
         allowed_indices,
         enforce_scope=not macro_set,
     )
+    strategies_result.options = _dedup_same_display(strategies_result.options)
     _relabel_strategies(strategies_result.options, current_ingredients)
 
     rejected_by_query = state.get("rejected_ingredient_ids", {}) or {}
