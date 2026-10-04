@@ -403,6 +403,42 @@ generation_prompt_ingredients = ChatPromptTemplate.from_messages([
     MessagesPlaceholder(variable_name="chat_history"),
 ])
 
+recipe_intro_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You write the short opening paragraph (2-3 sentences, about 60 words) of a recipe reply.
+
+    Cover, in this order, only what is supported by the data below:
+    1) An appetizing line about the dish, using RECIPE NAME and KEY INGREDIENTS.
+    2) How it fits the user: their request in the chat, plus any relevant item from USER PROFILE
+       (diet, goal, favorite foods) or WHY RECOMMENDED. Mention at most two.
+    3) One or two headline numbers from NUTRITION (e.g. calories and protein), copied exactly.
+
+    RULES:
+    - No greeting. One light emoji at most. Do NOT list ingredients or steps.
+    - Quote nutrition numbers EXACTLY as written in NUTRITION. Never round, adjust, or invent them.
+    - TARGET STATUS is computed by the system. If it says targets are NOT met, say so plainly and do
+      not describe the dish as a good fit for that target. If it says "no targets", do not mention targets.
+    - Never invent preferences. Use only the chat history, USER PROFILE and WHY RECOMMENDED.
+    - Do not mention allergies or excluded ingredients unless the user brought them up in the chat.
+
+    === CURRENT SESSION CONSTRAINTS ===
+    REPLY LANGUAGE: {reply_language}
+    Write the ENTIRE reply in {reply_language}.
+
+    RECIPE NAME: {recipe_name}
+    SERVINGS: {servings}
+    KEY INGREDIENTS: {key_ingredients}
+    NUTRITION (per serving):
+    {nutrition_str}
+    TARGET STATUS: {target_status}
+    REQUESTED DIETS: {diets}
+    WHY RECOMMENDED: {reason}
+    USER PROFILE:
+    {profile_str}
+    """),
+    MessagesPlaceholder(variable_name="chat_history"),
+])
+
 short_summarization_prompt = ChatPromptTemplate.from_messages([
     ("system", """
     You are a memory manager for a culinary AI assistant. Compress the conversation below into a concise summary that preserves ALL important context.

@@ -42,6 +42,7 @@ from .prompts import (
     discuss_prompt,
     generation_prompt_title,
     generation_prompt_ingredients,
+    recipe_intro_prompt,
     modification_strategies_prompt,
     modification_coherence_prompt,
     modification_options_reply_prompt,
@@ -3622,6 +3623,113 @@ def apply_modification_node(state: SystemState):
         "resolved_modification_diet": f"{ctx['requested_diet']} (via {ctx['diet_source']})",
     }
 
+def _section_text(lang: str) -> dict:
+    if is_vietnamese(lang):
+        return {
+            "nutri": "**🔥 Dinh dưỡng (Mỗi khẩu phần):**",
+            "ing": "**🥗 Nguyên liệu (Khẩu phần: {n}):**",
+            "steps": "**👨‍🍳 Cách làm:**",
+            "missing": "🛒 Bạn cần mua thêm: {items}.",
+            "gap": "Lưu ý: món này chưa đạt mục tiêu: {items}. Bạn muốn mình tìm món khác gần hơn không?",
+            "tip": "Bạn có thể nói mình chỉnh món này theo ý bạn.",
+        }
+    return {
+        "nutri": "**🔥 Nutrition (Per Serving):**",
+        "ing": "**🥗 Ingredients (Servings: {n}):**",
+        "steps": "**👨‍🍳 Cooking Steps:**",
+        "missing": "🛒 To make this dish, you will also need to pick up: {items}.",
+        "gap": "Heads up: this doesn't fully meet your targets: {items}. Want me to look for a closer match?",
+        "tip": "Tell me if you'd like to tweak this dish.",
+    }
+
+
+def _missing_from_query(query: str, ingredient_lines: list) -> list:
+    """Ingredient lines that match none of the comma-separated terms the user searched with."""
+    terms = [set(re.findall(r"[a-z0-9]+", t.lower())) for t in (query or "").split(",") if t.strip()]
+    terms = [t for t in terms if t]
+    if not terms:
+        return []
+    missing = []
+    for line in ingredient_lines:
+        words = {w.rstrip("s") for w in re.findall(r"[a-z0-9]+", line.lower())}
+        if not any({w.rstrip("s") for w in t} <= words for t in terms):
+            missing.append(strip_quantity(line).lower())
+    return missing
+
+
+def _target_gap_items(state, per_serving: dict, tol: float = 0.15) -> list:
+    items = []
+    for key, tkey, ceiling, label, unit in (
+        ("Calories (kcal)", "target_calories", True, "calories", "kcal"),
+        ("Protein (g)", "target_protein", False, "protein", "g"),
+        ("Carbohydrates (g)", "target_carbs", True, "carbs", "g"),
+        ("Fat (g)", "target_fat", True, "fat", "g"),
+    ):
+        target = state.get(tkey)
+        if not target:
+            continue
+        cur = per_serving.get(key, 0) or 0
+        if (ceiling and cur > target * (1 + tol)) or (not ceiling and cur < target * (1 - tol)):
+            items.append(f"{label} {round(cur)}{unit} vs {'≤' if ceiling else '≥'}{target}{unit}")
+    return items
+
+
+def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: list, lang: str) -> str:
+    """One short LLM call. Returns '' on failure so the reply still renders."""
+    per_serving = (state.get("total_nutrition") or {}).get("per_serving", {})
+    has_targets = any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat"))
+    if not has_targets:
+        target_status = "no targets"
+    else:
+        gaps = _target_gap_items(state, per_serving)
+        target_status = ("NOT met: " + "; ".join(gaps)) if gaps else "met"
+
+    key_ingredients = ", ".join(strip_quantity(l) for l in ingredient_lines[:6]) or "N/A"
+    try:
+        resp = (recipe_intro_prompt | small_llm).invoke({
+            "reply_language": lang,
+            "recipe_name": recipe.get("RecipeName", ""),
+            "servings": recipe.get("estimated_servings", 1),
+            "key_ingredients": key_ingredients,
+            "nutrition_str": nutrition_str,
+            "target_status": target_status,
+            "diets": ", ".join(state.get("diets") or []) or "None",
+            "reason": recipe.get("recommendation_reason") or "N/A",
+            "profile_str": format_profile_for_prompt(state),
+            "chat_history": _recent_humans(state, 2),
+        })
+        return (resp.content or "").strip()
+    except Exception as e:
+        print(f"--- RECIPE INTRO ERROR (skipping paragraph): {e} ---")
+        return ""
+
+def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang) -> str:
+    s = _section_text(lang)
+    name = recipe.get("RecipeName", "")
+    rid = recipe.get("recipe_id", "")
+    servings = recipe.get("estimated_servings", 1)
+
+    parts = [f"**🍽️ [{name}]({rid})**"]
+    if intro:
+        parts.append(intro)
+    parts += [
+        f"{s['nutri']}\n{nutrition_str}",
+        f"{s['ing'].format(n=servings)}\n" + "\n".join(f"- {l}" for l in ingredient_lines),
+        f"{s['steps']}\n" + "\n".join(f"{i + 1}. {re.sub(r'^[\d\.\s\)]+', '', st)}" for i, st in enumerate(step_lines)),
+    ]
+
+    if state.get("search_type") == "ingredients" and state.get("mode") != "detail":
+        missing = _missing_from_query(state.get("search_query") or "", ingredient_lines)
+        if missing:
+            parts.append(s["missing"].format(items=", ".join(missing)))
+
+    if state.get("validation_passed") is False:
+        gaps = _target_gap_items(state, (state.get("total_nutrition") or {}).get("per_serving", {}))
+        if gaps:
+            parts.append(s["gap"].format(items="; ".join(gaps)))
+
+    return "\n\n".join(parts)
+
 def generate_response_node(state: SystemState):
     """Generate LLM's respond based on current mode"""
 
@@ -3906,41 +4014,21 @@ def generate_response_node(state: SystemState):
         )
         response = AIMessage(content=final_text)
 
-    elif search_type == "ingredients" and mode != "detail":
-        chain = generation_prompt_ingredients | small_llm
-        response = chain.invoke({
-            "recipe_name": recipe_name,
-            "recipe_id": current_recipe.get("recipe_id", ""),
-            "servings": current_recipe.get("estimated_servings", 1),
-            "full_nutrition_context": full_nutrition_context,
-            "ingredient_list_str": original_ingredient_list_str,
-            "instruction_str": instruction_str,
-            "target_calories": state.get("target_calories"),
-            "target_protein": state.get("target_protein"),
-            "target_carbs": state.get("target_carbs"),
-            "validation_passed": state.get("validation_passed", True),
-            "validation_feedback": state.get("validation_feedback", "None"),
-            "chat_history": _recent_humans(state, 2),
-            "reply_language": reply_language,
-        })
-
     else:
-        chain = generation_prompt_title | small_llm
-        response = chain.invoke({
-            "recipe_name": recipe_name,
-            "recipe_id": current_recipe.get("recipe_id", ""),
-            "servings": current_recipe.get("estimated_servings", 1),
-            "full_nutrition_context": full_nutrition_context,
-            "ingredient_list_str": original_ingredient_list_str,
-            "instruction_str": instruction_str,
-            "target_calories": state.get("target_calories"),
-            "target_protein": state.get("target_protein"),
-            "target_carbs": state.get("target_carbs"),
-            "validation_passed": state.get("validation_passed", True),
-            "validation_feedback": state.get("validation_feedback", "None"),
-            "chat_history": _recent_humans(state, 2),
-            "reply_language": reply_language,
-        })
+        title, loc_ingredients, loc_directions = localized_recipe_copy(
+            current_recipe, state.get("user_language")
+        )
+        translated = bool(loc_ingredients) and loc_ingredients != list(current_recipe.get("ingredients") or [])
+        # Keep macro-scaled amounts for English; translated lines are unscaled
+        ingredient_lines = loc_ingredients if translated else list(raw_ingredients)
+        step_lines = loc_directions or list(raw_directions)
+        display_recipe = {**current_recipe, "RecipeName": title or recipe_name}
+        text = _build_recipe_detail_text(
+            state, display_recipe,
+            full_nutrition_context, ingredient_lines, step_lines, reply_language,
+            intro=_recipe_intro(state, display_recipe, full_nutrition_context, ingredient_lines, reply_language),
+        )
+        response = AIMessage(content=text)
     return {"messages": [response], "phase": phase_after}
 
 def summarize_memory_node(state: SystemState):
