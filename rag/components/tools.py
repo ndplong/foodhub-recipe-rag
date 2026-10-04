@@ -9,8 +9,8 @@ from .models import (
 from config import INGREDIENT_COLLECTION_NAME, RECIPE_COLLECTION_NAME
 from .state import STRICT_DIETS
 from rag.recipe_sync import visibility_filter
+from rag.components.personalize import CANDIDATE_POOL, has_behavior, personalize_rerank
 from functools import lru_cache
-import re
 
 _NEGATIVE_DIET_TAGS = {"Non-Alcoholic": "Alcoholic"}
 
@@ -44,22 +44,206 @@ def parse_quantity(quantity_str: str) -> float:
 def _encode_query(text: str):
     return embedding_model.encode([text], return_dense=True, return_sparse=True, return_colbert_vecs=False)
 
-def _term_hit(term: str, haystack: str) -> bool:
-    return bool(re.search(rf"\b{re.escape(term.lower())}", haystack))
 
-def _personalize_rerank(results, preferred_terms, disliked_ingredients,
-                        like_bonus=0.15, like_cap=0.30, dislike_penalty=0.25):
-    top = max((r.get("relevance_score") or 0) for r in results) or 1.0
-    for r in results:
-        ner = r.get("ner") or r.get("ingredients") or []
-        hay = f"{r.get('RecipeName', '')} {' '.join(map(str, ner))}".lower()
-        liked = [t for t in (preferred_terms or []) if t and _term_hit(t, hay)]
-        disliked = [t for t in (disliked_ingredients or []) if t and _term_hit(t, hay)]
-        base = ((r.get("relevance_score") or 0) - lo) / span
-        r["personalization"] = {"liked_matches": liked, "disliked_matches": disliked}
-        r["final_score"] = (base + min(len(liked) * like_bonus, like_cap)
-                            - len(disliked) * dislike_penalty)
-    return sorted(results, key=lambda r: r["final_score"], reverse=True)
+def _encode_queries(texts: list[str]):
+    if not texts:
+        return {"dense_vecs": [], "lexical_weights": []}
+    return embedding_model.encode(texts, return_dense=True, return_sparse=True, return_colbert_vecs=False)
+
+
+def _recipe_query_text(search_query: str, search_type: str) -> str:
+    if search_type == "ingredients":
+        return f"Recipe containing the following ingredients: {search_query}"
+    return f"Recipe for {search_query}"
+
+
+def _sparse_vector(weights: dict) -> qdrant_models.SparseVector:
+    return qdrant_models.SparseVector(
+        indices=[int(idx) for idx in weights.keys()],
+        values=[float(val) for val in weights.values()],
+    )
+
+
+def _format_scored_point(point) -> dict:
+    payload = point.payload or {}
+    recipe_id = payload.get("RecipeId") or payload.get("recipe_id") or point.id
+    return {
+        **payload,
+        "recipe_id": str(recipe_id),
+        "servings": payload.get("estimated_servings", 1),
+        "content": payload.get("page_content", ""),
+        "relevance_score": point.score,
+    }
+
+
+def _recipe_filter(
+    *,
+    beverage=None,
+    diets=None,
+    excluded_ingredients=None,
+    past_suggestions=None,
+    exclude_recipe_ids=None,
+    target_calories_max=None,
+    target_protein_min=None,
+    target_carbs_max=None,
+    target_fat_max=None,
+    user_id=None,
+    restrict_ids=None,
+):
+    must_conditions = []
+    not_condition = []
+    if beverage:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="dietary_restrictions",
+                match=qdrant_models.MatchValue(value=beverage),
+            )
+        )
+    if diets:
+        diet_must, diet_not = _diet_conditions(diets, "dietary_restrictions")
+        must_conditions.extend(diet_must)
+        not_condition.extend(diet_not)
+    for term in excluded_ingredients or []:
+        for variant in _term_variants(term):
+            not_condition.append(
+                qdrant_models.FieldCondition(
+                    key="ingredients",
+                    match=qdrant_models.MatchText(text=variant),
+                )
+            )
+    for title in past_suggestions or []:
+        not_condition.append(
+            qdrant_models.FieldCondition(
+                key="RecipeName",
+                match=qdrant_models.MatchValue(value=title),
+            )
+        )
+    if exclude_recipe_ids:
+        ids = [int(rid) for rid in exclude_recipe_ids]
+        not_condition.append(
+            qdrant_models.FieldCondition(
+                key="RecipeId",
+                match=qdrant_models.MatchAny(any=ids),
+            )
+        )
+    if target_calories_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="calories_kcal",
+                range=qdrant_models.Range(lte=target_calories_max),
+            )
+        )
+    if target_protein_min is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="protein_g",
+                range=qdrant_models.Range(gte=target_protein_min),
+            )
+        )
+    if target_carbs_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="carbs_g",
+                range=qdrant_models.Range(lte=target_carbs_max),
+            )
+        )
+    if target_fat_max is not None:
+        must_conditions.append(
+            qdrant_models.FieldCondition(
+                key="fat_g",
+                range=qdrant_models.Range(lte=target_fat_max),
+            )
+        )
+    point_ids = []
+    for raw in restrict_ids or []:
+        try:
+            point_ids.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if point_ids:
+        must_conditions.append(qdrant_models.HasIdCondition(has_id=point_ids))
+    vis_filter = visibility_filter(user_id)
+    if must_conditions or not_condition:
+        qdrant_filter = qdrant_models.Filter(
+            must=[vis_filter, *must_conditions] if must_conditions else [vis_filter],
+            must_not=not_condition or None,
+        )
+    else:
+        qdrant_filter = vis_filter
+    return qdrant_filter, point_ids
+
+
+def search_recipes_batch(
+    search_queries: list[str],
+    search_type: Literal["title", "ingredients"] = "title",
+    beverage: Optional[Literal["Beverage"]] = None,
+    diets: Optional[List[STRICT_DIETS]] = None,
+    excluded_ingredients: Optional[List[str]] = None,
+    past_suggestions: Optional[List[str]] = None,
+    exclude_recipe_ids: Optional[List[int]] = None,
+    target_calories_max: Optional[float] = None,
+    target_protein_min: Optional[float] = None,
+    target_carbs_max: Optional[float] = None,
+    target_fat_max: Optional[float] = None,
+    user_id: Optional[int] = None,
+    k: int = 10,
+    restrict_ids: Optional[List[int]] = None,
+) -> list[list[dict]]:
+    """Embed every query in one call, then run those Qdrant searches as one batch."""
+    queries = [str(query) for query in search_queries if str(query or "").strip()]
+    if not queries:
+        return []
+    qdrant_filter, point_ids = _recipe_filter(
+        beverage=beverage,
+        diets=diets,
+        excluded_ingredients=excluded_ingredients,
+        past_suggestions=past_suggestions,
+        exclude_recipe_ids=exclude_recipe_ids,
+        target_calories_max=target_calories_max,
+        target_protein_min=target_protein_min,
+        target_carbs_max=target_carbs_max,
+        target_fat_max=target_fat_max,
+        user_id=user_id,
+        restrict_ids=restrict_ids,
+    )
+    pool = max(len(point_ids), k) if point_ids else max(CANDIDATE_POOL, k)
+    prefetch_limit = max(k * 4, pool) if search_type == "ingredients" else pool
+    search_params = qdrant_models.SearchParams(hnsw_ef=256, exact=False)
+    encoded = _encode_queries([_recipe_query_text(query, search_type) for query in queries])
+    requests = []
+    for index, _query in enumerate(queries):
+        requests.append(
+            qdrant_models.QueryRequest(
+                prefetch=[
+                    qdrant_models.Prefetch(
+                        query=encoded["dense_vecs"][index].tolist(),
+                        using="dense",
+                        limit=prefetch_limit,
+                        filter=qdrant_filter,
+                        params=search_params,
+                    ),
+                    qdrant_models.Prefetch(
+                        query=_sparse_vector(encoded["lexical_weights"][index]),
+                        using="sparse",
+                        limit=prefetch_limit,
+                        filter=qdrant_filter,
+                    ),
+                ],
+                query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
+                limit=pool,
+                with_payload=True,
+            )
+        )
+    responses = qdrant_client.query_batch_points(
+        collection_name=RECIPE_COLLECTION_NAME,
+        requests=requests,
+    )
+    grouped: list[list[dict]] = []
+    for response in responses:
+        points = getattr(response, "points", None) or []
+        grouped.append([_format_scored_point(point) for point in points])
+    return grouped
+
 
 def _term_variants(term: str) -> list:
     """The text index has no stemmer, so exclude singular and plural forms of the last word."""
@@ -96,172 +280,56 @@ def suggest_recipe(
     user_id: Optional[int] = None,
     preferred_terms: Optional[List[str]] = None,
     disliked_ingredients: Optional[List[str]] = None,
-    k: int = 10
+    behavioral_preferences: Optional[Dict[str, Any]] = None,
+    k: int = 10,
+    rerank: bool = True,
+    restrict_ids: Optional[List[int]] = None,
 ):
     """
     Search for recipes based on a theme, meal type, or cuisine using Hybrid Search.
     You can also apply filters for category, nutritional targets, or visibility.
     """
-    must_conditions = []
-    not_condition = []
+    q = (search_query or "").strip().lower()
+    visible_past = []
+    for title in past_suggestions or []:
+        t = title.lower()
+        asked_by_name = search_type == "title" and q and (
+            t == q or (len(t.split()) >= 2 and t in q)
+        )
+        if not asked_by_name:
+            visible_past.append(title)
 
-    # --- 1. ADD FILTERS ---
-    if beverage:
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="dietary_restrictions",
-                match=qdrant_models.MatchValue(value=beverage)
-            )
-        )
-    
-    if diets:
-        d_must, d_not = _diet_conditions(diets, "dietary_restrictions")
-        must_conditions.extend(d_must)
-        not_condition.extend(d_not)
-    
-    if excluded_ingredients:
-        for term in excluded_ingredients:
-            for variant in _term_variants(term):
-                not_condition.append(
-                    qdrant_models.FieldCondition(
-                        key="ingredients",
-                        match=qdrant_models.MatchText(text=variant),
-                    )
-                )
-
-    if past_suggestions:
-        q = (search_query or "").strip().lower()
-        for title in past_suggestions:
-            t = title.lower()
-            asked_by_name = search_type == "title" and q and (
-                t == q or (len(t.split()) >= 2 and t in q)  # full title typed, e.g. "three bean curry recipe"
-            )
-            if asked_by_name:
-                continue  # the user asked for this dish by name, so don't hide it
-            not_condition.append(
-                qdrant_models.FieldCondition(
-                    key="RecipeName",
-                    match=qdrant_models.MatchValue(value=title)
-                )
-            )
-
-    if exclude_recipe_ids:
-        ids = [int(rid) for rid in exclude_recipe_ids]
-        not_condition.append(
-            qdrant_models.FieldCondition(
-                key="RecipeId",
-                match=qdrant_models.MatchAny(any=ids),
-            )
-        )
-
-    # --- NUTRITIONAL FILTERS ---
-    if target_calories_max is not None:
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="calories_kcal",
-                range=qdrant_models.Range(lte=target_calories_max)
-            )
-        )
-    if target_protein_min is not None:
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="protein_g",
-                range=qdrant_models.Range(gte=target_protein_min)
-            )
-        )
-    if target_carbs_max is not None:
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="carbs_g",
-                range=qdrant_models.Range(lte=target_carbs_max)
-            )
-        )
-    if target_fat_max is not None:
-        must_conditions.append(
-            qdrant_models.FieldCondition(
-                key="fat_g",
-                range=qdrant_models.Range(lte=target_fat_max)
-            )
-        )
-
-    # --- VISIBILITY & FILTER ASSEMBLY ---
-    vis_filter = visibility_filter(user_id)
-    if must_conditions or not_condition:
-        qdrant_filter = qdrant_models.Filter(
-            must=[vis_filter, *must_conditions] if must_conditions else [vis_filter],
-            must_not=not_condition if not_condition else None,
-        )
-    else:
-        qdrant_filter = vis_filter
-    
-    search_params = qdrant_models.SearchParams(
-        hnsw_ef=256,
-        exact=False
+    found = search_recipes_batch(
+        [search_query],
+        search_type=search_type,
+        beverage=beverage,
+        diets=diets,
+        excluded_ingredients=excluded_ingredients,
+        past_suggestions=visible_past,
+        exclude_recipe_ids=exclude_recipe_ids,
+        target_calories_max=target_calories_max,
+        target_protein_min=target_protein_min,
+        target_carbs_max=target_carbs_max,
+        target_fat_max=target_fat_max,
+        user_id=user_id,
+        k=k,
+        restrict_ids=restrict_ids,
     )
-
-    personalize = bool(preferred_terms or disliked_ingredients)
-    fetch_k = k * 3 if personalize else k
-
-    if search_type == "ingredients":
-        dense_search_query = f"Recipe containing the following ingredients: {search_query}"
-        prefetch_limit = max(k * 4, 20, fetch_k)
-    else:
-        dense_search_query = f"Recipe for {search_query}"
-        prefetch_limit = max(k, fetch_k)
-
-    # --- 2. EMBED THE QUERY INTO HYBRID VECTORS ---
-    encoded_query = _encode_query(dense_search_query)
-    
-    dense_query = encoded_query['dense_vecs'][0].tolist()
-    sparse_weights = encoded_query['lexical_weights'][0]
-    
-    sparse_query = qdrant_models.SparseVector(
-        indices=[int(idx) for idx in sparse_weights.keys()],
-        values=[float(val) for val in sparse_weights.values()]
+    formatted_results = found[0] if found else []
+    personalize = rerank and not restrict_ids and bool(
+        preferred_terms or disliked_ingredients or has_behavior(behavioral_preferences)
     )
-
-    # --- 3. EXECUTE QDRANT RRF ---
-    search_results = qdrant_client.query_points(
-        collection_name=RECIPE_COLLECTION_NAME,
-        prefetch=[
-            qdrant_models.Prefetch(
-                query=dense_query,
-                using="dense",
-                limit=prefetch_limit,
-                filter=qdrant_filter,
-                params=search_params
-            ),
-            qdrant_models.Prefetch(
-                query=sparse_query,
-                using="sparse",
-                limit=prefetch_limit,
-                filter=qdrant_filter,
-            )
-        ],
-        query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
-        limit=fetch_k
-    )
-    
-    # --- 4. FORMAT RESULTS ---
-    formatted_results = []
-    for point in search_results.points:
-        p = point.payload or {}
-        recipe_id = p.get("RecipeId") or p.get("recipe_id") or point.id
-        formatted_results.append({
-            **p,
-            "recipe_id": str(recipe_id),
-            "servings": p.get("estimated_servings", 1),
-            "content": p.get("page_content", ""),
-            "relevance_score": point.score
-        })
 
     if not formatted_results:
         print("No results found in first stage. Skipping reranking.")
         return []
 
     if personalize:
-        formatted_results = _personalize_rerank(
-            formatted_results, preferred_terms, disliked_ingredients,
+        formatted_results = personalize_rerank(
+            formatted_results,
+            preferred_terms,
+            disliked_ingredients,
+            behavioral_preferences,
         )
     formatted_results = formatted_results[:k]
     

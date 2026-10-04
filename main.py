@@ -22,7 +22,7 @@ from rag.components.usage import collect_usage, snapshot
 from rag.meal_suggest import suggest_day
 from rag.recipe_sync import delete_recipe_document, upsert_recipe_document
 from rag.shopping_list import group_shopping_list
-from rag_service import run_chat, run_welcome
+from rag_service import run_chat, run_welcome, run_profile_refine
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ class ChatRequest(BaseModel):
     selected_option_index: Optional[int] = None
     user_id: Optional[int] = None
     language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
+    behavioral_preferences: Optional[dict[str, Any]] = None
 
 
 class WelcomeRequest(BaseModel):
@@ -68,6 +69,18 @@ class WelcomeRequest(BaseModel):
     language: Optional[str] = None  # ISO 639-1, e.g. "vi" | "en"
 
 
+class ProfileRefineRequest(BaseModel):
+    session_id: str
+    user_profile: Optional[dict[str, Any]] = None
+    conversation_history: list[ChatMessage] = []
+    language: Optional[str] = None
+
+
+class ProfileRefineResponse(BaseModel):
+    user_profile: dict[str, Any] = Field(default_factory=dict)
+    usage: Optional[dict] = None
+
+
 class RecipeItem(BaseModel):
     recipe_id: Optional[str] = None
     title: str
@@ -77,6 +90,12 @@ class RecipeItem(BaseModel):
     estimated_servings: Optional[int] = None
     mapped_ingredients: list[dict] = []
     dietary_restrictions: list[str] = []
+    recommendation_reason: Optional[str] = None
+
+
+class RecipeReason(BaseModel):
+    recipe_id: str
+    reason: str
 
 
 class ChatResponse(BaseModel):
@@ -84,6 +103,7 @@ class ChatResponse(BaseModel):
     reply: str
     phase: str = "gather"
     options: Optional[list[dict]] = None
+    recipe_reasons: list[RecipeReason] = []
     summarized_messages: list[ChatMessage] = []
     graph_state: dict = Field(default_factory=dict)
     usage: Optional[dict] = None
@@ -152,6 +172,7 @@ class MealDaySuggestRequest(BaseModel):
     exclude_recipe_names: list[str] = []
     k: int = Field(default=5, ge=1, le=10)
     user_id: Optional[int] = None
+    behavioral_preferences: Optional[dict[str, Any]] = None
 
 
 class MealDaySuggestResponse(BaseModel):
@@ -292,6 +313,28 @@ def chat(body: ChatRequest):
         raise HTTPException(status_code=500, detail=f"RAG inference failed: {exc}") from exc
 
     return ChatResponse(**result)
+
+
+@app.post("/v1/profile/refine", response_model=ProfileRefineResponse)
+def profile_refine(body: ProfileRefineRequest):
+    if not models_ready():
+        raise HTTPException(status_code=503, detail="Models are not ready")
+
+    prefer_primary_llm()
+    payload = body.model_dump()
+    logger.info(
+        "--- PROFILE REFINE PAYLOAD ---\n%s",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        with collect_usage():
+            result = run_profile_refine(payload)
+            result["usage"] = snapshot()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Profile refine failed: {exc}"
+        ) from exc
+    return ProfileRefineResponse(**result)
 
 
 @app.post("/v1/meals/suggest-day", response_model=MealDaySuggestResponse)

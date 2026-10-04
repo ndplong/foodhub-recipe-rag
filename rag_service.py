@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -10,10 +12,15 @@ from rag.components.context import (
     messages_to_dicts,
     snapshot_graph_state,
 )
-from rag.components.prompts import welcome_prompt
+from rag.components.prompts import profile_refine_prompt, welcome_prompt
 from rag.components.models import small_llm
 from rag.components.language import normalize_language_code, reply_language_name
 from rag.components.profile import parse_user_profile
+from rag.components.state import UserProfile
+
+logger = logging.getLogger(__name__)
+
+_REFINE_MAX_MESSAGES = 40
 
 
 def _thread_id(payload: dict[str, Any]) -> str:
@@ -81,6 +88,7 @@ def _hydrate_chat_inputs(payload: dict[str, Any]) -> dict[str, Any]:
             "user_profile": profile,
             "user_id": payload.get("user_id"),
             "user_language": reply_language,
+            "behavioral_preferences": payload.get("behavioral_preferences") or {},
         }
     )
 
@@ -170,6 +178,20 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _recipe_reasons(state: dict[str, Any]) -> list[dict[str, str]]:
+    recipes = state.get("candidate_recipes") or state.get("retrieved_recipes") or []
+    reasons: list[dict[str, str]] = []
+    for recipe in recipes:
+        if not isinstance(recipe, dict):
+            continue
+        reason = recipe.get("recommendation_reason")
+        recipe_id = recipe.get("recipe_id") or recipe.get("RecipeId")
+        if not reason or recipe_id is None:
+            continue
+        reasons.append({"recipe_id": str(recipe_id), "reason": str(reason)})
+    return reasons
+
+
 def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     thread_id = _thread_id(payload)
     user_text = str(payload.get("message") or "")
@@ -216,5 +238,63 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
         "reply": reply,
         "phase": state.get("phase") or "gather",
         "options": state.get("pending_modification_options") or None,
+        "recipe_reasons": _recipe_reasons(state),
         **_context_payload(state),
     }
+
+
+def _format_refine_conversation(history: list[Any]) -> str:
+    lines: list[str] = []
+    for item in history[-_REFINE_MAX_MESSAGES:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        lines.append(f"{role.upper()}: {content}")
+    return "\n".join(lines)
+
+
+def run_profile_refine(payload: dict[str, Any]) -> dict[str, Any]:
+    """Propose an updated UserProfile from a previous session (no persistence)."""
+    current = _build_user_profile(payload)
+    conversation_str = _format_refine_conversation(
+        payload.get("conversation_history") or []
+    )
+    if not conversation_str:
+        return {"user_profile": current}
+
+    try:
+        chain = profile_refine_prompt | small_llm.with_structured_output(UserProfile)
+        result = chain.invoke(
+            {
+                "current_profile_json": json.dumps(current, ensure_ascii=False),
+                "conversation_str": conversation_str,
+            }
+        )
+    except Exception:
+        logger.exception(
+            "Profile refine LLM failed for session=%s", payload.get("session_id")
+        )
+        return {"user_profile": current}
+
+    raw = result.model_dump() if isinstance(result, UserProfile) else dict(result or {})
+    proposed = parse_user_profile(raw).model_dump()
+
+    # Allergies are hard constraints: the refine may add items but never drop them.
+    proposed["excluded_ingredients"] = list(
+        dict.fromkeys(
+            [
+                *current.get("excluded_ingredients", []),
+                *proposed.get("excluded_ingredients", []),
+            ]
+        )
+    )
+
+    print(
+        f"--- PROFILE REFINE: session_id={payload.get('session_id')} | "
+        f"changed={[k for k in proposed if proposed.get(k) != current.get(k)]} ---"
+    )
+    return {"user_profile": proposed}
+

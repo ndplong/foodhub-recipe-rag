@@ -17,6 +17,7 @@ _SKIP_STATE = {
     "user_profile",
     "user_id",
     "user_language",
+    "behavioral_preferences",
     "turn_action",
     "selected_name_or_index",
 }

@@ -137,9 +137,7 @@ candidate_reply_prompt = ChatPromptTemplate.from_messages([
     Rules:
     - Never auto-pick one dish as "the" answer.
     - Do not dump full ingredient lists or full steps here.
-    - Some CANDIDATES end with "matches user likes: X". For those only, add one short clause on why it
-      is listed (e.g. "because you like chicken"). Never claim a preference for a dish without that note,
-      and never repeat the note's wording literally.
+    - Do not explain why a dish was chosen or mention the user's likes, dislikes, or past behavior.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}
@@ -205,6 +203,9 @@ extraction_prompt = ChatPromptTemplate.from_messages([
        - RIGHT: "I need a nut free recipe using granulated sugar, strawberries." → search_query="granulated sugar, strawberries", search_type="ingredients", diets=["Nut Free"], excluded_ingredients=[]
        - Only fall back to a diet/style phrase as the search_query if the message contains NO concrete
          ingredients or dish name at all (e.g. "give me something vegan" with nothing else specified).
+       - names_food is true when search_query is that dish name or those ingredients.
+         names_food is false when the user named neither a dish nor an ingredient
+         ("give me some recipe", "something warm"). Do not treat recipe, food, or meal words as a food.
 
     2. 'search_type': MUST be exactly "title" or "ingredients".
        - If the user asks for a specific, named recipe, output "title".
@@ -889,5 +890,39 @@ aisle_merge_prompt = ChatPromptTemplate.from_messages([
 
     LINES:
     {lines_str}
+    """),
+])
+
+
+profile_refine_prompt = ChatPromptTemplate.from_messages([
+    ("system", """
+    You update a user's standing cooking profile from a finished chat session.
+    Return the FULL profile with every field, using the same schema as CURRENT PROFILE.
+
+    RULES:
+    - Start from CURRENT PROFILE. Keep every field unchanged unless the conversation
+      clearly states a new value about the USER (not about a recipe, a guest, or a hypothetical).
+    - Only the user's own statements count. Ignore assistant suggestions the user did not confirm.
+    - Never invent values. If unsure, keep the current value (including null).
+    - age, gender, weight_kg, height_cm: change only when the user states them explicitly.
+    - gender: one of male | female | other.
+    - cooking_skill: one of beginner | intermediate | advanced.
+    - primary_goal: one of lose_weight | gain_weight | build_muscle | balanced | improve_health | maintain_weight.
+    - target_calories / target_protein / target_carbs / target_fat are PER DAY integers.
+    - meals_per_day: integer 1-6.
+    - dietary_restrictions: only from Vegan, Vegetarian, Pescetarian, Gluten Free, Dairy Free,
+      Nut Free, Alcoholic, Non-Alcoholic. Add one only when the user says they follow it;
+      remove one only when the user says they no longer follow it.
+    - excluded_ingredients (allergies / never include): keep all current items and ADD new
+      allergies or hard exclusions the user mentions.
+    - favorite_foods / disliked_ingredients: add items the user clearly likes / dislikes;
+      remove an item only when the user explicitly reverses it.
+    - List items: short lowercase ingredient or food names, no duplicates.
+
+    CURRENT PROFILE (JSON):
+    {current_profile_json}
+
+    CONVERSATION:
+    {conversation_str}
     """),
 ])

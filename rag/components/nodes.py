@@ -10,7 +10,6 @@ from .models import (
 from .state import (
     SystemState,
     RecipeConstraints,
-    RecipeSelection,
     SingleModification,
     RecipeModifications,
     ModificationStrategyOptions,
@@ -25,15 +24,21 @@ from .state import (
 from .tools import (
     search_ingredient_hybrid_batch,
     calculate_nutrition,
-    suggest_recipe,
+    search_recipes_batch,
 )
+from rag.components.personalize import (
+    CANDIDATE_POOL,
+    has_behavior,
+    keep_requested_foods,
+    personalize_rerank,
+)
+from rag.meal_suggest import merge_search_query, preference_query_terms
 from .prompts import (
     turn_decision_prompt,
     gather_prompt,
     candidate_reply_prompt,
     need_selection_prompt,
     extraction_prompt,
-    recipe_selection_prompt,
     discuss_prompt,
     generation_prompt_title,
     generation_prompt_ingredients,
@@ -47,6 +52,7 @@ from .prompts import (
     rejection_prompt,
 )
 from .profile import get_profile, build_personalization, format_profile_for_prompt, format_substitution_prefs
+from .explanations import recommendation_reason
 from config import INGREDIENT_COLLECTION_NAME
 from .language import (
     is_vietnamese,
@@ -1981,7 +1987,7 @@ def companion_response_node(state: SystemState):
     return {"messages": [response], "phase": "gather"}
 
 def reorder_candidates_node(state: SystemState):
-    """Light LLM reorder for ingredient search; keep the full shortlist (no collapse)."""
+    """Keep the reranked shortlist order. Does not ask an LLM to move a recipe."""
     print("--- NODE: REORDERING CANDIDATES ---")
     recipes = list(state.get("retrieved_recipes") or [])
     if not recipes:
@@ -1992,34 +1998,6 @@ def reorder_candidates_node(state: SystemState):
             "current_recipe_ingredients": [],
             "phase": "await_selection",
         }
-
-    if state.get("search_type") != "title" and len(recipes) > 1:
-        options_list = []
-        for i, r in enumerate(recipes):
-            name = r.get("RecipeName", "")
-            raw_ings = r.get("ingredients", [])
-            ing_str = ", ".join(raw_ings) if isinstance(raw_ings, list) else str(raw_ings)
-            options_list.append(f"[{i}] {name}\n    Ingredients: {ing_str}")
-        options_str = "\n\n".join(options_list)
-        try:
-            chain = recipe_selection_prompt | small_llm.with_structured_output(
-                RecipeSelection,
-                method="json_schema",
-                strict=True,
-            )
-            selection = chain.invoke({
-                "options_str": options_str,
-                "user_profile_str": format_profile_for_prompt(state),
-                "turn_diets": ", ".join(state.get("diets") or []) or "None",
-                "turn_excluded_ingredients": ", ".join(state.get("excluded_ingredients") or []) or "None",
-                "chat_history": _recent_humans(state, 2),
-            })
-            best_idx = selection.best_index if 0 <= selection.best_index < len(recipes) else 0
-            selected = recipes.pop(best_idx)
-            recipes.insert(0, selected)
-        except Exception as e:
-            print(f"--- REORDER WARNING: {e} ---")
-            traceback.print_exc()
 
     notes = _criteria_notes(state, recipes)
     return {
@@ -2057,9 +2035,7 @@ def candidate_reply_node(state: SystemState):
     for i, r in enumerate(candidates, start=1):
         name = r.get("RecipeName") or r.get("title") or "Untitled"
         rid = r.get("recipe_id", "")
-        liked = (r.get("personalization") or {}).get("liked_matches") or []
-        note = f" — matches user likes: {', '.join(liked)}" if liked else ""
-        lines.append(f"{i}. [{name}]({rid}){note}")
+        lines.append(f"{i}. [{name}]({rid})")
     candidates_str = "\n".join(lines)
 
     response = (candidate_reply_prompt | small_llm).invoke({
@@ -2163,10 +2139,11 @@ def extract_constraints_node(state: SystemState):
             search_query=fallback_text, search_type="ingredients", beverage=None, diets=[],
             excluded_ingredients=None, target_calories=None, target_protein=None,
             target_carbs=None, target_fat=None, target_servings=None,
+            names_food=False,
         )
 
     print(f"--- SEARCH QUERY: {result.search_query} ---")
-    print(f"--- SEARCH TYPE: {result.search_type} ---")
+    print(f"--- SEARCH TYPE: {result.search_type} | names_food={result.names_food} ---")
     print(f"--- MACROS: Cal < {result.target_calories} | Pro > {result.target_protein}g ---")
 
     extracted_diets = list(dict.fromkeys(result.diets or []))
@@ -2194,6 +2171,7 @@ def extract_constraints_node(state: SystemState):
     return {
         "search_query": result.search_query,
         "search_type": result.search_type,
+        "names_food": result.names_food,
         "beverage": result.beverage,
         "diets": extracted_diets,
         "diet": extracted_diets[0] if extracted_diets else None,  # legacy mirror
@@ -2261,24 +2239,41 @@ def retrieve_recipes_node(state: dict):
     results = []
     diagnostics = None
     retry_count = 0
+    behavior = state.get("behavioral_preferences") or {}
+    terms = preference_query_terms(
+        {"favorite_foods": pz["preferred_terms"], "behavioral_preferences": behavior}
+    )
+    names_food = bool(state.get("names_food"))
+    merged = merge_search_query(str(query or ""), terms)
 
     for i, stage in enumerate(stages):
         call_args = {
-            "search_query": query,
             "search_type": search_type,
             "beverage": beverage,
             "diets": stage["diets"],
             "excluded_ingredients": excluded_ingredients,
             "past_suggestions": past_suggestions,
             "user_id": state.get("user_id"),
-            "preferred_terms": pz["preferred_terms"],
-            "disliked_ingredients": pz["disliked_ingredients"],
-            "k": 5,
         }
         if stage["macros"]:
             call_args.update(macro_args)
 
-        results = suggest_recipe.invoke(call_args)
+        found = search_recipes_batch([merged], **call_args, k=CANDIDATE_POOL) if merged else []
+        hits = list(found[0] if found else [])
+        if names_food:
+            hits = keep_requested_foods(hits, str(query or ""))
+        if (
+            pz["preferred_terms"]
+            or pz["disliked_ingredients"]
+            or has_behavior(behavior)
+        ):
+            hits = personalize_rerank(
+                hits,
+                pz["preferred_terms"],
+                pz["disliked_ingredients"],
+                behavior,
+            )
+        results = hits[:5]
         if results:
             if i > 0:
                 retry_count = i
@@ -2299,6 +2294,10 @@ def retrieve_recipes_node(state: dict):
         if title and title not in seen_titles:
             updated_past_suggestions.append(title)
             seen_titles.add(title)
+        recipe["recommendation_reason"] = recommendation_reason(
+            (recipe.get("personalization") or {}).get("matches") or [],
+            state.get("user_language"),
+        )
 
     return {
         "retrieved_recipes": results,
