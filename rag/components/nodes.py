@@ -953,6 +953,33 @@ def _dedup_candidate_mods(mods):
             by_query[key] = mod
     return order
 
+def _dedup_same_query_adds(options: list):
+    for strat in options:
+        substitute_queries = {
+            (m.new_ingredient_query or "").strip().lower()
+            for m in strat.modifications
+            if m.action == "substitute" and (m.new_ingredient_query or "").strip()
+        }
+        by_query = {}
+        keep = []
+        for m in strat.modifications:
+            if m.action != "add" or not (m.new_ingredient_query or "").strip():
+                keep.append(m)
+                continue
+            key = m.new_ingredient_query.strip().lower()
+            if key in substitute_queries:
+                print(f"--- SAME-ADD GUARD: '{strat.label}' dropping add '{key}' (already a substitute) ---")
+                continue
+            existing = by_query.get(key)
+            if existing is None:
+                by_query[key] = m
+                keep.append(m)
+            else:
+                print(f"--- SAME-ADD GUARD: '{strat.label}' dropping duplicate add '{key}' ---")
+                if (m.estimated_grams or 0) > (existing.estimated_grams or 0):
+                    existing.estimated_grams = m.estimated_grams
+        strat.modifications = keep
+
 def _key_lemmas(text: str) -> set[str]:
     """Extract lemmatized, lowercased content nouns from an ingredient string, so
     'onion' matches 'onions' and 'tomato' matches 'tomatoes' regardless of which
@@ -2923,7 +2950,7 @@ def propose_modifications_node(state: SystemState):
     # excluding anything already rejected on a prior retry for this same query.
     safety_net_keys = _augment_strategies_with_missed_violators(strategies_result.options, ctx)
     _dedup_same_index_mods(strategies_result.options)
-
+    _dedup_same_query_adds(strategies_result.options)
     allowed_indices = set(
         find_likely_target_indices(ctx["latest_user_request"], current_ingredients, exact_only=bool(ctx.get("requested_diets")))
     )
