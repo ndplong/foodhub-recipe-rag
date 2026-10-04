@@ -389,6 +389,12 @@ def ingest_collection(
     qdrant_client.create_payload_index(collection_name, id_key, field_schema="integer")
 
     if doc_type == "recipe":
+        print("Creating keyword index for RecipeName...")
+        qdrant_client.create_payload_index(
+            collection_name, "RecipeName",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+
         print("Creating keyword index for dietary_restrictions...")
         qdrant_client.create_payload_index(
             collection_name=collection_name,

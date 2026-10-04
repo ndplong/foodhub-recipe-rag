@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 import httpx
 from langchain_core.runnables import Runnable
+from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 from qdrant_client import QdrantClient
 
@@ -30,6 +31,10 @@ from .usage import provider_name, record as record_usage
 
 import fasttext
 import spacy
+import asyncio
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +53,12 @@ _OPENAI_EXTRA_BODY = {
 def _env(key: str, default: str = "") -> str:
     return (os.getenv(key) or default).strip()
 
+def _is_vllm() -> bool:
+    return _env("LLM_BACKEND", "vllm") == "vllm"
+
+
+def _api_key() -> str:
+    return _env("OLLAMA_API_KEY") or "none"
 
 def _primary_url() -> str:
     return normalize_openai_base_url(_env("LLM_PRIMARY_BASE_URL"))
@@ -111,7 +122,12 @@ def _probe_primary(timeout: float) -> bool:
         return False
     models_url = f"{url.rstrip('/')}/models"
     try:
-        response = httpx.get(models_url, timeout=timeout)
+        # response = httpx.get(models_url, timeout=timeout)
+        response = httpx.get(
+            models_url,
+            headers={"Authorization": f"Bearer {_api_key()}"},
+            timeout=timeout,
+        )
         return response.status_code < 400
     except Exception:
         return False
@@ -202,16 +218,31 @@ def _is_transport_error(exc: BaseException) -> bool:
     return any(n in msg for n in needles)
 
 
+# def _make_chat_openai(base_url: str, model: str, **kwargs: Any) -> ChatOpenAI:
+#     extra_body = kwargs.pop("extra_body", _OPENAI_EXTRA_BODY)
+#     return ChatOpenAI(
+#         base_url=base_url,
+#         api_key="none",
+#         model=model,
+#         extra_body=extra_body,
+#         **kwargs,
+#     )
+
 def _make_chat_openai(base_url: str, model: str, **kwargs: Any) -> ChatOpenAI:
-    extra_body = kwargs.pop("extra_body", _OPENAI_EXTRA_BODY)
+    requested_body = kwargs.pop("extra_body", _OPENAI_EXTRA_BODY)
+    # chat_template_kwargs / guided_decoding_backend are vLLM-only
+    extra_body = (
+        requested_body
+        if _is_vllm()
+        else {"reasoning_effort": _env("LLM_REASONING_EFFORT", "low")}
+    )
     return ChatOpenAI(
         base_url=base_url,
-        api_key="none",
+        api_key=_api_key(),
         model=model,
         extra_body=extra_body,
         **kwargs,
     )
-
 
 def _endpoint_for(source: str) -> tuple[str, str]:
     if source == "primary":
@@ -278,6 +309,14 @@ def _track(message: Any) -> None:
         model=_endpoint_for(_active_source)[1],
     )
 
+def _structured_mode() -> str:
+    """'native' = with_structured_output (vLLM guided decoding).
+    'prompt_json' = schema in the prompt, parse + validate ourselves.
+    STRUCTURED_MODE overrides; otherwise vLLM -> native, anything else -> prompt_json."""
+    mode = _env("STRUCTURED_MODE").lower()
+    if mode in {"native", "prompt_json"}:
+        return mode
+    return "native" if _is_vllm() else "prompt_json"
 
 class FailoverStructured(Runnable):
     """Structured-output wrapper that retries once after desktop→Mac failover."""
@@ -306,7 +345,44 @@ class FailoverStructured(Runnable):
         _track(result)
         return result
 
+    @staticmethod
+    def _to_messages(input: Any) -> list:
+        if hasattr(input, "to_messages"):  # PromptValue from `prompt | structured`
+            return list(input.to_messages())
+        if isinstance(input, str):
+            return [HumanMessage(content=input)]
+        return list(input)
+
+    def _prompt_json_invoke(self, input: Any, config: Optional[Any] = None, retries: int = 2) -> Any:
+        schema_json = json.dumps(self._schema.model_json_schema(), ensure_ascii=False)
+        messages = self._to_messages(input) + [
+            HumanMessage(
+                content=(
+                    "Respond with ONLY a single JSON object that matches this JSON schema. "
+                    "No prose, no markdown, no code fences.\n" + schema_json
+                )
+            )
+        ]
+        last: Optional[BaseException] = None
+        for _ in range(retries + 1):
+            try:
+                # FailoverChatModel.invoke handles desktop->Mac failover and usage tracking
+                reply = self._parent.invoke(messages, config=config)
+            except Exception as exc:
+                raise self._error(exc) from exc  # transport errors: don't retry here
+            text = strip_thinking(reply.content or "")
+            match = re.search(r"\{.*\}", text, re.DOTALL)
+            try:
+                if not match:
+                    raise ValueError(f"no JSON object in reply: {text[:80]!r}")
+                return self._schema.model_validate_json(match.group(0))
+            except Exception as exc:
+                last = exc  # parse/validation failure: retry
+        raise self._error(last) from last
+
     def invoke(self, input: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        if _structured_mode() == "prompt_json":
+            return self._prompt_json_invoke(input, config)
         try:
             result = self._bound().invoke(input, config=config, **kwargs)
         except Exception as exc:
@@ -325,6 +401,8 @@ class FailoverStructured(Runnable):
     async def ainvoke(
         self, input: Any, config: Optional[Any] = None, **kwargs: Any
     ) -> Any:
+        if _structured_mode() == "prompt_json":
+            return await asyncio.to_thread(self._prompt_json_invoke, input, config)
         try:
             result = await self._bound().ainvoke(input, config=config, **kwargs)
         except Exception as exc:
@@ -343,6 +421,16 @@ class FailoverStructured(Runnable):
         return self._parsed(result)
 
     def batch(self, inputs: Any, config: Optional[Any] = None, **kwargs: Any) -> Any:
+        if _structured_mode() == "prompt_json":
+            inputs = list(inputs)
+            # RunnableSequence.batch passes one config per input (a list);
+            # a direct .batch() call may pass a single dict or None.
+            configs = list(config) if isinstance(config, list) else [config] * len(inputs)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                return list(pool.map(
+                    lambda pair: self._prompt_json_invoke(pair[0], pair[1]),
+                    zip(inputs, configs),
+                ))
         try:
             results = self._bound().batch(inputs, config=config, **kwargs)
         except Exception as exc:

@@ -235,6 +235,8 @@ extraction_prompt = ChatPromptTemplate.from_messages([
          ONLY extract numbers the USER typed as a goal in their own message. NEVER extract a number that only
          appears in an assistant/AI message describing the current recipe's existing nutrition — that is a fact
          about the dish, not a target the user asked for.
+       - If the conversation states the same target more than once, use the MOST RECENT message's value.
+         If a later message says to drop or ignore a target, return null for it.
        - THE NULL RULE: If a filter or target is not explicitly demanded, you MUST output a true JSON null (or an empty list for diets). Do NOT output the string "null", "None", or "N/A".
        - For 'beverage': NEVER output 'Beverage' for solid foods or desserts.
        - For 'excluded_ingredients': Strictly capture any food the user wants omitted, including both singular and plural forms (e.g., ["onion", "onions"]).
@@ -679,7 +681,18 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
       options are "tamarinds"/"tamales" (similar spelling, wrong ingredient entirely). Never force a pick onto
       the least-bad option just to fill the slot, but never reject a genuinely usable equivalent either.
     - Return exactly one integer per query, in the same order as the queries given.
+    MACRO FIT (only when MACRO GAP below is not "N/A"):
+    - Options may show "[per 100g: kcal, P protein, C carbs, F fat]". MACRO GAP is how far the whole recipe is from
+      the user's per-serving target. Calories, carbs and fat are CEILINGS. Protein is a FLOOR.
+    - Diet compliance and same culinary role come FIRST. Among the options that pass those rules, pick the one that
+      moves the recipe toward the target: for a protein gap, more protein per 100g; for a calorie, fat or carb ceiling,
+      less of that nutrient per 100g.
+    - If a query lists REPLACES, compare the option's per-100g values with the replaced ingredient's. Do not pick an
+      option that worsens a ceilinged nutrient or the protein shortfall when another valid option does not.
+    - For an addition (no REPLACES), size estimated_grams so that per-100g value x grams / 100 covers most of the
+      remaining gap, within a believable serving (about 150g for protein foods, 30g for fats and oils, 100g for other foods).
 
+    
     For EACH selection, also estimate a realistic weight in grams for how much of that ingredient this recipe
     would actually use, given its role (main component vs. seasoning vs. garnish). Use the category guidance
     in the schema. Never output 0.
@@ -687,6 +700,7 @@ batch_ingredient_selection_prompt = ChatPromptTemplate.from_messages([
     === CURRENT SESSION CONSTRAINTS ===
     RECIPE: {recipe_name}
     TARGET DIET: {requested_diet}
+    MACRO GAP: {macro_gap}
     QUERY COUNT: There are EXACTLY {num_queries} queries below, numbered 0 to {max_query_index}. Return
     EXACTLY {num_queries} entries in "selections" — each query_index from 0 to {max_query_index} must
     appear exactly once. Never output a query_index beyond {max_query_index}.
@@ -719,12 +733,17 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
        - If you substituted, name both the old and new ingredients (translated).
     2. 'recipe_title' string: The recipe name translated into the reply language.
     3. 'steps' array: Cooking instructions in the reply language.
-       - Start from ORIGINAL COOKING STEPS: keep its technique, order, and level of detail, but
-         rewrite or insert steps so they match CURRENT INGREDIENTS. Never produce a sentence that
-         trails off or leaves a fragment where something was cut out.
-       - If a step in the original existed only to handle something that's now removed (e.g.
-         "sprinkle with cheese" when cheese was removed), drop that step entirely rather than
-         leaving a hollow instruction.
+       - First fill 'step_review': go through EVERY ORIGINAL COOKING STEP and read the whole sentence,
+         not just the ingredient name. Check each noun, verb object and phrase (e.g. "buttered dish",
+         "add the ___", "serve with ___", "stir in ___") against CURRENT INGREDIENTS and REMOVED INGREDIENTS.
+       - Keep the SAME number of steps as ORIGINAL COOKING STEPS (minus any DROPPED). Never merge several
+         original steps into one, never chain actions with semicolons, and do not re-list every
+         ingredient's quantity in a step. Name only what that step actually uses, in the original's style.
+       - Then write 'steps' from that review: KEEP untouched what is fine, REWRITE what is affected, and
+         DROP what only existed for something now removed. Technique, order and level of detail stay as in
+         the original.
+       - Every rewritten step must be a complete sentence: read it back once. If a verb has no object, a
+         quantity has no ingredient, or a clause trails off, fix it before finalising.
        - Ensure the instructions make logical sense with the NEW ingredients.
 
     CRITICAL — INGREDIENT/STEP CONSISTENCY (highest priority):
@@ -738,8 +757,10 @@ modification_steps_prompt = ChatPromptTemplate.from_messages([
       combines it with the rest. Never simmer it raw with rice or vegetables.
     - If ORIGINAL COOKING STEPS mention a food that is not in CURRENT INGREDIENTS, drop that mention
       instead of carrying it over.
+    - Do not write "buttered", "greased with butter" or similar for an ingredient that is not in CURRENT
+      INGREDIENTS; write "greased" (or "oiled" if an oil is listed).
     - Drop original steps that only existed for removed ingredients.
-    - Fill 'new_ingredient_usage' first, then write 'steps' to match it exactly.
+    - Fill 'new_ingredient_usage' first, then 'step_review', then write 'steps' to match both exactly.
 
     === CURRENT SESSION CONSTRAINTS ===
     REPLY LANGUAGE: {reply_language}

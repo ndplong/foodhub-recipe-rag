@@ -4,12 +4,41 @@
       "Beef, ground, 80% lean meat / 20% fat, raw",
       "Chicken, broiler or fryers, breast, skinless, boneless, meat only, raw",
       "Pork, fresh, loin, center loin (chops), boneless, separable lean only, raw",
-      "Fish, tilapia, raw"
+      "Fish, tilapia, raw",
+      "Egg, whole, raw, fresh"
     ],
-    "dairy": ["Cheese, cheddar", "Yogurt, plain, low fat"],
-    "starch": ["Rice, white, long-grain, regular, raw, enriched"],
-    "liquid": ["Soup, chicken broth, ready-to-serve", "Soup, SWANSON, vegetable broth"],
-    "sweetener": ["Sugars, granulated"]
+    "dairy": [
+      "Cheese, cheddar, sharp, sliced",
+      "Yogurt, plain, low fat",
+      "Milk, whole, 3.25% milkfat, with added vitamin D",
+      "Cream, fluid, heavy whipping",
+      "Butter, salted"
+    ],
+    "fat": [
+      "Oil, olive, salad or cooking",
+      "Oil, vegetable, soybean, refined"
+    ],
+    "starch": [
+      "Rice, white, long-grain, regular, raw, enriched",
+      "Wheat flour, white, all-purpose, enriched, bleached",
+      "Pasta, dry, enriched",
+      "Potatoes, flesh and skin, raw"
+    ],
+    "vegetable": [
+      "Onions, raw",
+      "Garlic, raw",
+      "Tomatoes, red, ripe, raw, year round average"
+    ],
+    "liquid": [
+      "Soup, chicken broth, ready-to-serve",
+      "Soup, SWANSON, vegetable broth"
+    ],
+    "sweetener": [
+      "Sugars, granulated"
+    ],
+    "seasoning": [
+      "Salt, table"
+    ]
   },
   "Gluten Free": [
     "Sorghum flour, whole-grain",
@@ -20,15 +49,15 @@
     "Sweetener, syrup, agave"
   ],
   "Dairy Free": [
-    "Seeds, sunflower seed butter, without salt",
+    "Margarine, regular, 80% fat, composite, stick, without salt",
     "Beverages, almond milk, unsweetened, shelf stable",
     "Sour cream, imitation, cultured",
-    "Tofu yogurt"
+    "Tofu yogurt",
+    "Oil, coconut"
   ],
   "Vegan": [
-    "Tofu, firm, prepared with calcium sulfate and magnesium chloride (nigari)",
-    "Seeds, sunflower seed butter, with salt added",
-    "Beverages, almond milk, sweetened, vanilla flavor",
+    "Tofu, raw, firm, prepared with calcium sulfate",
+    "Beverages, almond milk, sweetened, vanilla flavor, ready-to-drink",
     "Sweetener, syrup, agave",
     "Soup, SWANSON, vegetable broth",
     "Egg substitute, powder",
@@ -37,13 +66,17 @@
     "Tofu yogurt",
     "Seaweed, agar, dried",
     "Soybean, curd cheese",
-    "Beverages, Wine, non-alcoholic"
+    "Beans, black, mature seeds, cooked, boiled, without salt",
+    "Chickpeas (garbanzo beans, bengal gram), mature seeds, cooked, boiled, without salt",
+    "Lentils, mature seeds, cooked, boiled, without salt"
   ],
   "Vegetarian": [
-    "Tofu, firm, prepared with calcium sulfate and magnesium chloride (nigari)",
-    "Soup, SWANSON, vegetable broth"
+    "Tofu, raw, firm, prepared with calcium sulfate",
+    "Soup, SWANSON, vegetable broth",
+    "Egg, whole, raw, fresh",
+    "Cheese, mozzarella, whole milk"
   ],
   "Nut Free": [
-    "Seeds, sunflower seed butter, with salt added"
+    "Seeds, sunflower seed butter, with salt added (Includes foods for USDA's Food Distribution Program)"
   ]
 }

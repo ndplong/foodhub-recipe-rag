@@ -55,11 +55,30 @@ def _personalize_rerank(results, preferred_terms, disliked_ingredients,
         hay = f"{r.get('RecipeName', '')} {' '.join(map(str, ner))}".lower()
         liked = [t for t in (preferred_terms or []) if t and _term_hit(t, hay)]
         disliked = [t for t in (disliked_ingredients or []) if t and _term_hit(t, hay)]
-        base = (r.get("relevance_score") or 0) / top
+        base = ((r.get("relevance_score") or 0) - lo) / span
         r["personalization"] = {"liked_matches": liked, "disliked_matches": disliked}
         r["final_score"] = (base + min(len(liked) * like_bonus, like_cap)
                             - len(disliked) * dislike_penalty)
     return sorted(results, key=lambda r: r["final_score"], reverse=True)
+
+def _term_variants(term: str) -> list:
+    """The text index has no stemmer, so exclude singular and plural forms of the last word."""
+    t = (term or "").strip().lower()
+    if not t:
+        return []
+    *head, last = t.split()
+    forms = {last}
+    if last.endswith("ies") and len(last) > 4:
+        forms.add(last[:-3] + "y")
+    elif last.endswith("es") and len(last) > 3:
+        forms.update({last[:-2], last[:-1]})
+    elif last.endswith("s") and len(last) > 3:
+        forms.add(last[:-1])
+    else:
+        forms.update({last + "s", last + "es"})
+        if last.endswith("y") and len(last) > 2 and last[-2] not in "aeiou":
+            forms.add(last[:-1] + "ies")
+    return [" ".join(head + [f]) for f in sorted(forms)]
 
 @tool
 def suggest_recipe(
@@ -102,18 +121,26 @@ def suggest_recipe(
     
     if excluded_ingredients:
         for term in excluded_ingredients:
-            not_condition.append(
-                qdrant_models.FieldCondition(
-                    key="ingredients",
-                    match=qdrant_models.MatchText(text=term)
+            for variant in _term_variants(term):
+                not_condition.append(
+                    qdrant_models.FieldCondition(
+                        key="ingredients",
+                        match=qdrant_models.MatchText(text=variant),
+                    )
                 )
-            )
 
     if past_suggestions:
+        q = (search_query or "").strip().lower()
         for title in past_suggestions:
+            t = title.lower()
+            asked_by_name = search_type == "title" and q and (
+                t == q or (len(t.split()) >= 2 and t in q)  # full title typed, e.g. "three bean curry recipe"
+            )
+            if asked_by_name:
+                continue  # the user asked for this dish by name, so don't hide it
             not_condition.append(
                 qdrant_models.FieldCondition(
-                    key="RecipeName", 
+                    key="RecipeName",
                     match=qdrant_models.MatchValue(value=title)
                 )
             )
@@ -454,15 +481,15 @@ def search_ingredient_hybrid_batch(
         must_not_conditions = list(not_conditions_base)
         exclude_entry = exclude_ids[i] if exclude_ids else None
         if exclude_entry is not None:
-            ids_to_exclude = exclude_entry if isinstance(exclude_entry, list) else [exclude_entry]
-            for eid in ids_to_exclude:
-                if eid is not None:
-                    must_not_conditions.append(
-                        qdrant_models.FieldCondition(
-                            key="ID",
-                            match=qdrant_models.MatchValue(value=eid)
-                        )
+            raw_ids = exclude_entry if isinstance(exclude_entry, list) else [exclude_entry]
+            ids_to_exclude = list(dict.fromkeys(e for e in raw_ids if e is not None))
+            if ids_to_exclude:
+                must_not_conditions.append(
+                    qdrant_models.FieldCondition(
+                        key="ID",
+                        match=qdrant_models.MatchAny(any=ids_to_exclude),
                     )
+                )
 
         query_filter = qdrant_models.Filter(
             must=must_conditions_base if must_conditions_base else None,
@@ -482,10 +509,14 @@ def search_ingredient_hybrid_batch(
             )
         )
 
-    batch_results = qdrant_client.query_batch_points(
-        collection_name=INGREDIENT_COLLECTION_NAME,
-        requests=requests,
-    )
+    try:
+        batch_results = qdrant_client.query_batch_points(
+            collection_name=INGREDIENT_COLLECTION_NAME,
+            requests=requests,
+        )
+    except Exception as e:
+        print(f"--- search_ingredient_hybrid_batch ERROR: {e} ---")
+        return [[] for _ in queries]
 
     all_formatted = []
     for result in batch_results:

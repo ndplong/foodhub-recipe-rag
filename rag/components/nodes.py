@@ -890,6 +890,37 @@ def _macro_overshoot(per_serving: dict, state) -> float:
         miss += max(0.0, (cur - target) / target) if is_ceiling else max(0.0, (target - cur) / target)
     return miss
 
+def _macro_tag(meta: dict) -> str:
+    def g(k):
+        try:
+            return round(float((meta or {}).get(k) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return (f"[per 100g: {g('Calories (kcal)')} kcal, P {g('Protein (g)')}g, "
+            f"C {g('Carbohydrates (g)')}g, F {g('Fat (g)')}g]")
+
+
+def _macro_gap_str(state, nutri: dict) -> str:
+    """How far each active target is from the current recipe (per serving). 'N/A' when no target is set."""
+    lines = []
+    for label, key, tkey, ceiling, unit in (
+        ("Calories", "Calories (kcal)", "target_calories", True, "kcal"),
+        ("Protein", "Protein (g)", "target_protein", False, "g"),
+        ("Carbs", "Carbohydrates (g)", "target_carbs", True, "g"),
+        ("Fat", "Fat (g)", "target_fat", True, "g"),
+    ):
+        target = state.get(tkey)
+        if not target:
+            continue
+        cur = nutri.get(key, 0) or 0
+        gap = (cur - target) if ceiling else (target - cur)
+        if gap > 0:
+            lines.append(f"{label}: now {round(cur)}{unit}, target {'<=' if ceiling else '>='}{target}{unit}, "
+                         f"need to {'cut' if ceiling else 'add'} about {round(gap)}{unit}")
+        else:
+            lines.append(f"{label}: now {round(cur)}{unit}, already meets target, do not worsen it")
+    return "; ".join(lines) or "N/A"
+
 def format_macro_nutrition(nutri: dict) -> str:
     lines = []
     for key in DISPLAY_MACRO_KEYS:
@@ -1014,27 +1045,34 @@ def _patch_stale_steps(
                     end_char = max([t.idx + len(t.text) for t in attached_nodes])
                     exact_phrase = step[start_char:end_char]
                     
-                    # 3. Cleanly remove the targeted phrase and its connecting words
+                    # 3. Remove ONLY the matched phrase (plus the "and"/"or" joining it), not the rest of the clause
+                    D = r"(?:(?:the|a|an|your|some|of)\s+)*"
+                    P = re.escape(exact_phrase)
                     clause_pattern = re.compile(
-                        rf"[,]?\s*(?:with|and|plus)?\s*\b{re.escape(exact_phrase)}\b[^,.]*", 
-                        re.IGNORECASE
+                        rf"\s*,?\s*(?:and|or|plus)\s+{D}\b{P}\b|\s*{D}\b{P}\b(?:\s+(?:and|or)\b)?",
+                        re.IGNORECASE,
                     )
                     cleaned = clause_pattern.sub("", cleaned)
 
-                    # The clause-strip above can leave a bare connector word stranded right before
-                    # the next punctuation once its object was deleted (e.g. "Add your ." /
-                    # "Place the ."). Collapse those instead of shipping a broken sentence.
+                    # A verb or preposition can be left stranded before punctuation ("add,", "with.", "the,")
                     DANGLING_CONNECTOR_RE = re.compile(
-                        r"\b(?:a|an|the|your|my|our|their|his|her|its|some|of|with|in|into|from|to|for|by|on|at)\s*([.,!?])",
+                        r"\b(?:add|stir in|mix in|pour in|toss with|sprinkle with|top with|season with|"
+                        r"a|an|the|your|my|our|their|his|her|its|some|of|with|in|into|from|to|for|by|on|at)"
+                        r"\s*([.,!?])",
                         re.IGNORECASE,
                     )
                     cleaned = DANGLING_CONNECTOR_RE.sub(r"\1", cleaned)
+                    cleaned = re.sub(r"\s*,(?:\s*,)+", ",", cleaned)   # ", ," -> ","
+                    cleaned = re.sub(r"\s+([.,!?])", r"\1", cleaned)   # "word ." -> "word."
+                    cleaned = re.sub(r"^[\s,;]+", "", cleaned)         # leading comma
                     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-                    
-                new_patched.append(cleaned if cleaned.strip() else step)
+
+                # Step only existed for the removed ingredient (nothing left but punctuation): drop it
+                if len(re.findall(r"[A-Za-z]+", cleaned)) >= 2:
+                    new_patched.append(cleaned)
             else:
                 new_patched.append(step)
-        patched = new_patched
+        patched = new_patched or patched
 
     return patched
 
@@ -1386,6 +1424,7 @@ def _search_all_option_ingredients(
     recipe_name: str = "N/A",
     rejected_by_query: Optional[dict] = None,
     safety_net_keys: Optional[set] = None,
+    macro_gap: str = "N/A",
 ):
     """Batch-search every new_ingredient_query, then run the SAME strict selector
     used at apply-time so 'availability' reflects true selectability, not just
@@ -1397,6 +1436,8 @@ def _search_all_option_ingredients(
     """
     safety_net_keys = safety_net_keys or set()
     rejected_by_query = rejected_by_query or {}
+    show_macros = bool(macro_gap) and macro_gap != "N/A"
+    grams_by_key = {}
     replaces_by_key = {}
     seen_queries = {}
     for strat in strategies_result.options:
@@ -1408,7 +1449,11 @@ def _search_all_option_ingredients(
                 continue
             if (mod.action == "substitute" and mod.old_ingredient_index is not None
                     and 0 <= mod.old_ingredient_index < len(current_ingredients)):
-                replaces_by_key[key] = _ing_display(current_ingredients[mod.old_ingredient_index])
+                ing_old = current_ingredients[mod.old_ingredient_index]
+                replaces_by_key[key] = _ing_display(ing_old) + (
+                    f" ({ing_old.get('weight_grams')}g per serving) {_macro_tag(ing_old.get('base_metadata'))}"
+                    if show_macros else ""
+                )
             exclude_ids = list(rejected_by_query.get(key, []))
             if mod.action == "substitute" and mod.old_ingredient_index is not None:
                 if 0 <= mod.old_ingredient_index < len(current_ingredients):
@@ -1437,7 +1482,9 @@ def _search_all_option_ingredients(
                 f"QUERY {i}: \"{key}\"\n"
                 + (f"REPLACES (original recipe ingredient): {replaces_by_key[key]}\n" if key in replaces_by_key else "")
                 + "Options:\n" + "\n".join(
-                    f"[{idx}] {r['metadata'].get('NaturalName', r['name'])}" for idx, r in enumerate(res)
+                    f"[{idx}] {r['metadata'].get('NaturalName', r['name'])}"
+                    f"{(' ' + _macro_tag(r['metadata'])) if show_macros else ''}"
+                    for idx, r in enumerate(res)
                 )
                 for i, (key, res) in enumerate(pending)
             ])
@@ -1451,18 +1498,43 @@ def _search_all_option_ingredients(
                     "batched_queries_str": batched_queries_str,
                     "num_queries": len(pending),
                     "max_query_index": len(pending) - 1,
+                    "macro_gap": macro_gap,
                 })
                 sel_by_idx = {s.query_index: s for s in batch_result.selections}
                 for i, (key, res) in enumerate(pending):
                     sel = sel_by_idx.get(i)
                     if sel is not None and 0 <= sel.best_index < len(res):
                         selection_cache[key] = sel.best_index
+                        if show_macros and sel.estimated_grams and sel.estimated_grams > 0:
+                            grams_by_key[key] = float(sel.estimated_grams)
                     else:
                         selection_cache[key] = None
             except Exception as e:
                 print(f"--- PROPOSE-TIME SELECTION ERROR (fail-open): {e} ---")
                 for key, res in pending:
                     selection_cache[key] = None
+    if grams_by_key:
+        for strat in strategies_result.options:
+            for mod in strat.modifications:
+                if mod.action != "add" or not mod.new_ingredient_query:
+                    continue
+                key = mod.new_ingredient_query.lower()
+                g = grams_by_key.get(key)
+                res = cache.get(key) or []
+                sel = selection_cache.get(key)
+                if not g or not (res and sel is not None and 0 <= sel < len(res)):
+                    continue
+                meta = res[sel].get("metadata") or {}
+                cat = _resolve_category(
+                    (meta.get("unit_conversions") or {}).get("category", ""),
+                    (meta.get("NaturalName") or res[sel]["name"]).lower(),
+                )
+                if cat in {"spice", "herb", "powder"}:
+                    continue  # seasonings keep the planner's amount
+                base = float(mod.estimated_grams or 0)
+                if base > 0:
+                    g = min(max(g, base * 0.5), base * 3)
+                mod.estimated_grams = round(min(g, 200.0), 1)
 
     for key in seen_queries:
         res = cache.get(key) or []
@@ -2073,8 +2145,10 @@ def bind_selected_recipe_node(state: SystemState):
 
 def extract_constraints_node(state: SystemState):
     print("--- NODE: EXTRACTING CONSTRAINTS ---")
+    bound = bool((state.get("current_recipe") or {}).get("RecipeName"))
+    window = 3 if (state.get("turn_action") == "modify" and bound) else 2
     try:
-        recent_human_messages = _recent_humans(state, 2)
+        recent_human_messages = _recent_humans(state, window)
         chain = extraction_prompt | small_llm.with_structured_output(
             RecipeConstraints, method="json_schema", strict=True,
         )
@@ -2098,7 +2172,7 @@ def extract_constraints_node(state: SystemState):
     extracted_diets = list(dict.fromkeys(result.diets or []))
     # Deterministic alcohol fix: the small extractor sometimes returns "Alcoholic" for "alcohol-free".
     _recent_text = " ".join(
-        str(getattr(m, "content", m)) for m in _recent_humans(state, 2)
+        str(getattr(m, "content", m)) for m in _recent_humans(state, window)
     ).lower()
     if NON_ALCOHOLIC_PATTERN.search(_recent_text):
         extracted_diets = ["Non-Alcoholic" if d == "Alcoholic" else d for d in extracted_diets]
@@ -2318,10 +2392,12 @@ def calculate_nutrition_node(state: SystemState):
             for key, value in calc_nutri.items():
                 grand_totals[key] = grand_totals.get(key, 0.0) + value
 
+    seed_totals = _nutrition_from_per_serving_grams(grand_totals, servings)
     return {
         "current_recipe": recipe,
         "current_recipe_ingredients": full_breakdown,
-        "total_nutrition": _nutrition_from_per_serving_grams(grand_totals, servings)
+        "total_nutrition": seed_totals,
+        "seed_nutrition": seed_totals.get("per_serving", {}),
     }
 
 _SERVING_QTY_RE = re.compile(
@@ -2424,23 +2500,35 @@ def scale_macros_node(state: SystemState):
     if current_cal == 0:
         return state
 
-    candidates = []
-    if target_cal and current_cal > 0:
-        candidates.append(target_cal / current_cal)
+    # Each target bounds the multiplier: ceilings give an upper limit, the protein floor a lower one.
+    hi, lo = float("inf"), 0.0
+    for target, current in ((target_cal, current_cal),
+                            (target_carbs, current_carbs),
+                            (target_fat, current_fat)):
+        if target and current > 0:
+            hi = min(hi, target / current)
     if target_pro and current_pro > 0:
-        candidates.append(target_pro / current_pro)
-    if target_carbs and current_carbs > 0:
-        candidates.append(target_carbs / current_carbs)
-    if target_fat and current_fat > 0:
-        candidates.append(target_fat / current_fat)
+        lo = target_pro / current_pro
 
-    if not candidates:
-        return state
+    if lo <= hi:
+        # One scale factor satisfies every target. Take the gentlest one inside the window.
+        multiplier = min(max(1.0, lo), hi)
+    else:
+        # Scaling alone can't satisfy everything. Take whichever end misses the least.
+        current_macros = {
+            "Calories (kcal)": current_cal,
+            "Protein (g)": current_pro,
+            "Carbohydrates (g)": current_carbs,
+            "Fat (g)": current_fat,
+        }
+        multiplier = min(
+            (lo, hi),
+            key=lambda m: _macro_overshoot({k: v * m for k, v in current_macros.items()}, state),
+        )
 
-    # Pick the multiplier closest to 1.0 (least disruption to the recipe)
-    multiplier = min(candidates, key=lambda x: abs(x - 1.0))
-    multiplier = max(0.5, min(multiplier, 2.0))
-    print(f"--- FINAL MACRO MULTIPLIER: {round(multiplier, 2)} ---")
+    max_up = 2.0 if target_cal else 1.5  # without a calorie ceiling, don't turn the dish into a double portion
+    multiplier = max(0.5, min(multiplier, max_up))
+    print(f"--- FINAL MACRO MULTIPLIER: {round(multiplier, 2)} (window {round(lo, 2)}–{round(hi, 2)}) ---")
 
     if abs(multiplier - 1.0) < 0.01:
         return state  # nothing to scale, so don't re-snap the recipe for no reason
@@ -2454,11 +2542,10 @@ def scale_macros_node(state: SystemState):
             else:
                 base_metadata = ing.get("base_metadata", {})
                 category = base_metadata.get("unit_conversions", {}).get("category", "")
-                effective_multiplier = (
-                    multiplier ** DAMPENING_EXPONENT
-                    if category in DAMPENED_SCALING_CATEGORIES
-                    else multiplier
+                dampen = category in DAMPENED_SCALING_CATEGORIES and not (
+                    category == "oil" and multiplier < 1
                 )
+                effective_multiplier = multiplier ** DAMPENING_EXPONENT if dampen else multiplier
                 target_weight = ing["weight_grams"] * effective_multiplier
 
                 new_ing = {**ing}
@@ -2561,6 +2648,13 @@ def _modification_context(state: SystemState, force_recompute: bool = False):
     requested_diet_display = ", ".join(requested_diets) if requested_diets else "None"
 
     detected_intent = detect_intent(latest_user_request)
+    has_macro_target = any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat"))
+    mentions_macro = bool(re.search(r"\b(?:calor\w*|kcal|protein\w*|carb\w*|fats?|macro\w*)\b", latest_user_request.lower()))
+    if has_macro_target and (
+        (detected_intent == "REDUCTION" and mentions_macro)   # "reduce the calories", not "reduce the sugar"
+        or detected_intent.startswith("AMBIGUOUS")            # "make it vegan", "try again", etc.
+    ):
+        detected_intent = "MACRO_TARGET"
 
     return {
         "current_ingredients": current_ingredients,
@@ -2858,6 +2952,7 @@ def propose_modifications_node(state: SystemState):
     ingredient_search_cache, availability_by_label, selection_cache = _search_all_option_ingredients(
         strategies_result, current_ingredients, ctx["requested_diets"], ctx["recipe_name"],
         rejected_by_query, safety_net_keys,
+        macro_gap=_macro_gap_str(state, ctx["current_nutri"]) if macro_set else "N/A",
     )
 
     deduped_strats, duplicate_strats = _dedup_strategy_options(strategies_result.options, ingredient_search_cache)
@@ -3189,6 +3284,9 @@ def apply_modification_node(state: SystemState):
         else:
             updated_ingredients.append(ing.copy())
 
+    macro_gap_str = _macro_gap_str(state, ctx.get("current_nutri") or {})
+    show_macros = macro_gap_str != "N/A"
+
     # --- APPLY ADD/SUBSTITUTE RESULTS (using the single batched selection call) ---
     pending = []
     for mod, valid_results in zip(candidate_mods, addsub_results):
@@ -3205,7 +3303,9 @@ def apply_modification_node(state: SystemState):
 
             continue
         options_str = "\n".join([
-            f"[{idx}] {res['metadata'].get('NaturalName', res['name'])}" for idx, res in enumerate(valid_results)
+            f"[{idx}] {res['metadata'].get('NaturalName', res['name'])}"
+            f"{(' ' + _macro_tag(res['metadata'])) if show_macros else ''}"
+            for idx, res in enumerate(valid_results)
         ])
         pending.append({"mod": mod, "valid_results": valid_results, "options_str": options_str})
 
@@ -3248,6 +3348,7 @@ def apply_modification_node(state: SystemState):
                 "batched_queries_str": batched_queries_str,
                 "num_queries": len(needs_llm),
                 "max_query_index": len(needs_llm) - 1,
+                "macro_gap": macro_gap_str,
             })
             by_query_index = {}
             for sel in batch_result.selections:
@@ -3877,18 +3978,30 @@ def validate_recipe_node(state: SystemState):
     per_serving_carbs = nutri.get("Carbohydrates (g)", 0)
     per_serving_fat = nutri.get("Fat (g)", 0)
 
-    if per_serving_cal >= 50:  # skip if already caught by the floor above
-        if not target_pro and (target_cal or target_carbs or target_fat) and per_serving_pro < 5:
+    seed = state.get("seed_nutrition") or {}
+
+    def _collapsed(key, current, abs_floor):
+        """True only if the macro was meaningfully present in the seed and got wrecked."""
+        base = seed.get(key, 0) or 0
+        if base < abs_floor * 2:   # dish never had much of it, so don't flag it
+            return False
+        return current < max(abs_floor, base * 0.4)
+
+    if per_serving_cal >= 50:
+        if not target_pro and (target_cal or target_carbs or target_fat) \
+                and _collapsed("Protein (g)", per_serving_pro, 5):
             deterministic_errors.append(
                 f"Hitting the other targets dropped protein to {per_serving_pro}g/serving — "
                 f"that's not a real version of this dish."
             )
-        if not target_carbs and (target_cal or target_pro or target_fat) and per_serving_carbs < 3:
+        if not target_carbs and (target_cal or target_pro or target_fat) \
+                and _collapsed("Carbohydrates (g)", per_serving_carbs, 3):
             deterministic_errors.append(
                 f"Hitting the other targets dropped carbs to {per_serving_carbs}g/serving, "
                 f"which is implausible for this dish."
             )
-        if not target_fat and (target_cal or target_pro or target_carbs) and per_serving_fat < 1:
+        if not target_fat and (target_cal or target_pro or target_carbs) \
+                and _collapsed("Fat (g)", per_serving_fat, 1):
             deterministic_errors.append(
                 f"Hitting the other targets dropped fat to {per_serving_fat}g/serving, "
                 f"which is implausible for this dish."

@@ -139,6 +139,7 @@ class SystemState(MessagesState):
     current_recipe: dict
     current_recipe_ingredients: List[dict]
     total_nutrition: dict
+    seed_nutrition: Optional[dict]
     applied_modifications: Optional[List[str]]
     removed_raw_phrases: Optional[List[str]]
     validation_passed: Optional[bool]
@@ -440,8 +441,11 @@ class RecipeSteps(BaseModel):
             "Empty list if NEW INGREDIENTS is 'None'."
         )
     )
+    step_review: List[str] = Field(
+        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Follow step_review exactly: KEEP steps stay as written, REWRITE steps are rewritten as complete sentences, DROP steps are omitted. One step per original step (do not merge or split), one or two short sentences each, no semicolon chains. Every step number referenced in new_ingredient_usage must match what the step actually says."
+    )
     steps: List[str] = Field(
-        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Keep each step to one clear sentence. Every step number referenced in new_ingredient_usage must match what the step actually says."
+        description="Clean, logical cooking steps using ONLY the updated ingredients, in the reply language. Follow step_review exactly: KEEP steps stay as written, REWRITE steps are rewritten as complete sentences, DROP steps are omitted. Keep each step to one clear sentence. Every step number referenced in new_ingredient_usage must match what the step actually says."
     )
 
 class AmbiguousStepFix(BaseModel):

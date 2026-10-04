@@ -17,3 +17,7 @@ venv/
 run_benchmark.py
 .env.benchmark
 test_output
+a.py
+probe_json_schema.py
+time_models.py
+tests/*
