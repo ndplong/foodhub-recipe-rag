@@ -112,7 +112,7 @@ def _merge_accepted(indexes: list[int], by_index: dict[int, dict[str, Any]], nam
     return True
 
 
-def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, Any]]:
+def _merge_aisle(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not lines:
         return []
     if len(lines) == 1:
@@ -128,7 +128,6 @@ def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, A
         chain = aisle_merge_prompt | small_llm.with_structured_output(AisleMergeResult)
         result: AisleMergeResult = chain.invoke(
             {
-                "language": language,
                 "lines_str": _format_merge_lines(lines),
             }
         )
@@ -171,7 +170,6 @@ def _merge_aisle(lines: list[dict[str, Any]], language: str) -> list[dict[str, A
 
 def group_shopping_list(payload: dict[str, Any]) -> dict[str, Any]:
     recipes = [row for row in (payload.get("recipes") or []) if isinstance(row, dict)]
-    language = str(payload.get("language") or "en").strip() or "en"
     indexed = _index_lines(recipes)
     if not indexed:
         return {"groups": []}
@@ -189,7 +187,7 @@ def group_shopping_list(payload: dict[str, Any]) -> dict[str, Any]:
             {
                 "aisle_key": aisle_key,
                 "aisle": labels[aisle_key],
-                "items": _merge_aisle(lines, language),
+                "items": _merge_aisle(lines),
             }
         )
     return {"groups": groups}

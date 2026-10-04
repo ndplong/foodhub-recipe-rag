@@ -1188,7 +1188,6 @@ def _find_ambiguous_pronoun_steps(
 def _fix_ambiguous_steps(
     steps: list[str],
     flagged: list[dict],
-    reply_language: str,
 ) -> list[str]:
     """One small batched LLM call, fixing ONLY the pronoun in each flagged step —
     not regenerating the sentence."""
@@ -1202,7 +1201,6 @@ def _fix_ambiguous_steps(
         {
             "step_text": steps[item["index"]],
             "resolved_name": item["resolved_name"],
-            "reply_language": reply_language,
         }
         for item in flagged
     ]
@@ -1992,7 +1990,6 @@ def companion_response_node(state: SystemState):
     candidates = state.get("candidate_recipes") or []
     clarifying = state.get("clarifying_question") or ""
     bound_name = (state.get("current_recipe") or {}).get("RecipeName")
-    reply_language = reply_language_from_state(state)
 
     if action == "discuss":
         chat_history = _trim_history(state["messages"], 7)
@@ -2003,7 +2000,6 @@ def companion_response_node(state: SystemState):
             chat_history = [recipe_context] + chat_history
         response = (discuss_prompt | small_llm).invoke({
             "chat_history": chat_history,
-            "reply_language": reply_language,
         })
         return {"messages": [response], "phase": state.get("phase") or "gather"}
 
@@ -2019,7 +2015,6 @@ def companion_response_node(state: SystemState):
             "candidates_str": _candidates_display(candidates),
             "clarifying_question": clarifying or "Which dish did you mean? Say the name or the number.",
             "chat_history": _recent_humans(state, 1),
-            "reply_language": reply_language,
         })
         return {"messages": [response], "phase": "await_selection"}
 
@@ -2027,7 +2022,6 @@ def companion_response_node(state: SystemState):
         "user_profile_str": format_profile_for_prompt(state),
         "clarifying_question": clarifying or "What would you like to cook?",
         "chat_history": _trim_history(state["messages"], 4),
-        "reply_language": reply_language,
     })
     return {"messages": [response], "phase": "gather"}
 
@@ -2086,7 +2080,6 @@ def candidate_reply_node(state: SystemState):
     response = (candidate_reply_prompt | small_llm).invoke({
         "criteria_notes": state.get("pending_criteria_notes") or "None",
         "candidates_str": candidates_str,
-        "reply_language": reply_language,
     })
     return {
         "messages": [response],
@@ -3156,10 +3149,20 @@ def modification_options_reply_node(state: SystemState):
     print("--- NODE: MODIFICATION OPTIONS REPLY ---")
     options = state.get("pending_modification_options") or []
     lines = "\n".join(f"{i}. {o['label']} — {o['rationale']}" for i, o in enumerate(options, start=1))
-    if is_vietnamese(reply_language_from_state(state)):
-        text = f"Mình có vài hướng chỉnh sửa cho bạn:\n\n{lines}\n\nBạn muốn chọn cách nào?"
-    else:
-        text = f"Here are a few ways to make that change:\n\n{lines}\n\nWhich one would you like?"
+    reply_language = reply_language_from_state(state)
+    try:
+        response = (modification_options_reply_prompt | small_llm).invoke({
+            "options_str": lines,
+        })
+        text = (getattr(response, "content", "") or "").strip()
+    except Exception as exc:
+        print(f"--- MODIFICATION OPTIONS REPLY ERROR: {exc} ---")
+        text = ""
+    if not text:
+        if is_vietnamese(reply_language):
+            text = f"Mình có vài hướng chỉnh sửa cho bạn:\n\n{lines}\n\nBạn muốn chọn cách nào?"
+        else:
+            text = f"Here are a few ways to make that change:\n\n{lines}\n\nWhich one would you like?"
     return {"messages": [AIMessage(content=text)], "phase": "await_modification_selection"}
 
 
@@ -3669,18 +3672,28 @@ def _stem(w: str) -> str:
         return w[:-1]
     return w
 
-def _missing_from_query(query: str, ingredient_lines: list) -> list:
-    """Ingredient lines that match none of the comma-separated terms the user searched with."""
+def _missing_indexes(query: str, ingredient_lines: list) -> list[int]:
+    """Indexes of lines that match none of the comma-separated English search terms."""
     terms = [set(re.findall(r"[a-z0-9]+", t.lower())) for t in (query or "").split(",") if t.strip()]
     terms = [t for t in terms if t]
     terms = [{_stem(w) for w in t} for t in terms]
     if not terms:
         return []
     missing = []
-    for line in ingredient_lines:
+    for index, line in enumerate(ingredient_lines):
         words = {_stem(w) for w in re.findall(r"[a-z0-9]+", line.lower())}
         if not any(t <= words for t in terms):
-            missing.append(strip_quantity(line).lower())
+            missing.append(index)
+    return missing
+
+
+def _missing_from_query(query: str, ingredient_lines: list, display_lines: list | None = None) -> list:
+    """Ingredient lines the user still needs to buy, shown in the reply language."""
+    shown = display_lines if display_lines is not None else ingredient_lines
+    missing = []
+    for index in _missing_indexes(query, ingredient_lines):
+        line = shown[index] if index < len(shown) else ingredient_lines[index]
+        missing.append(strip_quantity(line).lower())
     return missing
 
 
@@ -3701,7 +3714,7 @@ def _target_gap_items(state, per_serving: dict, tol: float = 0.15) -> list:
     return items
 
 
-def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: list, lang: str) -> str:
+def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: list) -> str:
     """One short LLM call. Returns '' on failure so the reply still renders."""
     per_serving = (state.get("total_nutrition") or {}).get("per_serving", {})
     has_targets = any(state.get(k) for k in ("target_calories", "target_protein", "target_carbs", "target_fat"))
@@ -3714,7 +3727,6 @@ def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: lis
     key_ingredients = ", ".join(strip_quantity(l) for l in ingredient_lines[:6]) or "N/A"
     try:
         resp = (recipe_intro_prompt | small_llm).invoke({
-            "reply_language": lang,
             "recipe_name": recipe.get("RecipeName", ""),
             "servings": recipe.get("estimated_servings", 1),
             "key_ingredients": key_ingredients,
@@ -3732,7 +3744,10 @@ def _recipe_intro(state, recipe: dict, nutrition_str: str, ingredient_lines: lis
     
 _LEADING_NUM_RE = re.compile(r"^[\d\.\s\)]+")
 
-def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, step_lines, lang, intro: str = "") -> str:
+def _build_recipe_detail_text(
+    state, recipe, nutrition_str, ingredient_lines, step_lines, lang,
+    intro: str = "", english_ingredient_lines: list | None = None,
+) -> str:
     s = _section_text(lang)
     name = recipe.get("RecipeName", "")
     servings = recipe.get("estimated_servings", 1)
@@ -3747,7 +3762,11 @@ def _build_recipe_detail_text(state, recipe, nutrition_str, ingredient_lines, st
     ]
 
     if state.get("search_type") == "ingredients" and state.get("mode") != "detail":
-        missing = _missing_from_query(state.get("search_query") or "", ingredient_lines)
+        missing = _missing_from_query(
+            state.get("search_query") or "",
+            english_ingredient_lines if english_ingredient_lines is not None else ingredient_lines,
+            ingredient_lines,
+        )
         if missing:
             parts.append(s["missing"].format(items=", ".join(missing)))
 
@@ -3782,7 +3801,6 @@ def generate_response_node(state: SystemState):
         discuss_chain = discuss_prompt | small_llm
         response = discuss_chain.invoke({
             "chat_history": chat_history,
-            "reply_language": reply_language,
         })
         return {"messages": [response], "phase": state.get("phase") or "gather"}
 
@@ -3833,7 +3851,6 @@ def generate_response_node(state: SystemState):
             response = small_llm.invoke(
                 rejection_prompt.invoke({
                     "feedback": feedback,
-                    "reply_language": reply_language,
                 }).to_messages() + state["messages"][-3:]
             )
             return {"messages": [response], "phase": phase_after}
@@ -3960,7 +3977,6 @@ def generate_response_node(state: SystemState):
             "new_ingredients_str": new_ingredients_str,
             "changes_str": changes_str,
             "instruction_str": instruction_str,
-            "reply_language": reply_language,
         })
     
         print("LLM's rewritten: ", steps_response)
@@ -3996,7 +4012,7 @@ def generate_response_node(state: SystemState):
         if ambiguous:
             print(f"--- STEPS: {len(ambiguous)} ambiguous pronoun reference(s), targeted fix ---")
             steps_response.steps = _fix_ambiguous_steps(
-                steps_response.steps, ambiguous, reply_language
+                steps_response.steps, ambiguous
             )
 
         rewritten_steps = "\n".join([
@@ -4059,7 +4075,8 @@ def generate_response_node(state: SystemState):
         text = _build_recipe_detail_text(
             state, display_recipe,
             full_nutrition_context, ingredient_lines, step_lines, reply_language,
-            intro=_recipe_intro(state, display_recipe, full_nutrition_context, ingredient_lines, reply_language),
+            intro=_recipe_intro(state, display_recipe, full_nutrition_context, ingredient_lines),
+            english_ingredient_lines=list(raw_ingredients),
         )
         response = AIMessage(content=text)
     return {"messages": [response], "phase": phase_after}

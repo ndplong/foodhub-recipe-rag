@@ -14,7 +14,7 @@ from rag.components.context import (
 )
 from rag.components.prompts import profile_refine_prompt, welcome_prompt
 from rag.components.models import small_llm
-from rag.components.language import normalize_language_code, reply_language_name
+from rag.components.language import is_vietnamese, normalize_language_code, translate_texts
 from rag.components.profile import parse_user_profile
 from rag.components.state import UserProfile
 
@@ -82,6 +82,17 @@ def _hydrate_chat_inputs(payload: dict[str, Any]) -> dict[str, Any]:
     user_text = str(payload.get("message") or "")
     selected_option_index = payload.get("selected_option_index")
     history = dicts_to_messages(payload.get("conversation_history") or [])
+    human_indexes = [i for i, msg in enumerate(history) if isinstance(msg, HumanMessage)]
+    user_pieces = [str(history[i].content or "") for i in human_indexes]
+    include_message = bool(user_text) and selected_option_index is None
+    if include_message:
+        user_pieces.append(user_text)
+    if is_vietnamese(reply_language) and user_pieces:
+        translated_users = translate_texts(user_pieces, reply_language, "English")
+        for index, text in zip(human_indexes, translated_users):
+            history[index] = HumanMessage(content=text)
+        if include_message:
+            user_text = translated_users[len(human_indexes)]
     inputs = apply_graph_state(payload.get("graph_state") or {})
     inputs.update(
         {
@@ -153,7 +164,6 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
         welcome_prompt | small_llm
     ).invoke({
         "known_info_str": known_info_str,
-        "reply_language": reply_language_name(reply_language),
     }).content.strip()
 
     state = apply_graph_state({})
@@ -171,7 +181,7 @@ def run_welcome(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "session_id": thread_id,
-        "reply": reply,
+        "reply": translate_texts([reply], reply_language, "Vietnamese")[0],
         "phase": "gather",
         "known_info": known,
         **_context_payload(state),
@@ -208,7 +218,11 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
             )
             return {
                 "session_id": thread_id,
-                "reply": "That option isn't available anymore — here are the current choices again.",
+                "reply": translate_texts(
+                    ["That option isn't available anymore — here are the current choices again."],
+                    payload.get("language") or payload.get("user_language"),
+                    "Vietnamese",
+                )[0],
                 "phase": "await_modification_selection",
                 "options": pending_options or None,
                 **_context_payload(stale),
@@ -225,7 +239,7 @@ def run_chat(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     state = _invoke_stateless(inputs)
-    reply = _last_ai_text(state)
+    reply = translate_texts([_last_ai_text(state)], inputs.get("user_language"), "Vietnamese")[0]
     options = state.get("pending_modification_options") or []
     print(
         f"--- RAG OUTPUT DEBUG: phase={state.get('phase')} | "
@@ -259,9 +273,7 @@ def _format_refine_conversation(history: list[Any]) -> str:
 def run_profile_refine(payload: dict[str, Any]) -> dict[str, Any]:
     """Propose an updated UserProfile from a previous session (no persistence)."""
     current = _build_user_profile(payload)
-    conversation_str = _format_refine_conversation(
-        payload.get("conversation_history") or []
-    )
+    conversation_str = _format_refine_conversation(payload.get("conversation_history") or [])
     if not conversation_str:
         return {"user_profile": current}
 

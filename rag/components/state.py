@@ -437,7 +437,7 @@ class RecipeSteps(BaseModel):
         description="A friendly opening, 2-3 sentences, explaining WHAT changed and WHY (allergy/diet/macro goal). Keep it warm but tight — no bullet points."
     )
     recipe_title: str = Field(
-        description="Recipe name translated into the reply language."
+        description="The recipe name."
     )
     new_ingredient_usage: List[str] = Field(
         description=(
@@ -456,7 +456,7 @@ class RecipeSteps(BaseModel):
     )
     steps: List[str] = Field(
         description=(
-            "Final cooking steps in the reply language, following step_review exactly: KEEP unchanged, "
+            "Final cooking steps, following step_review exactly: KEEP unchanged, "
             "REWRITE as complete sentences, DROP omitted, and INSERT every 'NEW STEP'. "
             "Every item in new_ingredient_usage must be named explicitly in one of these steps."
         )
