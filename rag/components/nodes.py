@@ -3907,6 +3907,8 @@ def generate_response_node(state: SystemState):
             )
             return {"messages": [AIMessage(content=reduced_text)], "phase": phase_after}
 
+        raw_phrases_list = state.get("removed_raw_phrases", [])
+
         change_lines = []
         for phrase in state.get("removed_raw_phrases") or []:
             change_lines.append(f"- REMOVED: {phrase}")
