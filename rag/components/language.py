@@ -64,6 +64,27 @@ def _parse_string_list(raw: str, expected: int) -> list[str] | None:
     return out
 
 
+_RECIPE_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_RECIPE_HEADING = re.compile(r"\*\*🍽️\s*(.+?)\s*(?:\(Modified\)|\(Đã chỉnh sửa\))?\s*\*\*")
+
+
+def _shield_recipe_names(text: str) -> tuple[str, list[str]]:
+    """Keep catalog recipe names out of the translator."""
+    names = [match.group(1).strip() for match in _RECIPE_LINK.finditer(text)]
+    names += [match.group(1).strip() for match in _RECIPE_HEADING.finditer(text)]
+    saved: list[str] = []
+    for name in sorted({name for name in names if name}, key=len, reverse=True):
+        saved.append(name)
+        text = text.replace(name, f"⟦N{len(saved) - 1}⟧")
+    return text, saved
+
+
+def _restore_recipe_names(text: str, saved: list[str]) -> str:
+    for index, name in enumerate(saved):
+        text = text.replace(f"⟦N{index}⟧", name)
+    return text
+
+
 def translate_texts(texts: list[str], language_code: str | None, target: str) -> list[str]:
     """Translate only when the session language is Vietnamese. Otherwise return the texts unchanged."""
     originals = [str(text if text is not None else "") for text in texts]
@@ -74,10 +95,12 @@ def translate_texts(texts: list[str], language_code: str | None, target: str) ->
         return originals
     from rag.components.models import small_llm, strip_thinking
 
-    chunk = [originals[i] for i in indexes]
+    shielded = [_shield_recipe_names(originals[i]) for i in indexes]
+    chunk = [text for text, _saved in shielded]
+    saved_names = [saved for _text, saved in shielded]
     prompt = (
         f"Translate each string into {target}. Return ONLY a JSON array of the same length. "
-        "Keep numbers, units, markdown, and ids inside links. "
+        "Keep numbers, units, markdown, ids inside links, and tokens like ⟦N0⟧ unchanged. "
         "A message that only picks a numbered option must be just those digits. "
         "Do not add or remove facts.\n"
         f"INPUT:\n{json.dumps(chunk, ensure_ascii=False)}"
@@ -91,8 +114,8 @@ def translate_texts(texts: list[str], language_code: str | None, target: str) ->
     if not parsed:
         return originals
     out = list(originals)
-    for index, value in zip(indexes, parsed):
+    for index, value, saved in zip(indexes, parsed, saved_names):
         if value.strip():
-            out[index] = value
+            out[index] = _restore_recipe_names(value, saved)
     return out
 

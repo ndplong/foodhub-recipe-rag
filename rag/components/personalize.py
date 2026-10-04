@@ -83,16 +83,44 @@ def _haystack(result: dict[str, Any]) -> str:
     return f"{name} {' '.join(map(str, ner))}".lower()
 
 
-def keep_requested_foods(hits: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    """Drop recipes that miss a food the user actually asked for, such as rice."""
+_FOOD_STOP = {"i", "have", "has", "and", "with", "the", "a", "an", "some", "of", "for", "using", "use"}
+_MIN_FOOD_POOL = 5
+
+
+def _food_tokens(query: str) -> list[str]:
     tokens = [token for token in str(query or "").replace(",", " ").casefold().split() if token]
-    if not tokens:
+    foods = [token for token in tokens if token not in _FOOD_STOP]
+    return foods or tokens
+
+
+def _matching_foods(hits: list[dict[str, Any]], foods: list[str]) -> list[dict[str, Any]]:
+    if not foods:
         return list(hits)
     return [
         hit
         for hit in hits
-        if all(term_hit(token, _haystack(hit)) for token in tokens)
+        if all(term_hit(token, _haystack(hit)) for token in foods)
     ]
+
+
+def keep_requested_foods(hits: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Drop recipes that miss a food the user actually asked for, such as rice."""
+    return _matching_foods(hits, _food_tokens(query))
+
+
+def relax_requested_foods(hits: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Require every requested food, then drop the last one until more than 5 hits or one food remains."""
+    foods = _food_tokens(query)
+    if not foods:
+        return list(hits)
+    active = list(foods)
+    kept = _matching_foods(hits, active)
+    while len(kept) <= _MIN_FOOD_POOL and len(active) > 1:
+        active = active[:-1]
+        kept = _matching_foods(hits, active)
+    if active != foods:
+        print(f"--- FOOD FILTER: relaxed {foods} -> {active} ({len(kept)} hits) ---")
+    return kept
 
 
 def _diet_weight(tag: str, weights: dict[str, float]) -> float:

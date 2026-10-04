@@ -29,8 +29,8 @@ from .tools import (
 from rag.components.personalize import (
     CANDIDATE_POOL,
     has_behavior,
-    keep_requested_foods,
     personalize_rerank,
+    relax_requested_foods,
 )
 from rag.meal_suggest import merge_search_query, preference_query_terms
 from .prompts import (
@@ -2299,7 +2299,7 @@ def retrieve_recipes_node(state: dict):
         found = search_recipes_batch([merged], **call_args, k=CANDIDATE_POOL) if merged else []
         hits = list(found[0] if found else [])
         if names_food:
-            hits = keep_requested_foods(hits, str(query or ""))
+            hits = relax_requested_foods(hits, str(query or ""))
         if (
             pz["preferred_terms"]
             or pz["disliked_ingredients"]
@@ -4020,7 +4020,7 @@ def generate_response_node(state: SystemState):
             for i, step in enumerate(steps_response.steps)
         ])
         translated_ingredients = final_user_ingredients
-        display_title = (steps_response.recipe_title or recipe_name).strip() or recipe_name
+        display_title = recipe_name
 
         target_lines = []
         if state.get("target_calories"):
@@ -4064,14 +4064,14 @@ def generate_response_node(state: SystemState):
         response = AIMessage(content=final_text)
 
     else:
-        title, loc_ingredients, loc_directions = localized_recipe_copy(
+        _title, loc_ingredients, loc_directions = localized_recipe_copy(
             current_recipe, state.get("user_language")
         )
         translated = bool(loc_ingredients) and loc_ingredients != list(current_recipe.get("ingredients") or [])
         # Keep macro-scaled amounts for English; translated lines are unscaled
         ingredient_lines = loc_ingredients if translated else list(raw_ingredients)
         step_lines = loc_directions or list(raw_directions)
-        display_recipe = {**current_recipe, "RecipeName": title or recipe_name}
+        display_recipe = {**current_recipe, "RecipeName": recipe_name}
         text = _build_recipe_detail_text(
             state, display_recipe,
             full_nutrition_context, ingredient_lines, step_lines, reply_language,
