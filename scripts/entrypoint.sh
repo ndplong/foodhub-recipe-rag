@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Prefer desktop Tailscale vLLM; fall back to Mac Docker Model Runner.
+# Prefer the primary vLLM server; fall back to a local OpenAI-compatible runtime.
 eval "$(python /app/scripts/resolve_llm.py --export)"
 
 # If primary dies between resolve and ready, wait_for_services may print new exports.

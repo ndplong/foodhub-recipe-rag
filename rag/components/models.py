@@ -1,4 +1,4 @@
-"""LLM clients with primary host → Mac DMR runtime failover."""
+"""LLM clients with primary host → fallback runtime failover."""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def _bind_all(source: str) -> None:
 
 
 def prefer_primary_llm(*, force: bool = False) -> dict[str, str]:
-    """Prefer primary host when healthy; otherwise Mac fallback.
+    """Prefer primary host when healthy; otherwise fallback.
 
     Call once per API request (chat/welcome). Short probe + small TTL cache so a
     single turn with many LLM calls does not probe repeatedly.
@@ -255,7 +255,7 @@ def _endpoint_for(source: str) -> tuple[str, str]:
 
 
 def _switch_all_to_fallback(reason: BaseException) -> bool:
-    """Switch every FailoverChatModel to Mac DMR. Returns True if switched."""
+    """Switch every FailoverChatModel to fallback runtime. Returns True if switched."""
     global _probe_cache_ok, _probe_cache_until
     with _failover_lock:
         if _active_source == "fallback":
@@ -263,12 +263,12 @@ def _switch_all_to_fallback(reason: BaseException) -> bool:
         if not _fallback_url():
             return False
         logger.warning(
-            "Primary LLM failed (%s); switching all clients to Mac fallback %s",
+            "Primary LLM failed (%s); switching all clients to fallback %s",
             reason,
             _fallback_url(),
         )
         print(
-            f"---> Primary LLM failed ({reason}); switching to Mac fallback "
+            f"---> Primary LLM failed ({reason}); switching to fallback "
             f"{_fallback_url()} ({_fallback_model()})",
             flush=True,
         )
@@ -319,7 +319,7 @@ def _structured_mode() -> str:
     return "native" if _is_vllm() else "prompt_json"
 
 class FailoverStructured(Runnable):
-    """Structured-output wrapper that retries once after desktop→Mac failover."""
+    """Structured-output wrapper that retries once after primary→fallback failover."""
 
     def __init__(self, parent: "FailoverChatModel", schema: Any, **kwargs: Any):
         super().__init__()
@@ -366,7 +366,7 @@ class FailoverStructured(Runnable):
         last: Optional[BaseException] = None
         for _ in range(retries + 1):
             try:
-                # FailoverChatModel.invoke handles desktop->Mac failover and usage tracking
+                # FailoverChatModel.invoke handles primary->fallback failover and usage tracking
                 reply = self._parent.invoke(messages, config=config)
             except Exception as exc:
                 raise self._error(exc) from exc  # transport errors: don't retry here

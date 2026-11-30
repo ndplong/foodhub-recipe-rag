@@ -28,7 +28,7 @@ ENV HF_HOME=/cache/huggingface
 ENV TRANSFORMERS_CACHE=/cache/huggingface
 ENV QDRANT_URL=http://qdrant:6333
 ENV EMBEDDING_DEVICE=cpu
-# Overridden at runtime by resolve_llm.py (primary desktop → Mac fallback)
+# Overridden at runtime by resolve_llm.py (primary → fallback)
 ENV SMALL_LLM_BASE_URL=http://model-runner.docker.internal:12434/engines/vllm/v1
 ENV LLM_PRIMARY_BASE_URL=http://localhost:8100/v1
 ENV LLM_PRIMARY_MODEL=Qwen/Qwen3-4B-AWQ

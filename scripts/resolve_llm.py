@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pick LLM endpoint: prefer primary (primary host), else Mac DMR fallback.
+"""Pick LLM endpoint: prefer primary (primary host), else fallback runtime.
 
 Exports SMALL_LLM_* for entrypoint.sh and keeps LLM_PRIMARY_* / LLM_FALLBACK_*
 so the app can fail over again at request time if the desktop LLM drops.
@@ -57,7 +57,7 @@ def model_available(ids: set[str], wanted: str, *, require_ids: bool = False) ->
             return True
         if wanted_base == ml_base:
             return True
-        # DMR often returns short names like "qwen3-4b-mlx-4bit"
+        # fallback runtime often returns short names like "qwen3-4b-mlx-4bit"
         if wanted_base.split("/")[-1] in ml or ml.split("/")[-1] in wanted_base:
             return True
     return False
@@ -187,7 +187,7 @@ def resolve(*, force_fallback: bool = False) -> tuple[str, str, str]:
         if not wait_until_ready(
             fallback_url, fallback_model, fallback_wait, require_ids=False
         ):
-            # Last try: alternate DMR path /engines/v1
+            # Last try: alternate fallback runtime path /engines/v1
             alt = fallback_url.replace("/engines/vllm/v1", "/engines/v1")
             if alt != fallback_url and wait_until_ready(
                 alt, fallback_model, min(60.0, fallback_wait), require_ids=False
@@ -225,7 +225,7 @@ def main() -> int:
     parser.add_argument(
         "--force-fallback",
         action="store_true",
-        help="Skip primary probe; use Mac fallback only",
+        help="Skip primary probe; use fallback only",
     )
     args = parser.parse_args()
 

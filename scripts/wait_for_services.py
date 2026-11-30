@@ -34,7 +34,7 @@ def wait_for(name: str, url: str, max_wait: float) -> bool:
 
 def force_fallback_exports() -> str:
     print(
-        "---> Selected LLM not ready; re-resolving with Mac fallback only",
+        "---> Selected LLM not ready; re-resolving with fallback only",
         file=sys.stderr,
     )
     script = os.path.join(os.path.dirname(__file__), "resolve_llm.py")

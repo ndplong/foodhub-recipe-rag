@@ -302,8 +302,6 @@ def chat(body: ChatRequest):
         "--- CLIENT PAYLOAD ---\n%s",
         json.dumps(payload, ensure_ascii=False, indent=2),
     )
-    print("--- CLIENT PAYLOAD ---")
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     try:
         with collect_usage():

@@ -1,7 +1,7 @@
 """Reuse mapped_ingredients when ingredient lines match recipes.csv exactly.
 
 O(1) in-memory lookup after one CSV load. Qdrant is not used: no exact-list
-index, and a Tailscale scroll is slower than a local hash map.
+index, and a remote scroll is slower than a local hash map.
 """
 
 from __future__ import annotations

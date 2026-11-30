@@ -1,4 +1,4 @@
-"""Embedding backends: local FlagEmbedding (CUDA/CPU) or HTTP (native Mac MPS)."""
+"""Embedding backends: local FlagEmbedding (CUDA/CPU) or HTTP (HTTP embedding server)."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ _embedding_model: Any = None
 
 
 def get_embedding_model():
-    """Lazy singleton: local BGE-M3 or HTTP client to native Mac MPS server."""
+    """Lazy singleton: local BGE-M3 or HTTP client to HTTP embedding server."""
     global _embedding_model
     if _embedding_model is not None:
         return _embedding_model

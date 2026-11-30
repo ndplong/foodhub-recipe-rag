@@ -50,13 +50,13 @@ INGREDIENT_EMBEDDING_MODEL_NAME = os.getenv(
     "INGREDIENT_EMBEDDING_MODEL_NAME", "BAAI/bge-m3"
 )
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cuda")
-# local = FlagEmbedding in-process; http = native Mac MPS server (host.docker.internal)
+# local = FlagEmbedding in-process; http = HTTP embedding server (host.docker.internal)
 EMBEDDING_BACKEND = os.getenv("EMBEDDING_BACKEND", "local").strip().lower()
 EMBEDDING_BASE_URL = os.getenv(
     "EMBEDDING_BASE_URL", "http://host.docker.internal:8005"
 ).rstrip("/")
 TRANSLATION_NUM_GPU = int(os.getenv("TRANSLATION_NUM_GPU", "99"))
-# ollama = Linux host Ollama; openai = same OpenAI-compatible LLM (Mac DMR)
+# ollama = Linux host Ollama; openai = same OpenAI-compatible LLM (fallback runtime)
 TRANSLATION_BACKEND = os.getenv("TRANSLATION_BACKEND", "ollama").strip().lower()
 TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "demonbyron/HY-MT1.5-1.8B")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
@@ -84,13 +84,13 @@ RECIPE_TRANSLATION_COLLECTION_NAME = os.getenv(
 
 
 def normalize_openai_base_url(url: str) -> str:
-    """Ensure OpenAI client base_url ends with /v1 (DMR: /engines/v1 or /engines/vllm/v1)."""
+    """Ensure OpenAI client base_url ends with /v1 (fallback runtime: /engines/v1 or /engines/vllm/v1)."""
     u = (url or "").strip().rstrip("/")
     if not u:
         return u
     if u.endswith("/v1"):
         return u
-    # Prefer vLLM engine on Mac Model Runner when only a host root is injected
+    # Prefer vLLM engine on the fallback runtime when only a host root is injected
     if "model-runner.docker.internal" in u or ":12434" in u:
         if "/engines/" not in u:
             return f"{u}/engines/vllm/v1"
